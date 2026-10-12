@@ -1,18 +1,18 @@
-From 93ca08ad12cc31652b19f66a897463040bef7c4b Mon Sep 17 00:00:00 2001
+From 96cfe6e21302c5d5d285e3159215230494d1dfbd Mon Sep 17 00:00:00 2001
 From: Arockiasathish S <arocs@qti.qualcomm.com>
-Date: Mon, 5 Oct 2026 15:19:27 +0530
-Subject: [PATCH] sta_wlan_hal_onewifi.cpp
+Date: Fri, 9 Oct 2026 18:35:56 +0530
+Subject: [PATCH 1/3] sta_wlan_hal_onewifi.cpp
 
 Signed-off-by: Arockiasathish S <arocs@qti.qualcomm.com>
 ---
- .../bwl/onewifi/sta_wlan_hal_onewifi.cpp      | 951 +++++++++++++++++-
- 1 file changed, 907 insertions(+), 44 deletions(-)
+ .../bwl/onewifi/sta_wlan_hal_onewifi.cpp      | 1027 ++++++++++++++++-
+ 1 file changed, 983 insertions(+), 44 deletions(-)
 
 diff --git a/common/beerocks/bwl/onewifi/sta_wlan_hal_onewifi.cpp b/common/beerocks/bwl/onewifi/sta_wlan_hal_onewifi.cpp
-index 17f99a11c..f1c469f61 100644
+index 17f99a11c..7121f1042 100644
 --- a/common/beerocks/bwl/onewifi/sta_wlan_hal_onewifi.cpp
 +++ b/common/beerocks/bwl/onewifi/sta_wlan_hal_onewifi.cpp
-@@ -3,149 +3,1012 @@
+@@ -3,149 +3,1088 @@
   */
  
  #include "sta_wlan_hal_onewifi.h"
@@ -84,7 +84,26 @@ index 17f99a11c..f1c469f61 100644
      : base_wlan_hal(HALType::Station, iface_name, IfaceType::Intel, callback, hal_conf),
        base_wlan_hal_onewifi(HALType::Station, iface_name, callback, iface_config, hal_conf)
  {
-+    ONEWIFI_LOG_INFO("STA: created sta_wlan_hal_onewifi for interface %s", iface_name.c_str());
++    // Determine whether this sta_iface is shared by more than one radio (MLO).
++    // cfg_get_sta_iface_with_radio_id() returns the sta_iface for each radio_num; if more than
++    // one radio maps to the same iface_name we have a shared MLO iface (phy00-mld2 style) and
++    // must decode all Vap_* subdocs so all affiliated BSS entries enter the DM.
++    {
++        beerocks::bpl::BPL_WLAN_IFACE interfaces[BPL_NUM_OF_INTERFACES] = {};
++        int num_interfaces = BPL_NUM_OF_INTERFACES;
++        if (beerocks::bpl::cfg_get_all_prplmesh_wifi_interfaces(interfaces, &num_interfaces) == 0) {
++            int matches = 0;
++            char sta_buf[BPL_IFNAME_LEN] = {};
++            for (int i = 0; i < num_interfaces; i++) {
++                if (beerocks::bpl::cfg_get_sta_iface_with_radio_id(interfaces[i].radio_num, sta_buf) == 0 &&
++                    iface_name == sta_buf)
++                    matches++;
++            }
++            m_is_mld_shared_iface = (matches > 1);
++        }
++    }
++    ONEWIFI_LOG_INFO("STA: created sta_wlan_hal_onewifi for interface %s (mld_shared=%d)",
++                     iface_name.c_str(), m_is_mld_shared_iface ? 1 : 0);
  }
  
  sta_wlan_hal_onewifi::~sta_wlan_hal_onewifi()
@@ -244,13 +263,16 @@ index 17f99a11c..f1c469f61 100644
 +            decode_needed = true;
 +        } else if (strcmp(name, "Vap_6G") == 0) {
 +            type = webconfig_subdoc_type_vap_6G;
-+            decode_needed = (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_6G);
++            decode_needed = m_is_mld_shared_iface ||
++                            (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_6G);
 +        } else if (strcmp(name, "Vap_5G") == 0) {
 +            type = webconfig_subdoc_type_vap_5G;
-+            decode_needed = (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_5G);
++            decode_needed = m_is_mld_shared_iface ||
++                            (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_5G);
 +        } else if (strcmp(name, "Vap_2.4G") == 0) {
 +            type = webconfig_subdoc_type_vap_24G;
-+            decode_needed = (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_24G);
++            decode_needed = m_is_mld_shared_iface ||
++                            (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_24G);
 +        } else {
 +            ONEWIFI_LOG_DEBUG("STA: unhandled SubDocName=%s, skipping", name);
 +            cJSON_Delete(json);
@@ -365,6 +387,7 @@ index 17f99a11c..f1c469f61 100644
 +                m_connecting     = false;
 +                m_active_bssid   = "";
 +                m_active_channel = 0;
++                m_fired_affiliated_macs.clear();
 +
 +                auto msg_buff = ALLOC_SMART_BUFFER(sizeof(sACTION_BACKHAUL_DISCONNECT_REASON_NOTIFICATION));
 +                auto msg = reinterpret_cast<sACTION_BACKHAUL_DISCONNECT_REASON_NOTIFICATION *>(msg_buff.get());
@@ -390,6 +413,55 @@ index 17f99a11c..f1c469f61 100644
 +        event_queue_push(Event::Connected, connected_msg);
 +        ONEWIFI_LOG_INFO("STA: Pushed Connected event bssid=%s ssid='%s'",
 +                         connected_bssid_log.c_str(), connected_ssid_log.c_str());
++    }
++
++    // Fire Affiliated_Link_Connected once per connected bSTA BSS as each band's subdoc arrives.
++    // Only for MLO (m_is_mld_shared_iface=true): the DM accumulates entries for all affiliated
++    // radios with distinct ruids; we iterate them here.
++    // Legacy per-band HALs (m_is_mld_shared_iface=false) have a single DM entry per HAL; they
++    // don't need this loop — is_wireless_backhaul_on_radio() falls back to back.iface_name.
++    // m_fired_affiliated_macs is cleared on disconnect so stale entries don't survive a roam.
++    if (m_is_mld_shared_iface) {
++        unsigned int num_bss = m_data_model->get_num_bss();
++        for (unsigned int i = 0; i < num_bss; i++) {
++            em_bss_info_t *bss = m_data_model->get_bss_info(i);
++            if (!bss)
++                continue;
++            if (bss->id.haul_type != em_haul_type_backhaul ||
++                bss->vap_mode != em_vap_mode_sta ||
++                !bss->connect_status)
++                continue;
++
++            sMacAddr ruid{};
++            memcpy(ruid.oct, bss->id.ruid, sizeof(ruid.oct));
++            // bss->ruid.mac is the local radio's link MAC (our own bSTA MAC for this band).
++            // bss->sta_mac is the AP BSSID — wrong field.
++            sMacAddr affiliated_mac{};
++            memcpy(affiliated_mac.oct, bss->ruid.mac, sizeof(affiliated_mac.oct));
++
++            if (ruid == beerocks::net::network_utils::ZERO_MAC ||
++                affiliated_mac == beerocks::net::network_utils::ZERO_MAC)
++                continue;
++
++            std::string key = tlvf::mac_to_string(ruid);
++            if (m_fired_affiliated_macs.count(key))
++                continue;
++            m_fired_affiliated_macs.insert(key);
++
++            auto aff_buff =
++                ALLOC_SMART_BUFFER(sizeof(sACTION_BACKHAUL_UPDATE_MLD_MAC_NOTIFICATION));
++            auto *aff_msg = reinterpret_cast<sACTION_BACKHAUL_UPDATE_MLD_MAC_NOTIFICATION *>(
++                aff_buff.get());
++            LOG_IF(!aff_msg, FATAL) << "Memory allocation failed!";
++            memset(aff_buff.get(), 0, sizeof(sACTION_BACKHAUL_UPDATE_MLD_MAC_NOTIFICATION));
++            aff_msg->bsta_mld_mac_address   = bsta_mld_snap;
++            aff_msg->affiliated_mac_address = affiliated_mac;
++            aff_msg->ruid                   = ruid;
++
++            ONEWIFI_LOG_INFO("STA: Pushing Affiliated_Link_Connected ruid=%s affiliated_mac=%s",
++                             key.c_str(), tlvf::mac_to_string(affiliated_mac).c_str());
++            event_queue_push(Event::Affiliated_Link_Connected, aff_buff);
++        }
 +    }
 +    if (disconnected_msg) {
 +        event_queue_push(Event::Disconnected, disconnected_msg);
@@ -605,8 +677,8 @@ index 17f99a11c..f1c469f61 100644
 +        return false;
 +    }
 +
-+    if (bss_snap.enabled) {
-+        ONEWIFI_LOG_INFO("STA: reconnect_backhaul_sta: iface=%s already enabled, skipping",
++    if (m_data_model->all_bsta_bss_enabled_safe()) {
++        ONEWIFI_LOG_INFO("STA: reconnect_backhaul_sta: iface=%s all bSTA BSS already enabled, skipping",
 +                         get_iface_name().c_str());
 +        return true;
 +    }
@@ -622,7 +694,11 @@ index 17f99a11c..f1c469f61 100644
 +{
 +    em_bss_info_t bss_snap = {};
 +    bool found = find_bsta_bss(&bss_snap);
-+    if (enable == (found && bss_snap.enabled)) {
++    // For MLO there is one bSTA BSS per affiliated band; all_bsta_bss_enabled_safe() returns
++    // true only when every entry is enabled — a partial enable is treated as not-enabled so
++    // we still send the config to bring remaining bands up.
++    bool currently_enabled = found && m_data_model->all_bsta_bss_enabled_safe();
++    if (enable == currently_enabled) {
 +        ONEWIFI_LOG_INFO("STA: enable_disable_ep: iface=%s already %s in DM, skipping",
 +                         get_iface_name().c_str(), enable ? "enabled" : "disabled");
 +        return true;
@@ -788,7 +864,7 @@ index 17f99a11c..f1c469f61 100644
 +bool sta_wlan_hal_onewifi::connect(const std::string &ssid, const std::string &pass, WiFiSec sec,
 +                                   bool mem_only_psk, const std::string &bssid,
 +                                   ChannelFreqPair channel, bool hidden_ssid)
-+{
+ {
 +    (void)ssid;
 +    (void)pass;
 +    (void)sec;
@@ -823,7 +899,7 @@ index 17f99a11c..f1c469f61 100644
 +}
 +
 +bool sta_wlan_hal_onewifi::disconnect()
- {
++{
 +    disable_bsta();
 +
 +    std::lock_guard<std::mutex> lock(m_state_mutex);
@@ -1067,7 +1143,7 @@ index 17f99a11c..f1c469f61 100644
  }
  
  } // namespace onewifi
-@@ -154,9 +1017,9 @@ std::shared_ptr<sta_wlan_hal>
+@@ -154,9 +1093,9 @@ std::shared_ptr<sta_wlan_hal>
  sta_wlan_hal_create(const std::string &iface_name, base_wlan_hal::hal_event_cb_t callback,
                      const bwl::hal_conf_t &hal_conf)
  {
