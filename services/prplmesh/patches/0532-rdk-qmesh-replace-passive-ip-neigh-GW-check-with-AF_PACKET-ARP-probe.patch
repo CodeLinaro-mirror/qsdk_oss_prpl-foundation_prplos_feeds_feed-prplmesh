@@ -1,0 +1,333 @@
+From f57755336c8bcab27a6fc73f29c1b3586ea49cfc Mon Sep 17 00:00:00 2001
+From: Arockiasathish S <arocs@qti.qualcomm.com>
+Date: Wed, 14 Oct 2026 13:30:09 +0530
+Subject: [PATCH] [RDK[QMESH] replace passive ip-neigh GW check with AF_PACKET
+
+Signed-off-by: Arockiasathish S <arocs@qti.qualcomm.com>
+---
+ .../backhaul_manager/backhaul_manager.cpp     |  32 +++-
+ .../beerocks/slave/tasks/topology_task.cpp    |  18 +-
+ framework/platform/bpl/cfg/rdk/bpl_cfg.cpp    | 173 ++++++++++++------
+ framework/platform/bpl/include/bpl/bpl_cfg.h  |   2 +-
+ 4 files changed, 151 insertions(+), 74 deletions(-)
+
+diff --git a/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.cpp b/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.cpp
+index 9c6735f92..7d8e18d3c 100644
+--- a/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.cpp
++++ b/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.cpp
+@@ -1173,6 +1173,9 @@ bool BackhaulManager::backhaul_fsm_main(bool &skip_select)
+                     continue;
+                 }
+                 if (radio_info->sta_wlan_hal) {
++#ifdef BEEROCKS_RDKB
++                    radio_info->sta_wlan_hal->set_wired_backhaul(true);
++#endif
+                     // Disconnect Backhaul sta connection
+                     radio_info->sta_wlan_hal->disconnect_backhaul_sta();
+ 
+@@ -2402,7 +2405,7 @@ bool BackhaulManager::arping_confirm_gateway(const std::string &iface, const std
+     LOG(INFO) << "Confirming GW IP (" << gw_ip << ") is reachable on " << iface;
+ 
+ #ifdef BEEROCKS_RDKB
+-    return beerocks::bpl::cfg_confirm_gateway_reachable(iface, gw_ip);
++    return beerocks::bpl::cfg_confirm_gateway_reachable(iface, bridge, gw_ip);
+ #endif
+ 
+     // Build arping command
+@@ -3608,16 +3611,21 @@ bool BackhaulManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t even
+             // network_membership as soon as possible.
+             m_task_pool.send_event(eTaskType::TOPOLOGY, TopologyTask::eEvent::AGENT_RADIO_STATE_CHANGED);
+ #ifdef BEEROCKS_RDKB
++        // Same-iface/same-BSSID reconnects are handled by the preceding `else if` arm; this
++        // branch fires when the iface OR the BSSID changes (hot-switch wired→wireless, roam
++        // to a different AP, or first wireless connect). Guarded to suppress steady-state
++        // duplicate Connected noise when nothing has changed.
+         } else if ((FSM_IS_IN_STATE(CONNECTED) || FSM_IS_IN_STATE(OPERATIONAL)) &&
+                    db->backhaul.connection_type == AgentDB::sBackhaul::eConnectionType::Wireless &&
+-                   db->backhaul.selected_iface_name != iface) {
+-            // Hot-switch wired→wireless: connection_type was already set to Wireless at the point
+-            // reset_1905_security_for_connection_switch() was called (before this STA_CONNECTED
+-            // fired), but selected_iface_name still holds the stale ethernet iface name.  Update
+-            // it now so is_wireless_backhaul_on_radio() returns true and the vendor BSS TLV emits
+-            // the bSTA BSS entry.
+-            LOG(DEBUG) << "Hot-switch wired->wireless: updating selected_iface_name from '"
+-                       << db->backhaul.selected_iface_name << "' to '" << iface << "'";
++                   (db->backhaul.selected_iface_name != iface ||
++                    db->backhaul.backhaul_bssid != bssid)) {
++            // Hot-switch wired→wireless or BSSID change on a different iface: update
++            // selected_iface_name/bssid/radio_mac so is_wireless_backhaul_on_radio() returns
++            // true and the vendor BSS TLV emits the bSTA entry. Guarded by iface/bssid change
++            // to suppress steady-state topology reports from duplicate Connected events.
++            LOG(DEBUG) << "Wireless Connected: updating selected_iface_name from '"
++                       << db->backhaul.selected_iface_name << "' to '" << iface
++                       << "' bssid=" << bssid;
+             db->backhaul.selected_iface_name = iface;
+             db->backhaul.backhaul_bssid      = bssid;
+             auto radio                       = db->radio(iface);
+@@ -3988,6 +3996,12 @@ bool BackhaulManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t even
+                     }
+                 }
+             }
++#ifdef BEEROCKS_RDKB
++            if (msg->affiliated_mac_address == net::network_utils::ZERO_MAC &&
++                ruid != net::network_utils::ZERO_MAC) {
++                db->backhaul.observed_affiliated_bsta_mac.erase(ruid);
++            }
++#endif // BEEROCKS_RDKB
+         }
+ 
+         if (msg && db->bsta_mld_configuration) {
+diff --git a/agent/src/beerocks/slave/tasks/topology_task.cpp b/agent/src/beerocks/slave/tasks/topology_task.cpp
+index 0b34fec1f..418c76e8c 100644
+--- a/agent/src/beerocks/slave/tasks/topology_task.cpp
++++ b/agent/src/beerocks/slave/tasks/topology_task.cpp
+@@ -1895,18 +1895,22 @@ bool TopologyTask::add_vendor_operational_bss_tlv()
+             }
+         }
+ 
+-        // Only emit the bSTA BSS entry when this radio's backhaul interface is
+-        // wirelessly connected — i.e. the selected backhaul link is on this radio.
+-        const bool bsta_connected = db->is_wireless_backhaul_on_radio(*radio);
+-
+-        // Resolve the bSTA MAC for this radio:
++        // Resolve the bSTA MAC for this radio.  Emit the bSTA BSS entry when either:
++        //   (a) the radio has a wireless STA iface configured (back.iface_name non-empty) AND
++        //       the active backhaul is not wired (avoids false wireless classification), or
++        //   (b) the backhaul is currently connected on this radio (bsta_connected).
++        // This lets the controller classify the device as a wireless extender and send
++        // BSTA_MLD_CONFIGURATION_REQUEST before the link is fully up.
++        //
+         //   Source 1 — observed_affiliated_bsta_mac: populated from Event::Affiliated_Link_Connected
+         //              (HAL), keyed by RUID.  Available before controller sends any MLD config.
+         //   Source 2 — bsta_mld_configuration: from BSTA_MLD_CONFIGURATION_REQUEST (controller).
+-        //              Never sent in this deployment; kept for completeness.
+         //   Source 3 — radio->back.iface_mac: non-MLO fallback (may be ZERO_MAC on MLO radio1/2).
++        const bool bsta_connected = db->is_wireless_backhaul_on_radio(*radio);
++        const bool wireless_mode  = db->backhaul.connection_type !=
++                                    AgentDB::sBackhaul::eConnectionType::Wired;
+         sMacAddr bsta_mac = net::network_utils::ZERO_MAC;
+-        if (bsta_connected) {
++        if ((!radio->back.iface_name.empty() && wireless_mode) || bsta_connected) {
+             auto aff_it = db->backhaul.observed_affiliated_bsta_mac.find(radio->front.iface_mac);
+             if (aff_it != db->backhaul.observed_affiliated_bsta_mac.end())
+                 bsta_mac = aff_it->second;
+diff --git a/framework/platform/bpl/cfg/rdk/bpl_cfg.cpp b/framework/platform/bpl/cfg/rdk/bpl_cfg.cpp
+index 38a5f020c..ab963cfa7 100644
+--- a/framework/platform/bpl/cfg/rdk/bpl_cfg.cpp
++++ b/framework/platform/bpl/cfg/rdk/bpl_cfg.cpp
+@@ -8,6 +8,16 @@
+ #include <cstring>
+ #include <mutex>
+ #include <cjson/cJSON.h>
++#include <arpa/inet.h>
++#include <net/if.h>
++#include <net/if_arp.h>
++#include <net/ethernet.h>
++#include <netinet/if_ether.h>
++#include <netpacket/packet.h>
++#include <sys/ioctl.h>
++#include <sys/select.h>
++#include <sys/socket.h>
++#include <unistd.h>
+ #if defined(BEEROCKS_RDKB)
+ #include <bcl/beerocks_backport.h>
+ #endif
+@@ -1820,76 +1830,125 @@ bool cfg_get_dhcp_gateway_ip(const std::string &iface, std::string &gw_ip)
+     return true;
+ }
+ 
+-bool cfg_confirm_gateway_reachable(const std::string &iface, const std::string &gw_ip)
++bool cfg_confirm_gateway_reachable(const std::string &iface, const std::string &bridge, const std::string &gw_ip)
+ {
+-    // Reject shell metacharacters in caller-supplied strings before building popen commands.
+-    // gw_ip comes from DHCP; iface comes from config — both are expected to be IPv4
+-    // dotted-decimal and Linux interface names respectively. IPv6 is not supported here.
+-    auto has_shell_metachar = [](const std::string &s) {
+-        for (char c : s) {
+-            if (!isalnum(static_cast<unsigned char>(c)) &&
+-                c != '.' && c != ':' && c != '-' && c != '_')
+-                return true;
+-        }
+-        return s.empty();
+-    };
+-    if (has_shell_metachar(gw_ip) || has_shell_metachar(iface)) {
+-        LOG(ERROR) << "cfg_confirm_gateway_reachable: invalid characters in gw_ip='"
+-                   << gw_ip << "' or iface='" << iface << "'";
++    // ARP probe (RFC 5227, spa=0.0.0.0).
++    // TX on slave (`iface`): directs the probe out the specific physical port.
++    // RX on bridge (`bridge`): reply arrives on bridge netdev, not slave.
++    int sock = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ARP));
++    if (sock < 0) {
++        LOG(ERROR) << "cfg_confirm_gateway_reachable: socket failed: " << strerror(errno);
+         return false;
+     }
+ 
+-    // Step 1: resolve gateway MAC from kernel neighbour table via `ip neigh show`.
+-    // Do NOT scope to `iface` — on RDKB the neighbour entry is learned on the bridge,
+-    // not the physical slave port. Step 2 (bridge FDB) scopes the result to iface.
+-    // Output: "<ip> dev <bridge> lladdr <mac> <state>"
+-    FILE *fp = popen(("ip neigh show " + gw_ip + " 2>/dev/null").c_str(), "r");
+-    std::string mac_str;
+-    if (fp) {
+-        char buf[256] = {};
+-        while (fgets(buf, sizeof(buf), fp) != nullptr) {
+-            std::string line(buf);
+-            auto pos = line.find("lladdr ");
+-            if (pos != std::string::npos) {
+-                pos     += 7;
+-                auto end = line.find(' ', pos);
+-                mac_str  = line.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+-                while (!mac_str.empty() && (mac_str.back() == '\n' || mac_str.back() == '\r'))
+-                    mac_str.pop_back();
+-                break;
+-            }
+-        }
+-        pclose(fp);
+-    } else {
+-        LOG(ERROR) << "cfg_confirm_gateway_reachable: popen failed for ip neigh show";
++    // Slave ifindex — used for sendto (TX out the specific port).
++    struct ifreq ifr = {};
++    snprintf(ifr.ifr_name, IFNAMSIZ, "%s", iface.c_str());
++    if (ioctl(sock, SIOCGIFINDEX, &ifr) < 0) {
++        LOG(ERROR) << "cfg_confirm_gateway_reachable: SIOCGIFINDEX(slave) failed: " << strerror(errno);
++        close(sock);
++        return false;
++    }
++    int slave_ifindex = ifr.ifr_ifindex;
++
++    // Bridge ifindex + MAC — used for bind (RX) and frame src MAC.
++    ifr = {};
++    snprintf(ifr.ifr_name, IFNAMSIZ, "%s", bridge.c_str());
++    if (ioctl(sock, SIOCGIFINDEX, &ifr) < 0) {
++        LOG(ERROR) << "cfg_confirm_gateway_reachable: SIOCGIFINDEX(bridge) failed: " << strerror(errno);
++        close(sock);
++        return false;
++    }
++    int bridge_ifindex = ifr.ifr_ifindex;
++
++    if (ioctl(sock, SIOCGIFHWADDR, &ifr) < 0) {
++        LOG(ERROR) << "cfg_confirm_gateway_reachable: SIOCGIFHWADDR failed: " << strerror(errno);
++        close(sock);
++        return false;
++    }
++    uint8_t src_mac[6];
++    memcpy(src_mac, ifr.ifr_hwaddr.sa_data, 6);
++
++    struct sockaddr_ll sll = {};
++    sll.sll_family   = AF_PACKET;
++    sll.sll_protocol = htons(ETH_P_ARP);
++    sll.sll_ifindex  = bridge_ifindex;
++    if (bind(sock, reinterpret_cast<struct sockaddr *>(&sll), sizeof(sll)) < 0) {
++        LOG(ERROR) << "cfg_confirm_gateway_reachable: bind failed: " << strerror(errno);
++        close(sock);
+         return false;
+     }
+-    if (mac_str.empty()) {
+-        LOG(INFO) << "cfg_confirm_gateway_reachable: " << gw_ip << " not in neighbour table on " << iface;
++
++    // Build ARP probe using standard library structs (ether_header + ether_arp).
++    struct __attribute__((packed)) {
++        struct ether_header eth;
++        struct ether_arp    arp;
++    } frame = {};
++
++    memset(frame.eth.ether_dhost, 0xff, ETH_ALEN);
++    memcpy(frame.eth.ether_shost, src_mac, ETH_ALEN);
++    frame.eth.ether_type = htons(ETH_P_ARP);
++
++    frame.arp.arp_hrd = htons(ARPHRD_ETHER);
++    frame.arp.arp_pro = htons(ETH_P_IP);
++    frame.arp.arp_hln = ETH_ALEN;
++    frame.arp.arp_pln = 4;
++    frame.arp.arp_op  = htons(ARPOP_REQUEST);
++    memcpy(frame.arp.arp_sha, src_mac, ETH_ALEN);
++    // arp_spa = 0.0.0.0 (ARP probe, RFC 5227)
++
++    uint32_t target_ip = 0;
++    inet_pton(AF_INET, gw_ip.c_str(), &target_ip);
++    memcpy(frame.arp.arp_tpa, &target_ip, 4);
++
++    struct sockaddr_ll dst = {};
++    dst.sll_family   = AF_PACKET;
++    dst.sll_protocol = htons(ETH_P_ARP);
++    dst.sll_ifindex  = slave_ifindex;  // TX out the slave (specific physical port)
++    dst.sll_halen    = ETH_ALEN;
++    memset(dst.sll_addr, 0xff, ETH_ALEN);
++
++    if (sendto(sock, &frame, sizeof(frame), 0,
++               reinterpret_cast<struct sockaddr *>(&dst), sizeof(dst)) < 0) {
++        LOG(INFO) << "cfg_confirm_gateway_reachable: sendto failed: " << strerror(errno);
++        close(sock);
+         return false;
+     }
+ 
+-    // Step 2: confirm the gateway MAC appears in the bridge FDB for this port.
+-    fp = popen(("bridge fdb show dev " + iface + " 2>/dev/null").c_str(), "r");
+     bool reachable = false;
+-    if (fp) {
+-        std::string mac_lower = mac_str;
+-        for (char &c : mac_lower) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+-        char buf[256] = {};
+-        while (fgets(buf, sizeof(buf), fp) != nullptr) {
+-            std::string line(buf);
+-            for (char &c : line) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+-            reachable = (line.find(mac_lower) != std::string::npos);
+-            if (reachable) break;
++    // Linux updates tv in place — remaining time carries over each iteration.
++    struct timeval tv = {2, 0};
++
++    while (true) {
++        fd_set rfds;
++        FD_ZERO(&rfds);
++        FD_SET(sock, &rfds);
++        if (select(sock + 1, &rfds, nullptr, nullptr, &tv) <= 0)
++            break;
++
++        uint8_t buf[sizeof(frame)];
++        ssize_t n = recv(sock, buf, sizeof(buf), 0);
++        if (n < 0)
++            break;
++        if (n < static_cast<ssize_t>(sizeof(frame)))
++            continue;
++
++        const struct ether_arp *rx =
++            reinterpret_cast<const struct ether_arp *>(buf + sizeof(struct ether_header));
++        if (ntohs(rx->arp_op) == ARPOP_REPLY) {
++            uint32_t reply_ip = 0;
++            memcpy(&reply_ip, rx->arp_spa, 4);
++            if (reply_ip == target_ip) {
++                reachable = true;
++                break;
++            }
+         }
+-        pclose(fp);
+-    } else {
+-        LOG(ERROR) << "cfg_confirm_gateway_reachable: popen failed for bridge fdb show";
+-        return false;
+     }
+ 
+-    LOG(INFO) << "cfg_confirm_gateway_reachable: " << gw_ip << " (" << mac_str << ") "
+-              << (reachable ? "" : "not ") << "reachable on " << iface;
++    close(sock);
++    LOG(INFO) << "cfg_confirm_gateway_reachable: " << gw_ip << " slave=" << iface
++              << " bridge=" << bridge
++              << (reachable ? " reachable" : " unreachable");
+     return reachable;
+ }
+ 
+diff --git a/framework/platform/bpl/include/bpl/bpl_cfg.h b/framework/platform/bpl/include/bpl/bpl_cfg.h
+index 0ec852852..b638fba10 100644
+--- a/framework/platform/bpl/include/bpl/bpl_cfg.h
++++ b/framework/platform/bpl/include/bpl/bpl_cfg.h
+@@ -2070,7 +2070,7 @@ bool cfg_get_dhcp_gateway_ip(const std::string &iface, std::string &gw_ip);
+  * @param [in] gw_ip  Gateway IPv4 address string.
+  * @return true if the gateway MAC is in the bridge FDB for iface, false otherwise.
+  */
+-bool cfg_confirm_gateway_reachable(const std::string &iface, const std::string &gw_ip);
++bool cfg_confirm_gateway_reachable(const std::string &iface, const std::string &bridge, const std::string &gw_ip);
+ #endif // BEEROCKS_RDKB
+ 
+ /**
+-- 
+2.34.1
+
