@@ -1,0 +1,172 @@
+From 2969cace8c00512caf313a8349b213b6fc68d246 Mon Sep 17 00:00:00 2001
+From: Arockiasathish S <arocs@qti.qualcomm.com>
+Date: Wed, 4 Nov 2026 20:08:56 +0530
+Subject: [PATCH] [RDK][MESH] dynamic MLO band reconfiguration via
+ LINK_REMOVE/LINK_ADD
+
+Add BEEROCKS_RDKB-guarded SetMLOPolicy reconfig path that updates MLD
+  group membership without triggering a new M1/M2 exchange.
+
+  ap_wlan_hal.h:
+    Add virtual handle_mld_reconfig(ssid, mld_unit) default (return true)
+    in the BEEROCKS_RDKB block so HAL subclasses can override for platform-
+    specific MLD GROUP/UNGROUP subdoc pushes.
+
+  ap_manager.cpp:
+    Dispatch handle_mld_reconfig() in the BEEROCKS_RDKB branch of the
+    SET_MLD_POLICY_REQUEST handler; log ERROR on failure.
+
+  ap_autoconfiguration_task.cpp:
+    Three changes to handle_agent_ap_mld_configuration_tlv():
+    1. Pre-populate DISABLED_MLDUNIT for every active radio carrying the
+       SSID before the affiliated-AP loop (reconfig path only). Radios
+       listed in the TLV are overwritten by the loop; radios not listed
+       keep DISABLED and are sent LINK_REMOVE after the loop.
+    2. Fallback allocate_mld_unit() when mld_unit is still DISABLED after
+       the registry lookup, so the reconfig path always sends a valid unit
+       instead of -1 (which would LINK_REMOVE all active links).
+    3. Guard the new-iface M1/M2 trigger block with #ifndef BEEROCKS_RDKB
+       so band mask changes on RDK are handled via LINK_REMOVE/LINK_ADD
+       without a new M1/M2 exchange.
+
+Signed-off-by: Arockiasathish S <arocs@qti.qualcomm.com>
+---
+ .../ap_manager/ap_manager.cpp                 |  4 ++
+ .../slave/tasks/ap_autoconfiguration_task.cpp | 63 ++++++++++++++++++-
+ common/beerocks/bwl/include/bwl/ap_wlan_hal.h |  3 +
+ 3 files changed, 68 insertions(+), 2 deletions(-)
+
+diff --git a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
+index 3ca436fae..851359d5a 100644
+--- a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
++++ b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
+@@ -3969,6 +3969,10 @@ void ApManager::handle_cmdu(ieee1905_1::CmduMessageRx &cmdu_rx)
+             LOG(DEBUG) << "Sending VAP DB update notification to slave after handle_mld_reconfig";
+             send_cmdu(cmdu_tx);
+         }
++#elif defined(BEEROCKS_RDKB)
++        if (!ap_wlan_hal->handle_mld_reconfig(request->ssid(), request->mld_unit())) {
++            LOG(ERROR) << "MLD reconfiguration failed for SSID " << request->ssid();
++        }
+ #endif
+ 
+         break;
+diff --git a/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp b/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp
+index cca5f7234..f05290b9e 100644
+--- a/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp
++++ b/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp
+@@ -5271,6 +5271,27 @@ bool ApAutoConfigurationTask::handle_agent_ap_mld_configuration_tlv(
+         AgentDB::sAPMLDConfiguration &current_ap_mld_conf = db->ap_mld_configurations.back();
+         current_ap_mld_conf.mld_config.mld_ssid           = ssid;
+ 
++        // Pre-populate DISABLED_MLDUNIT for every active radio that carries this SSID.
++        // The affiliated-AP loop below overwrites entries for RUIDs listed in the TLV;
++        // radios not listed keep DISABLED and are sent LINK_REMOVE after the loop.
++        // Only needed for the AP MLD Config Request (reconfig) flow.
++#ifdef BEEROCKS_RDKB
++        if (radio_iface.empty()) {
++            for (auto r : db->get_radios_list()) {
++                const std::string &r_iface = r->front.iface_name;
++                for (uint8_t v = 0; v < eBeeRocksIfaceIds::IFACE_TOTAL_VAPS; ++v) {
++                    const auto &bss = r->front.bssids[v];
++                    if (bss.active && bss.ssid == ssid) {
++                        auto &info        = m_ap_mld_requests_infos[r_iface][ssid];
++                        info.mld_unit     = DISABLED_MLDUNIT;
++                        info.whm_mld_unit = DISABLED_MLDUNIT;
++                        break;
++                    }
++                }
++            }
++        }
++#endif // BEEROCKS_RDKB
++
+         // If this SSID already had an mld_unit resolved in a previous call (via
+         // allocate_mld_unit), reuse it now rather than leaving it deferred. This is what
+         // makes an AP MLD Configuration Request (add/remove Affiliated AP reconfiguration,
+@@ -5297,8 +5318,17 @@ bool ApAutoConfigurationTask::handle_agent_ap_mld_configuration_tlv(
+                 current_ap_mld_conf.mld_config.mld_unit = registry_it->second;
+             }
+         }
+-        // If still unresolved, leave it deferred — populate_mld_id_in_bss_infos resolves it
+-        // via allocate_mld_unit once this SSID is processed there.
++        // If still unresolved (M2 carried no MLD TLV so prev_ap_mld_requests and the registry
++        // are both empty), allocate a stable fallback unit now so the reconfig path sends a
++        // valid mld_unit to AP manager instead of DISABLED_MLDUNIT=-1 (which would trigger
++        // LINK_REMOVE for all active links). populate_mld_id_in_bss_infos overwrites with the
++        // lookup-table value (range 3-9) when M2 delivers an MLD TLV; allocate_mld_unit uses
++        // the fallback range (10+), so there is no collision.
++#ifdef BEEROCKS_RDKB
++        if (current_ap_mld_conf.mld_config.mld_unit == DISABLED_MLDUNIT) {
++            current_ap_mld_conf.mld_config.mld_unit = allocate_mld_unit(ssid);
++        }
++#endif // BEEROCKS_RDKB
+ 
+         if (ap_mld.modes().str) {
+             current_ap_mld_conf.mld_config.mld_mode = AgentDB::sMLDConfiguration::mode(
+@@ -5418,6 +5448,31 @@ bool ApAutoConfigurationTask::handle_agent_ap_mld_configuration_tlv(
+         }
+     }
+ 
++    // Send LINK_REMOVE for radios excluded by the controller's band mask.
++    // These are entries pre-populated with DISABLED_MLDUNIT (by the injection above)
++    // that were NOT overwritten by the affiliated-AP loop, meaning the controller did
++    // not list that radio as an affiliated AP for this SSID.
++#ifdef BEEROCKS_RDKB
++    if (radio_iface.empty()) {
++        for (auto radio : db->get_radios_list()) {
++            const std::string &iface = radio->front.iface_name;
++            auto iface_it            = m_ap_mld_requests_infos.find(iface);
++            if (iface_it == m_ap_mld_requests_infos.end()) {
++                continue;
++            }
++            for (const auto &ssid_kv : iface_it->second) {
++                if (ssid_kv.second.mld_unit == DISABLED_MLDUNIT) {
++                    LOG(DEBUG) << "MLO band exclude -> LINK_REMOVE: iface=" << iface
++                               << " ssid=" << ssid_kv.first;
++                    send_ap_mld_configuration(iface, ssid_kv.first, DISABLED_MLDUNIT,
++                                              DISABLED_MLDUNIT,
++                                              AgentDB::sMLDConfiguration::mode::NONE, true);
++                }
++            }
++        }
++    }
++#endif // BEEROCKS_RDKB
++
+     // Update mld_id to DISABLED_MLDUNIT for missing links
+     // Lambda to process missing MLD links for a given radio interface
+     auto process_missing_mld_links = [&](const std::string &iface_name) {
+@@ -5455,6 +5510,9 @@ bool ApAutoConfigurationTask::handle_agent_ap_mld_configuration_tlv(
+     // the AP MLD configuration request arrived, resulting in mld_id=-1 for all its BSSes.
+     // Now that the MLD config is known, force a new M1/M2 exchange so the controller
+     // can send the correct MLD IDs for this radio.
++    // On BEEROCKS_RDKB, band mask changes are handled via LINK_REMOVE/LINK_ADD without
++    // requiring a new M1/M2 exchange.
++#ifndef BEEROCKS_RDKB
+     for (const auto &new_iface_kv : m_ap_mld_requests_infos) {
+         const auto &iface_name = new_iface_kv.first;
+         if (prev_ap_mld_requests.find(iface_name) == prev_ap_mld_requests.end()) {
+@@ -5473,6 +5531,7 @@ bool ApAutoConfigurationTask::handle_agent_ap_mld_configuration_tlv(
+             }
+         }
+     }
++#endif // BEEROCKS_RDKB
+ 
+     return true;
+ }
+diff --git a/common/beerocks/bwl/include/bwl/ap_wlan_hal.h b/common/beerocks/bwl/include/bwl/ap_wlan_hal.h
+index 2635dbd28..af1b32312 100644
+--- a/common/beerocks/bwl/include/bwl/ap_wlan_hal.h
++++ b/common/beerocks/bwl/include/bwl/ap_wlan_hal.h
+@@ -1075,6 +1075,9 @@ public:
+                                         const std::string &bss,
+                                         std::string &wds_iface) = 0;
+ 
++#elif defined(BEEROCKS_RDKB)
++    virtual bool handle_mld_reconfig(std::string target_ssid, int8_t mld_unit) { return true; }
++
+ #endif
+     /**
+      * @brief Dynamically update the Multi-AP hop count in the assocresp_elements
+-- 
+2.34.1
+
