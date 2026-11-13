@@ -1,0 +1,1803 @@
+From 7cafb14c2217357a8e8c0a161daab5888015b3a4 Mon Sep 17 00:00:00 2001
+From: Girija P <gpandiya@qti.qualcomm.com>
+Date: Fri, 13 Nov 2026 10:13:04 +0530
+Subject: [PATCH] Wi-Fi Backhaul: harden backhaul recovery and AP re-onboarding
+
+Check live, policy-eligible wired and wireless connectivity throughout the
+power-save recovery cycle, and restore the correct backhaul metadata and FSM
+state when connectivity returns. Synchronize HAL VAP inventory, require
+correlated snapshots before WSC M1, and defer overlapping onboarding triggers.
+
+Clean up per-radio MLD link and primary-interface state on removal. Make the
+CLI renew sequence unicast-only, farthest remote agents first and local agent
+last, to avoid duplicate renews. Temporarily ignore unrelated
+INTERFACE-DISABLED events as an MLO workaround.
+
+Signed-off-by: Girija P <gpandiya@qti.qualcomm.com>
+---
+ .../ap_manager/ap_manager.cpp                 |  66 ++-
+ .../fronthaul_manager/ap_manager/ap_manager.h |   2 +-
+ .../backhaul_manager/backhaul_manager.cpp     | 313 ++++++++++++--
+ .../slave/backhaul_manager/backhaul_manager.h |  30 +-
+ .../slave/tasks/ap_autoconfiguration_task.cpp | 388 +++++++++++++++---
+ .../slave/tasks/ap_autoconfiguration_task.h   |  17 +-
+ .../bwl/nl80211/ap_wlan_hal_nl80211.cpp       | 141 +++++--
+ .../tlvf/beerocks_message_apmanager.h         |   6 +
+ .../tlvf/beerocks_message_apmanager.cpp       |  32 ++
+ .../tlvf/beerocks_message_apmanager.yaml      |   2 +
+ .../src/beerocks/master/son_management.cpp    |   2 +-
+ .../tasks/ap_config_renew_sequencer_task.cpp  |  32 +-
+ .../tasks/ap_config_renew_sequencer_task.h    |  12 +-
+ 13 files changed, 873 insertions(+), 170 deletions(-)
+
+diff --git a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
+index 1d2b76516..7d828bfdc 100644
+--- a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
++++ b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
+@@ -99,13 +99,13 @@ private:
+ /////////////////////////// Local Module Functions ///////////////////////////
+ //////////////////////////////////////////////////////////////////////////////
+ 
+-static void copy_vaps_info_and_type(std::shared_ptr<bwl::ap_wlan_hal> &ap_wlan_hal,
++static bool copy_vaps_info_and_type(std::shared_ptr<bwl::ap_wlan_hal> &ap_wlan_hal,
+                                     beerocks_message::sVapInfo vaps[],
+                                     beerocks_message::sVapType vap_types[])
+ {
+-    if (!ap_wlan_hal->refresh_vaps_info()) {
++    const bool refresh_succeeded = ap_wlan_hal->refresh_vaps_info();
++    if (!refresh_succeeded) {
+         LOG(ERROR) << "Failed to refresh vaps info!";
+-        return;
+     }
+ 
+     const auto &radio_vaps = ap_wlan_hal->get_radio_info().available_vaps;
+@@ -186,6 +186,8 @@ static void copy_vaps_info_and_type(std::shared_ptr<bwl::ap_wlan_hal> &ap_wlan_h
+         beerocks::string_utils::copy_string(vap_types[i].vap_label, curr_vap.vap_label.c_str(),
+                                             beerocks::message::VAP_LABEL_MAX_LENGTH);
+     }
++
++    return refresh_succeeded;
+ }
+ 
+ static void build_channels_list(ieee1905_1::CmduMessageTx &cmdu_tx,
+@@ -1217,7 +1219,10 @@ void ApManager::handle_virtual_bss_request(ieee1905_1::CmduMessageRx &cmdu_rx)
+ 
+         // refresh the vaps info.
+         // TODO: re-visit after PPM-1923 is fixed.
+-        handle_aps_update_list();
++        if (!handle_aps_update_list()) {
++            LOG(ERROR) << "Failed publishing VAP inventory after virtual BSS update on "
++                       << m_iface;
++        }
+ 
+         // If we get here, we handled the creation successfully.
+         send_virtual_bss_response(virtual_bss_creation_tlv->radio_uid(),
+@@ -2948,6 +2953,12 @@ void ApManager::handle_cmdu(ieee1905_1::CmduMessageRx &cmdu_rx)
+                 LOG(DEBUG) << "post-failure radio refresh result="
+                            << (refresh_ok ? "SUCCESS" : "FAILURE")
+                            << " radio=" << m_iface;
++                // update_vap_credentials() can partially create/remove interfaces before
++                // reporting failure. Publish that actual post-failure inventory before the
++                // failure response can cause the Agent to retry WSC M1/M2.
++                if (!handle_aps_update_list()) {
++                    LOG(ERROR) << "Failed publishing post-failure VAP inventory for " << m_iface;
++                }
+                 send_credentials_update_failure_response();
+                 return;
+             }
+@@ -3037,6 +3048,11 @@ void ApManager::handle_cmdu(ieee1905_1::CmduMessageRx &cmdu_rx)
+             }
+             if (all_vaps_enabled == false || all_mld_updated == false) {
+                 LOG(ERROR) << "All the vaps are not yet enabled or mld updated";
++                ap_wlan_hal->refresh_radio_info();
++                if (!handle_aps_update_list()) {
++                    LOG(ERROR) << "Failed publishing incomplete VAP inventory for " << m_iface;
++                }
++                send_credentials_update_failure_response();
+                 return;
+             }
+ 
+@@ -3075,6 +3091,11 @@ void ApManager::handle_cmdu(ieee1905_1::CmduMessageRx &cmdu_rx)
+ #endif
+ 
+             // The 'available_vaps' container is cleared and filled inside update_vap_credentials()
++            // Send the complete post-transaction inventory before the response. The Agent uses
++            // this snapshot to reconcile AgentDB before treating the credentials update as done.
++            if (!handle_aps_update_list()) {
++                LOG(ERROR) << "Failed publishing post-update VAP inventory for " << m_iface;
++            }
+             auto response = message_com::create_vs_message<
+                 beerocks_message::cACTION_APMANAGER_WIFI_CREDENTIALS_UPDATE_RESPONSE>(cmdu_tx);
+             const auto &radio_vaps              = ap_wlan_hal->get_radio_info().available_vaps;
+@@ -3494,7 +3515,13 @@ void ApManager::handle_cmdu(ieee1905_1::CmduMessageRx &cmdu_rx)
+     }
+     case beerocks_message::ACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_REQUEST: {
+         LOG(INFO) << "handle ACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_REQUEST";
+-        if (!handle_aps_update_list()) {
++        auto request = beerocks_header->addClass<
++            beerocks_message::cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_REQUEST>();
++        if (!request) {
++            LOG(ERROR) << "Failed reading VAPS_LIST_UPDATE_REQUEST";
++            return;
++        }
++        if (!handle_aps_update_list(request->request_id())) {
+             LOG(ERROR) << "Failed notifying vaps list update!";
+             return;
+         }
+@@ -4162,6 +4189,12 @@ bool ApManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t event_ptr)
+ 
+         auto msg = static_cast<bwl::sHOSTAP_ENABLED_NOTIFICATION *>(data);
+         handle_ap_enabled(msg->vap_id);
++        // AP_ENABLED may be the first indication that a newly-created VAP now has a real
++        // BSSID. Publish the full inventory as well as the per-VAP event so the Agent can
++        // rebuild entries that were not present in its previous snapshot.
++        if (!handle_aps_update_list()) {
++            LOG(ERROR) << "Failed publishing VAP inventory after AP_ENABLED on " << m_iface;
++        }
+ 
+     } break;
+ 
+@@ -5024,11 +5057,19 @@ bool ApManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t event_ptr)
+             }
+         }
+ #endif
++
++        // A per-VAP disable can remove the VAP from hostapd's inventory without a
++        // credentials-update transaction. Reconcile the Agent's complete BSS list so its
++        // subsequent local-vs-requested matching does not count a removed VAP as active.
++        if (msg->vap_id != beerocks::IFACE_RADIO_ID && !handle_aps_update_list()) {
++            LOG(WARNING) << "Failed publishing VAP inventory after AP_DISABLED on " << m_iface;
++        }
+     } break;
+     case Event::Interface_Disabled: {
+-
+-        LOG(ERROR) << "Interface_Disabled event!";
+-        m_state = eApManagerState::TERMINATED;
++        // Temporarily ignore this event. In MLO configurations, hostapd can deliver
++        // INTERFACE-DISABLED events for links that do not belong to this AP Manager;
++        // terminating here disconnects the Agent and can trigger an agent reset.
++        LOG(WARNING) << "Ignoring Interface_Disabled event (temporary test workaround)";
+ 
+     } break;
+ 
+@@ -5972,7 +6013,7 @@ void ApManager::send_heartbeat()
+     send_cmdu(cmdu_tx);
+ }
+ 
+-bool ApManager::handle_aps_update_list()
++bool ApManager::handle_aps_update_list(uint32_t request_id)
+ {
+     auto notification = message_com::create_vs_message<
+         beerocks_message::cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_NOTIFICATION>(cmdu_tx);
+@@ -5981,8 +6022,11 @@ bool ApManager::handle_aps_update_list()
+         return false;
+     }
+ 
+-    copy_vaps_info_and_type(ap_wlan_hal, notification->params().vaps,
+-                            notification->vap_type_list().vap_types);
++    notification->request_id() = request_id;
++    if (!copy_vaps_info_and_type(ap_wlan_hal, notification->params().vaps,
++                                 notification->vap_type_list().vap_types)) {
++        return false;
++    }
+     notification->radio_in_cac() = ap_wlan_hal->get_radio_info().update_deferred_for_cac;
+ 
+     LOG(DEBUG) << "Sending Vap List update to controller";
+diff --git a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.h b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.h
+index 732d59489..f9e16572c 100644
+--- a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.h
++++ b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.h
+@@ -179,7 +179,7 @@ private:
+     bool hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t event_ptr);
+     void handle_hostapd_attached();
+     bool handle_ap_enabled(int vap_id);
+-    bool handle_aps_update_list();
++    bool handle_aps_update_list(uint32_t request_id = 0);
+     void fill_cs_params(beerocks_message::sApChannelSwitch &params);
+     void fill_sr_params(beerocks_message::sSpatialReuseParams &params);
+     bool create_ap_wlan_hal();
+diff --git a/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.cpp b/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.cpp
+index f0755d362..c2dc03d2f 100644
+--- a/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.cpp
++++ b/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.cpp
+@@ -1373,11 +1373,16 @@ bool BackhaulManager::backhaul_fsm_main(bool &skip_select)
+             if (m_eth_link_up || is_local_agent_without_backhaul()) {
+                 schedule_wired_teardown_powersave_enable();
+             }
+-            // Backend-generic backhaul-loss recovery cycle: if there's no backhaul
+-            // connectivity at all and every radio's VAP teardown is confirmed, start the
+-            // EP toggle / 6G-powersave cycle. The event-driven path also calls this helper
+-            // when the last teardown or bSTA disconnect notification arrives.
+-            maybe_start_backhaul_recovery_cycle_if_ready();
++            // The Ethernet status above is an active check. When it found a policy-eligible
++            // wired backhaul, skip the recovery readiness check; otherwise let the recovery
++            // start path perform its own live check (rather than trusting m_eth_link_up).
++            const bool wired_backhaul_allowed =
++                m_selected_backhaul.empty() || m_selected_backhaul == DEV_SET_ETH;
++            if (!eth_link_up || !wired_backhaul_allowed) {
++                // The event-driven path also checks when the last teardown or bSTA disconnect
++                // notification arrives.
++                maybe_start_backhaul_recovery_cycle_if_ready();
++            }
+ #endif
+ 
+             if (eth_link_up != m_eth_link_up) {
+@@ -5070,19 +5075,53 @@ void BackhaulManager::cancel_backhaul_steering_operation()
+ #if defined(USE_PRPLMESH_NLHAL) || defined(USE_PRPLMESH_WHM)
+ bool BackhaulManager::is_backhaul_fully_disconnected()
+ {
+-    if (m_eth_link_up) {
+-        return false;
+-    }
+-
++    // A connected bSTA is already a live backhaul, so avoid probing Ethernet in that case.
+     for (auto &radio_info : m_radios_info) {
+         if (radio_info->sta_wlan_hal && radio_info->sta_wlan_hal->is_connected()) {
+             return false;
+         }
+     }
+ 
++    std::string selected_wired_iface;
++    if (find_reachable_wired_backhaul_iface(selected_wired_iface)) {
++        LOG(DEBUG) << "Live wired backhaul detected on " << selected_wired_iface
++                   << " while checking recovery-cycle connectivity";
++        return false;
++    }
++
+     return true;
+ }
+ 
++bool BackhaulManager::find_reachable_wired_backhaul_iface(std::string &selected_iface)
++{
++    selected_iface.clear();
++
++    auto db = AgentDB::get();
++    const bool wired_backhaul_allowed =
++        m_selected_backhaul.empty() || m_selected_backhaul == DEV_SET_ETH;
++    if (db->device_conf.local_gw || !wired_backhaul_allowed) {
++        return false;
++    }
++
++    const auto &configured_wired_iface = db->ethernet.wan.iface_name;
++    const bool configured_iface_up =
++        !configured_wired_iface.empty() &&
++        beerocks::net::network_utils::linux_iface_is_up_and_running(configured_wired_iface);
++    if (configured_iface_up && is_collocated_veth_wired_onboarding()) {
++        const auto bridge_ifaces = beerocks::net::network_utils::linux_get_iface_list_from_bridge(
++            db->bridge.iface_name);
++        if (std::find(bridge_ifaces.begin(), bridge_ifaces.end(), configured_wired_iface) !=
++            bridge_ifaces.end()) {
++            selected_iface = configured_wired_iface;
++            return true;
++        }
++    }
++
++    // Match the normal ENABLED selection policy: a non-veth wired link must be an UP bridge
++    // member with gateway reachability, not merely a stale positive m_eth_link_up value.
++    return select_gateway_reachable_eth_interface(selected_iface);
++}
++
+ #endif
+ 
+ #if defined(USE_PRPLMESH_WHM) || defined(USE_PRPLMESH_NLHAL)
+@@ -5127,14 +5166,14 @@ bool BackhaulManager::is_local_agent_without_backhaul()
+ void BackhaulManager::maybe_start_backhaul_recovery_cycle_if_ready()
+ {
+     LOG(DEBUG) << "Recovery readiness: all_radios_disabled=" << all_radios_disabled()
+-               << ", all_vaps_teardown_confirmed=" << all_radios_teardown_confirmed()
+-               << ", fully_disconnected=" << is_backhaul_fully_disconnected();
++               << ", all_vaps_teardown_confirmed=" << all_radios_teardown_confirmed();
+ 
+-    if (!all_radios_disabled() || !all_radios_teardown_confirmed() ||
+-        !is_backhaul_fully_disconnected()) {
++    if (!all_radios_disabled() || !all_radios_teardown_confirmed()) {
+         return;
+     }
+ 
++    // maybe_start_backhaul_recovery_cycle() performs the live connectivity check before
++    // arming the cycle; do not gate that decision solely on the cached Ethernet flag here.
+     maybe_start_backhaul_recovery_cycle();
+ }
+ 
+@@ -5388,20 +5427,21 @@ void BackhaulManager::maybe_start_backhaul_recovery_cycle(bool require_teardown_
+         return;
+     }
+ 
+-    if (!is_backhaul_fully_disconnected() || !all_radios_disabled() ||
+-        (require_teardown_confirmation && !all_radios_teardown_confirmed())) {
++    if (!all_radios_disabled() ||
++        (require_teardown_confirmation && !all_radios_teardown_confirmed()) ||
++        !is_backhaul_fully_disconnected()) {
+         return;
+     }
+ 
+     LOG(INFO) << "No backhaul connectivity (wired nor wireless) and all radios are disabled - "
+                  "starting backhaul-loss recovery cycle";
+     m_backhaul_recovery_cycle_active = true;
+-    recovery_cycle_stage1_enable_ep();
++    recovery_cycle_stage1_enable_ep(true);
+ }
+ 
+-void BackhaulManager::recovery_cycle_stage1_enable_ep()
++void BackhaulManager::recovery_cycle_stage1_enable_ep(bool connectivity_already_checked)
+ {
+-    if (!is_backhaul_fully_disconnected()) {
++    if (!connectivity_already_checked && !is_backhaul_fully_disconnected()) {
+         LOG(INFO) << "Backhaul connectivity restored before recovery cycle stage 1 could run - "
+                      "stopping cycle";
+         recovery_cycle_stop();
+@@ -5565,7 +5605,7 @@ void BackhaulManager::recovery_cycle_stage2_recheck()
+                      "powersave stage; endpoint disable will be tied to powersave-enable";
+         // Start a fresh round. It will wait 15 seconds before sending powersave-enable(true),
+         // then wait four minutes before sending powersave-disable(false).
+-        recovery_cycle_stage1_enable_ep();
++        recovery_cycle_stage1_enable_ep(true);
+         return;
+     }
+ 
+@@ -5575,6 +5615,12 @@ void BackhaulManager::recovery_cycle_stage2_recheck()
+ 
+ void BackhaulManager::recovery_cycle_stage3_powersave_enable()
+ {
++    if (!is_backhaul_fully_disconnected()) {
++        LOG(INFO) << "Backhaul connectivity restored before powersave-enable - stopping cycle";
++        recovery_cycle_stop();
++        return;
++    }
++
+     // Keep an explicit 15-second settle interval after powersave-enable before trying to
+     // re-enable endpoints and reconnect the bSTA.
+     auto schedule_endpoint_enable = [this]() {
+@@ -5601,6 +5647,12 @@ void BackhaulManager::recovery_cycle_stage3_powersave_enable()
+                                                     int fd, beerocks::EventLoop &loop) {
+                 m_timer_manager->remove_timer(fd);
+                 m_recovery_cycle_timer = beerocks::net::FileDescriptor::invalid_descriptor;
++                if (!is_backhaul_fully_disconnected()) {
++                    LOG(INFO) << "Backhaul connectivity restored before 6 GHz powersave-enable - "
++                                 "stopping cycle";
++                    recovery_cycle_stop();
++                    return true;
++                }
+                 send_6g_powersave_request(true);
+                 schedule_endpoint_enable();
+                 return true;
+@@ -5615,6 +5667,12 @@ void BackhaulManager::recovery_cycle_stage3_powersave_enable()
+ 
+ void BackhaulManager::recovery_cycle_stage4_powersave_disable()
+ {
++    if (!is_backhaul_fully_disconnected()) {
++        LOG(INFO) << "Backhaul connectivity restored before powersave-disable - stopping cycle";
++        recovery_cycle_stop();
++        return;
++    }
++
+     auto schedule_endpoint_enable = [this]() {
+         m_timer_manager->remove_timer(m_recovery_cycle_timer);
+         m_recovery_cycle_timer = m_timer_manager->add_timer(
+@@ -5641,6 +5699,12 @@ void BackhaulManager::recovery_cycle_stage4_powersave_disable()
+                                                     int fd, beerocks::EventLoop &loop) {
+                 m_timer_manager->remove_timer(fd);
+                 m_recovery_cycle_timer = beerocks::net::FileDescriptor::invalid_descriptor;
++                if (!is_backhaul_fully_disconnected()) {
++                    LOG(INFO) << "Backhaul connectivity restored before 6 GHz powersave-disable - "
++                                 "stopping cycle";
++                    recovery_cycle_stop();
++                    return true;
++                }
+                 send_6g_powersave_request(false);
+                 schedule_endpoint_enable();
+                 return true;
+@@ -5658,7 +5722,7 @@ void BackhaulManager::recovery_cycle_stage5_loop_or_stop()
+ {
+     if (is_backhaul_fully_disconnected()) {
+         LOG(INFO) << "Backhaul recovery cycle stage 5: still no connectivity - repeating cycle";
+-        recovery_cycle_stage1_enable_ep();
++        recovery_cycle_stage1_enable_ep(true);
+         return;
+     }
+ 
+@@ -5673,36 +5737,203 @@ void BackhaulManager::recovery_cycle_stop()
+         m_recovery_cycle_timer = beerocks::net::FileDescriptor::invalid_descriptor;
+     }
+ 
+-    if (m_eFSMState != EState::CONNECTED && m_eFSMState != EState::OPERATIONAL) {
+-        LOG(INFO) << "Backhaul recovery cycle: forcing FSM to CONNECTED (wired backhaul "
+-                     "recovered while FSM was paused)";
+-        auto db                        = AgentDB::get();
+-        std::string selected_eth_iface = db->ethernet.wan.iface_name;
+-        if ((selected_eth_iface.empty() ||
+-             !beerocks::net::network_utils::linux_iface_is_up_and_running(selected_eth_iface) ||
+-             !is_gateway_reachable_via_interface(selected_eth_iface)) &&
+-            !select_gateway_reachable_eth_interface(selected_eth_iface)) {
+-            LOG(ERROR) << "Backhaul recovery cycle: cannot force CONNECTED, no wired backhaul "
+-                          "interface is available";
++    auto cancel_endpoint_settle_timers = [this]() {
++        for (auto &radio_info : m_radios_info) {
++            if (radio_info->powersave_disable_endpoint_wait_timer !=
++                beerocks::net::FileDescriptor::invalid_descriptor) {
++                m_timer_manager->remove_timer(radio_info->powersave_disable_endpoint_wait_timer);
++                radio_info->powersave_disable_endpoint_wait_timer =
++                    beerocks::net::FileDescriptor::invalid_descriptor;
++            }
++            radio_info->powersave_disable_endpoint_wait_until = {};
++        }
++    };
++
++    // The recovery cycle is not allowed to bypass the normal lifecycle gates. In these states,
++    // leave transport selection to the next explicit FSM enable/restart instead of reporting a
++    // connection before onboarding is permitted to run.
++    if (m_eFSMState == EState::INIT || m_eFSMState == EState::WAIT_ENABLE ||
++        m_eFSMState == EState::STOPPED) {
++        cancel_endpoint_settle_timers();
++        m_backhaul_recovery_cycle_active = false;
++        LOG(INFO) << "Backhaul recovery cycle stopped in " << FSM_CURR_STATE_STR
++                  << "; preserving FSM lifecycle state";
++        return;
++    }
++
++    auto db = AgentDB::get();
++    const auto previous_connection_type = db->backhaul.connection_type;
++    const auto previous_selected_iface  = db->backhaul.selected_iface_name;
++    const auto previous_selected_radio  = db->backhaul.selected_iface_radio_mac;
++    const auto previous_backhaul_bssid  = db->backhaul.backhaul_bssid;
++    const bool previous_eth_link_up     = m_eth_link_up;
++
++    // The recovery cycle can finish because either transport came back, or because a radio was
++    // enabled while the cycle owned reconnection. Re-check the live transports here: the cached
++    // m_eth_link_up value may be stale while backhaul_fsm_main() is paused.
++    std::string recovered_wired_iface;
++    const bool wired_recovered =
++        find_reachable_wired_backhaul_iface(recovered_wired_iface);
++
++    auto has_usable_sta_connection = [](const std::shared_ptr<sRadioInfo> &info) {
++        return info && !info->sta_iface.empty() && info->sta_wlan_hal &&
++               info->sta_wlan_hal->is_connected() &&
++               tlvf::mac_from_string(info->sta_wlan_hal->get_bssid()) !=
++                   net::network_utils::ZERO_MAC;
++    };
++    auto find_connected_sta = [this, &has_usable_sta_connection](const std::string &iface)
++        -> std::shared_ptr<sRadioInfo> {
++        if (iface.empty()) {
++            return {};
++        }
++        auto it = std::find_if(m_radios_info.begin(), m_radios_info.end(), [&](const auto &info) {
++            return info && info->sta_iface == iface && has_usable_sta_connection(info);
++        });
++        return it == m_radios_info.end() ? std::shared_ptr<sRadioInfo>{} : *it;
++    };
++
++    // Preserve the current selected bSTA when it is still connected. Otherwise prefer an MLO
++    // anchor link, then any connected STA, matching WAIT_WPS's connected-link selection policy.
++    std::shared_ptr<sRadioInfo> recovered_wireless_radio;
++    if (m_selected_backhaul != DEV_SET_ETH) {
++        if (!m_selected_backhaul.empty()) {
++            const auto selected_radio_mac = tlvf::mac_from_string(m_selected_backhaul);
++            auto it = std::find_if(m_radios_info.begin(), m_radios_info.end(),
++                                   [&](const auto &info) {
++                                       return info && info->radio_mac == selected_radio_mac &&
++                                              has_usable_sta_connection(info);
++                                   });
++            if (it != m_radios_info.end()) {
++                recovered_wireless_radio = *it;
++            }
+         } else {
+-            select_wired_backhaul_iface(selected_eth_iface);
+-            FSM_MOVE_STATE(CONNECTED);
++            recovered_wireless_radio = find_connected_sta(db->backhaul.selected_iface_name);
++            if (!recovered_wireless_radio) {
++                recovered_wireless_radio =
++                    find_connected_sta(db->backhaul.mlo_primary_bsta_iface);
++            }
++            if (!recovered_wireless_radio) {
++                auto it = std::find_if(m_radios_info.begin(), m_radios_info.end(),
++                                       [&](const auto &info) {
++                                           return has_usable_sta_connection(info) &&
++                                                  info->sta_wlan_hal
++                                                          ->get_multi_ap_primary_vlan_id() != 0;
++                                       });
++                if (it != m_radios_info.end()) {
++                    recovered_wireless_radio = *it;
++                }
++            }
++            if (!recovered_wireless_radio) {
++                auto it = std::find_if(m_radios_info.begin(), m_radios_info.end(),
++                                       has_usable_sta_connection);
++                if (it != m_radios_info.end()) {
++                    recovered_wireless_radio = *it;
++                }
++            }
+         }
+     }
+ 
+-    for (auto &radio_info : m_radios_info) {
+-        if (radio_info->powersave_disable_endpoint_wait_timer !=
+-            beerocks::net::FileDescriptor::invalid_descriptor) {
+-            m_timer_manager->remove_timer(radio_info->powersave_disable_endpoint_wait_timer);
+-            radio_info->powersave_disable_endpoint_wait_timer =
+-                beerocks::net::FileDescriptor::invalid_descriptor;
++    if (wired_recovered) {
++        db->ethernet.wan.iface_name          = recovered_wired_iface;
++        db->backhaul.connection_type         = AgentDB::sBackhaul::eConnectionType::Wired;
++        db->backhaul.selected_iface_name     = recovered_wired_iface;
++        db->backhaul.selected_iface_radio_mac = net::network_utils::ZERO_MAC;
++        db->backhaul.backhaul_bssid           = {};
++        db->backhaul.mlo_primary_bsta_iface.clear();
++        m_eth_link_up                         = true;
++
++        const bool switching_from_wireless =
++            previous_connection_type == AgentDB::sBackhaul::eConnectionType::Wireless;
++        m_backhaul_switch = switching_from_wireless;
++        m_prev_bh_connection = switching_from_wireless ? backhaul_connection::Wireless
++                                                       : backhaul_connection::Invalid;
++
++        LOG(INFO) << "Backhaul recovery cycle: verified wired connectivity on "
++                  << recovered_wired_iface;
++        if ((m_eFSMState != EState::CONNECTED && m_eFSMState != EState::OPERATIONAL) ||
++            previous_connection_type != AgentDB::sBackhaul::eConnectionType::Wired ||
++            previous_selected_iface != recovered_wired_iface || !previous_eth_link_up) {
++            FSM_MOVE_STATE(CONNECTED);
+         }
+-        radio_info->powersave_disable_endpoint_wait_until = {};
++    } else if (recovered_wireless_radio) {
++        const auto recovered_wireless_iface = recovered_wireless_radio->sta_iface;
++        const auto recovered_wireless_bssid =
++            tlvf::mac_from_string(recovered_wireless_radio->sta_wlan_hal->get_bssid());
++        auto recovered_wireless_radio_mac = recovered_wireless_radio->radio_mac;
++        if (recovered_wireless_radio_mac == net::network_utils::ZERO_MAC) {
++            auto radio = db->radio(recovered_wireless_iface);
++            if (radio) {
++                recovered_wireless_radio_mac = radio->front.iface_mac;
++            }
++        }
++        db->backhaul.connection_type         = AgentDB::sBackhaul::eConnectionType::Wireless;
++        db->backhaul.selected_iface_name     = recovered_wireless_iface;
++        db->backhaul.selected_iface_radio_mac = recovered_wireless_radio_mac;
++        db->backhaul.backhaul_bssid           = recovered_wireless_bssid;
++        if (recovered_wireless_radio->sta_wlan_hal->get_multi_ap_primary_vlan_id() != 0) {
++            db->backhaul.mlo_primary_bsta_iface = recovered_wireless_iface;
++        } else if (!find_connected_sta(db->backhaul.mlo_primary_bsta_iface)) {
++            db->backhaul.mlo_primary_bsta_iface.clear();
++        }
++        m_eth_link_up                         = false;
++
++        const bool switching_from_wired =
++            previous_connection_type == AgentDB::sBackhaul::eConnectionType::Wired ||
++            previous_eth_link_up;
++        m_backhaul_switch = switching_from_wired;
++        m_prev_bh_connection = switching_from_wired ? backhaul_connection::Wired
++                                                    : backhaul_connection::Invalid;
++
++        LOG(INFO) << "Backhaul recovery cycle: verified wireless connectivity on "
++                  << recovered_wireless_iface << " (BSSID=" << recovered_wireless_bssid << ")";
++        if ((m_eFSMState != EState::CONNECTED && m_eFSMState != EState::OPERATIONAL) ||
++            previous_connection_type != AgentDB::sBackhaul::eConnectionType::Wireless ||
++            previous_selected_iface != recovered_wireless_iface ||
++            previous_selected_radio != recovered_wireless_radio_mac ||
++            previous_backhaul_bssid != recovered_wireless_bssid || previous_eth_link_up) {
++            FSM_MOVE_STATE(CONNECTED);
++        }
++    } else {
++        // No policy-valid transport was found. This can happen when a radio-enable notification
++        // ends the cycle before its bSTA reconnects, or when the cached connectivity check was
++        // stale.
++        m_eth_link_up = false;
++        db->backhaul.connection_type = AgentDB::sBackhaul::eConnectionType::Invalid;
++        db->backhaul.selected_iface_name.clear();
++        db->backhaul.selected_iface_radio_mac = net::network_utils::ZERO_MAC;
++        db->backhaul.backhaul_bssid           = {};
++        db->backhaul.mlo_primary_bsta_iface.clear();
++        m_backhaul_switch     = false;
++        m_prev_bh_connection = backhaul_connection::Invalid;
++
++        const bool any_sta_connected = std::any_of(
++            m_radios_info.begin(), m_radios_info.end(), [](const auto &radio_info) {
++                return radio_info->sta_wlan_hal && radio_info->sta_wlan_hal->is_connected();
++            });
++        if (all_radios_disabled() && !any_sta_connected) {
++            LOG(WARNING) << "Backhaul recovery cycle: no valid backhaul despite recovery signal; "
++                            "all radios remain disabled, retrying cycle";
++            recovery_cycle_stage1_enable_ep(true);
++            return;
++        }
++
++        cancel_endpoint_settle_timers();
++
++        m_backhaul_recovery_cycle_active = false;
++        m_backhaul_switch = true;
++        if (m_eFSMState != EState::ENABLED) {
++            LOG(INFO) << "Backhaul recovery cycle: no policy-valid backhaul is connected; "
++                         "resuming normal backhaul selection";
++            FSM_MOVE_STATE(ENABLED);
++        }
++        return;
+     }
+ 
++    cancel_endpoint_settle_timers();
++
+     m_backhaul_recovery_cycle_active = false;
+ 
+-    LOG(INFO) << "Backhaul recovery cycle: connectivity restored - triggering re-onboarding "
++    LOG(INFO) << "Backhaul recovery cycle: connectivity verified - triggering re-onboarding "
+                  "(Autoconfig renew) for all radios";
+     auto request = message_com::create_vs_message<
+         beerocks_message::cACTION_BACKHAUL_AUTOCONFIG_RENEW_REQUEST>(cmdu_tx);
+diff --git a/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.h b/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.h
+index 84e10d2c7..3043220d9 100644
+--- a/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.h
++++ b/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.h
+@@ -293,19 +293,22 @@ private:
+     /**
+      * @brief Backend-generic backhaul-loss recovery cycle (EP toggle + radio powersave).
+      *
+-     * Entry point, called periodically from the OPERATIONAL-state poll loop. If there is no
+-     * backhaul connectivity at all (wireless nor wired) and every radio is currently
+-     * radio_disabled, kicks off the 5-stage recovery cycle below and sets
+-     * m_backhaul_recovery_cycle_active, which pauses backhaul_fsm_main() until the cycle exits.
+-     * No-op if the cycle is already running or a precondition isn't met.
++     * Entry point, called from the OPERATIONAL-state poll loop and relevant radio events. If
++     * there is no backhaul connectivity and every radio is currently radio_disabled, verifies
++     * wired connectivity live before setting m_backhaul_recovery_cycle_active, which pauses
++     * backhaul_fsm_main() until the cycle exits. No-op if the cycle is already running or a
++     * precondition isn't met.
+      */
+     void maybe_start_backhaul_recovery_cycle(bool require_teardown_confirmation = true);
+     void maybe_start_backhaul_recovery_cycle_if_ready();
+ #endif
+ 
+ #if defined(USE_PRPLMESH_NLHAL) || defined(USE_PRPLMESH_WHM)
+-    /** @brief true if wired backhaul is down and every configured bSTA is disconnected. */
++    /** @brief True if the live wired and wireless backhauls are disconnected. */
+     bool is_backhaul_fully_disconnected();
++
++    /** @brief Find a live, policy-eligible wired backhaul interface. */
++    bool find_reachable_wired_backhaul_iface(std::string &selected_iface);
+ #endif
+ 
+ #if defined(USE_PRPLMESH_WHM) || defined(USE_PRPLMESH_NLHAL)
+@@ -324,8 +327,11 @@ private:
+     void schedule_wired_teardown_powersave_enable();
+     void arm_powersave_disable_endpoint_settle(std::chrono::seconds settle_time);
+ 
+-    /** @brief Start a recovery round: wait 15s, then send powersave-enable(true). */
+-    void recovery_cycle_stage1_enable_ep();
++    /** @brief Start a recovery round: verify connectivity, then wait 15s before powersave-enable.
++     * @param connectivity_already_checked Skip a duplicate live probe when the caller just made
++     *        the same check.
++     */
++    void recovery_cycle_stage1_enable_ep(bool connectivity_already_checked = false);
+     void recovery_cycle_stage1_wake_powersave();
+     void recovery_cycle_schedule_powersave_dwell();
+     void recovery_cycle_stage1_enable_endpoints();
+@@ -346,9 +352,11 @@ private:
+     void recovery_cycle_stage5_loop_or_stop();
+ 
+     /**
+-     * @brief Ends the recovery cycle: cancels any pending stage timer, resumes normal FSM
+-     * processing, forces the FSM to CONNECTED if it isn't already there (needed when Ethernet,
+-     * not WiFi, is what recovered), and triggers re-onboarding (Autoconfig renew) for all radios.
++     * @brief Ends the recovery cycle after validating the active transport. Restores the
++     * corresponding backhaul metadata and resumes through CONNECTED when a usable link was
++     * recovered; otherwise resumes normal selection when a radio is enabled, or continues the
++     * recovery cycle if every radio remains disabled and no transport is connected. Preserves
++     * lifecycle states and triggers Autoconfig renew only for a verified connection.
+      */
+     void recovery_cycle_stop();
+ #endif
+diff --git a/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp b/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp
+index dce00bdeb..7ee3ed772 100644
+--- a/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp
++++ b/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp
+@@ -375,6 +375,8 @@ template <typename BssConfig> static inline std::string dump_bssconfig_compact(c
+ 
+ static constexpr uint8_t AUTOCONFIG_DISCOVERY_TIMEOUT_SECONDS = 3;
+ static constexpr uint8_t CHANNEL_INFO_WAIT_TIMEOUT_SECONDS    = 10;
++static constexpr uint8_t VAP_LIST_UPDATE_TIMEOUT_SECONDS      = 5;
++static constexpr uint8_t WAIT_IFACES_INSIDE_THE_BRIDGE_TIMEOUT_SECONDS = 30;
+ static constexpr uint8_t kMaxSequentialM2Retries              = 20;
+ 
+ // Minimum spacing between two DPP BSS-configuration sends to ap_manager, so that
+@@ -486,6 +488,35 @@ void ApAutoConfigurationTask::work()
+     for (auto &radios_conf_param_kv : m_radios_conf_params) {
+         const auto &radio_iface = radios_conf_param_kv.first;
+         auto &conf_params       = radios_conf_param_kv.second;
++
++        // DPP retries the last BSS configuration directly (there is no WSC M1). Refresh the
++        // AP Manager inventory first so a partial failed attempt cannot be mistaken for an
++        // empty radio on the retry.
++        if (conf_params.retry_dpp_after_vaps_snapshot) {
++            const auto now = std::chrono::steady_clock::now();
++            if (conf_params.dpp_vaps_snapshot_pending && now < conf_params.dpp_vaps_list_retry_at) {
++                continue;
++            }
++            if (conf_params.dpp_vaps_snapshot_pending) {
++                LOG(WARNING) << "Timed out waiting for DPP VAP inventory on " << radio_iface
++                             << "; requesting a fresh snapshot again";
++                conf_params.dpp_vaps_snapshot_pending = false;
++                conf_params.expected_vaps_list_request_id = 0;
++            }
++            const auto request_id = next_vaps_list_request_id();
++            conf_params.expected_vaps_list_request_id = request_id;
++            if (send_ap_bss_info_update_request(radio_iface, request_id)) {
++                conf_params.dpp_vaps_snapshot_pending = true;
++                conf_params.dpp_vaps_list_retry_at =
++                    now + std::chrono::seconds(VAP_LIST_UPDATE_TIMEOUT_SECONDS);
++            } else {
++                conf_params.expected_vaps_list_request_id = 0;
++                conf_params.dpp_vaps_list_retry_at = now + std::chrono::seconds(1);
++                LOG(WARNING) << "Failed requesting DPP VAP inventory for " << radio_iface;
++            }
++            continue;
++        }
++
+         switch (conf_params.state) {
+         case eState::UNCONFIGURED: {
+             break;
+@@ -655,6 +686,45 @@ void ApAutoConfigurationTask::work()
+                 LOG(DEBUG) << "Waiting for TS VLAN interface before sending M1 for " << radio_iface;
+                 break;
+             }
++
++            // Do not send M1 until AgentDB has a fresh VAP inventory fetched after this
++            // onboarding attempt was scheduled. Request it only after other prerequisites
++            // are ready, so the snapshot remains current when the controller can answer M1.
++            if (!conf_params.m1_vaps_list_refresh_ready) {
++                const auto now = std::chrono::steady_clock::now();
++                if (conf_params.m1_vaps_list_refresh_pending &&
++                    now < conf_params.m1_vaps_list_retry_at) {
++                    break;
++                }
++
++                if (conf_params.m1_vaps_list_refresh_pending) {
++                    LOG(WARNING) << "Timed out waiting for VAP inventory before WSC M1 on "
++                                 << radio_iface << "; requesting a fresh snapshot again";
++                    conf_params.m1_vaps_list_refresh_pending = false;
++                    conf_params.expected_vaps_list_request_id = 0;
++                }
++
++                const auto request_id = next_vaps_list_request_id();
++                conf_params.expected_vaps_list_request_id = request_id;
++                if (send_ap_bss_info_update_request(radio_iface, request_id)) {
++                    conf_params.m1_vaps_list_refresh_pending = true;
++                    conf_params.m1_vaps_list_retry_at =
++                        now + std::chrono::seconds(VAP_LIST_UPDATE_TIMEOUT_SECONDS);
++                    LOG(INFO) << "Waiting for VAP inventory request " << request_id
++                              << " before WSC M1 on " << radio_iface;
++                } else {
++                    conf_params.expected_vaps_list_request_id = 0;
++                    conf_params.m1_vaps_list_retry_at = now + std::chrono::seconds(1);
++                    LOG(WARNING) << "Failed requesting VAP inventory before WSC M1 on "
++                                 << radio_iface;
++                }
++                break;
++            }
++
++            conf_params.m1_vaps_list_refresh_ready    = false;
++            conf_params.m1_vaps_list_refresh_pending  = false;
++            conf_params.expected_vaps_list_request_id = 0;
++
+             // Send early AP capability immediately before M1 (if not already sent).
+             // Must precede M1 so the controller knows about MLO support when processing M1.
+             if (db->controller_info.early_ap_capability &&
+@@ -780,6 +850,9 @@ void ApAutoConfigurationTask::work()
+                     conf_it->second.enabled_bssids.clear();
+                     conf_it->second.sent_vaps_list_update     = false;
+                     conf_it->second.received_vaps_list_update = false;
++                    conf_it->second.expected_vaps_list_request_id = 0;
++                    conf_it->second.m1_vaps_list_refresh_pending  = false;
++                    conf_it->second.m1_vaps_list_refresh_ready    = false;
+                     FSM_MOVE_STATE(affiliated_iface, eState::SEND_AP_AUTOCONFIGURATION_WSC_M1);
+                     retriggered_for_missing_mld = true;
+                 }
+@@ -817,6 +890,61 @@ void ApAutoConfigurationTask::work()
+                        << radio_iface;
+         }
+     }
++
++    // Coalesce a backhaul/re-onboarding trigger that arrived while another onboarding
++    // transaction was active. Start it only after every radio has reached a stable state.
++    const auto is_onboarding_in_progress = [](eState state) {
++        return state == eState::CONTROLLER_DISCOVERY ||
++               state == eState::WAIT_FOR_CONTROLLER_DISCOVERY_COMPLETE ||
++               state == eState::SEND_AP_AUTOCONFIGURATION_WSC_M1 ||
++               state == eState::WAIT_AP_AUTOCONFIGURATION_WSC_M2 ||
++               state == eState::WAIT_AP_CONFIGURATION_COMPLETE;
++    };
++    const bool any_radio_in_progress =
++        std::any_of(m_radios_conf_params.begin(), m_radios_conf_params.end(),
++                    [&](const auto &entry) { return is_onboarding_in_progress(entry.second.state); });
++
++    // START_AP_AUTOCONFIGURATION is the path used when the Agent re-enters
++    // STATE_BACKHAUL_MANAGER_CONNECTED. Defer it too; otherwise it can reset a live M1/M2
++    // exchange even though explicit all-radio renews are serialized below.
++    if (m_start_all_radios_pending && !any_radio_in_progress) {
++        LOG(INFO) << "Replaying deferred all-radio AP-autoconfiguration start after current "
++                     "transactions completed";
++        m_start_all_radios_pending = false;
++        m_restart_all_radios_pending = false;
++        m_pending_radio_starts.clear();
++        m_processing_deferred_start = true;
++        handle_event(static_cast<uint8_t>(START_AP_AUTOCONFIGURATION), nullptr);
++        m_processing_deferred_start = false;
++        return;
++    }
++
++    // A targeted restart may wait for just that radio; other radios can continue onboarding.
++    for (auto it = m_pending_radio_starts.begin(); it != m_pending_radio_starts.end();) {
++        auto conf_it = m_radios_conf_params.find(*it);
++        if (conf_it != m_radios_conf_params.end() &&
++            is_onboarding_in_progress(conf_it->second.state)) {
++            ++it;
++            continue;
++        }
++
++        const std::string radio_iface = *it;
++        it = m_pending_radio_starts.erase(it);
++        LOG(INFO) << "Replaying deferred AP-autoconfiguration start for " << radio_iface;
++        m_processing_deferred_start = true;
++        handle_event(static_cast<uint8_t>(START_AP_AUTOCONFIGURATION), &radio_iface);
++        m_processing_deferred_start = false;
++        return;
++    }
++
++    if (m_restart_all_radios_pending) {
++        if (!any_radio_in_progress) {
++            LOG(INFO) << "Starting coalesced AP-autoconfiguration restart after current radio "
++                         "transactions completed";
++            m_restart_all_radios_pending = false;
++            restart_autoconfiguration_for_all_radios();
++        }
++    }
+ }
+ 
+ void ApAutoConfigurationTask::handle_event(uint8_t event_enum_value, const void *event_obj)
+@@ -837,13 +965,72 @@ void ApAutoConfigurationTask::handle_event(uint8_t event_enum_value, const void
+         for (auto &radio_conf : m_radios_conf_params) {
+             radio_conf.second.channel_wait_armed = false;
+             radio_conf.second.channel_wait_reset_requested = false;
+-        }
++            radio_conf.second.expected_vaps_list_request_id = 0;
++            radio_conf.second.m1_vaps_list_refresh_pending = false;
++            radio_conf.second.m1_vaps_list_refresh_ready = false;
++            radio_conf.second.retry_dpp_after_vaps_snapshot = false;
++            radio_conf.second.dpp_vaps_snapshot_pending = false;
++            radio_conf.second.sent_vaps_list_update = false;
++            radio_conf.second.received_vaps_list_update = false;
++            radio_conf.second.vaps_list_update_retry_at = {};
++        }
++        m_restart_all_radios_pending = false;
++        m_start_all_radios_pending = false;
++        m_processing_deferred_start = false;
++        m_pending_radio_starts.clear();
+         m_task_is_active = false;
+         break;
+     }
+     case START_AP_AUTOCONFIGURATION: {
+         auto db = AgentDB::get();
+ 
++        const auto is_onboarding_in_progress = [](eState state) {
++            return state == eState::CONTROLLER_DISCOVERY ||
++                   state == eState::WAIT_FOR_CONTROLLER_DISCOVERY_COMPLETE ||
++                   state == eState::SEND_AP_AUTOCONFIGURATION_WSC_M1 ||
++                   state == eState::WAIT_AP_AUTOCONFIGURATION_WSC_M2 ||
++                   state == eState::WAIT_AP_CONFIGURATION_COMPLETE;
++        };
++        if (!m_processing_deferred_start && !event_obj && m_start_all_radios_pending) {
++            LOG(DEBUG) << "Coalescing duplicate all-radio AP-autoconfiguration start";
++            return;
++        }
++        if (!m_processing_deferred_start && event_obj &&
++            m_pending_radio_starts.count(*reinterpret_cast<const std::string *>(event_obj))) {
++            LOG(DEBUG) << "Coalescing duplicate targeted AP-autoconfiguration start";
++            return;
++        }
++        if (!m_processing_deferred_start && m_task_is_active) {
++            if (event_obj) {
++                const auto &specific_iface = *reinterpret_cast<const std::string *>(event_obj);
++                auto target_it = m_radios_conf_params.find(specific_iface);
++                if (target_it != m_radios_conf_params.end() &&
++                    is_onboarding_in_progress(target_it->second.state)) {
++                    m_pending_radio_starts.insert(specific_iface);
++                    LOG(INFO) << "Deferring AP-autoconfiguration start for " << specific_iface
++                              << " until its current transaction completes";
++                    return;
++                }
++            } else {
++                const bool any_radio_in_progress =
++                    std::any_of(m_radios_conf_params.begin(), m_radios_conf_params.end(),
++                                [&](const auto &entry) {
++                                    return is_onboarding_in_progress(entry.second.state);
++                                });
++                if (any_radio_in_progress) {
++                    m_start_all_radios_pending = true;
++                    m_task_is_active           = true;
++                    LOG(INFO) << "Deferring all-radio AP-autoconfiguration start until current "
++                                 "transactions complete";
++                    return;
++                }
++            }
++        }
++        if (!event_obj) {
++            // A full start subsumes any pending direct WSC renew.
++            m_restart_all_radios_pending = false;
++        }
++
+         if (db->device_conf.sequential_ap_autoconfig && event_obj) {
+             const auto specific_iface = *reinterpret_cast<const std::string *>(event_obj);
+             auto target_it            = m_radios_conf_params.find(specific_iface);
+@@ -967,7 +1154,9 @@ void ApAutoConfigurationTask::handle_event(uint8_t event_enum_value, const void
+         network_utils::arp_send(bridge_iface_name, str_iface_ip, str_iface_ip, dst_mac,
+                                 tlvf::mac_from_string(str_iface_mac), count, arp_socket);
+         // Call work() to not waste time, and send_ap_autoconfiguration_search_message immediately.
+-        work();
++        if (!m_processing_deferred_start) {
++            work();
++        }
+         break;
+     }
+     case APPLY_HIDDEN_SSID_CONFIG: {
+@@ -1410,17 +1599,21 @@ void ApAutoConfigurationTask::configuration_complete_wait_action(const std::stri
+               << " enabled_bssids " << radio_conf_params.enabled_bssids.size() << " radio_iface "
+               << radio_iface;
+ 
+-    // Arbitrary value
+-    constexpr uint8_t WAIT_IFACES_INSIDE_THE_BRIDGE_TIMEOUT_SECONDS = 30;
+-
+     if (!radio_conf_params.sent_vaps_list_update) {
+-        if (!send_ap_bss_info_update_request(radio_iface)) {
++        const auto request_id = next_vaps_list_request_id();
++        radio_conf_params.expected_vaps_list_request_id = request_id;
++        if (!send_ap_bss_info_update_request(radio_iface, request_id)) {
+             LOG(ERROR) << "send_ap_bss_info_update_request has failed";
++            radio_conf_params.expected_vaps_list_request_id = 0;
+             return;
+         } else {
+-            LOG(INFO) << "send ACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_REQUEST " << radio_iface;
++            LOG(INFO) << "send ACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_REQUEST " << radio_iface
++                      << " request_id=" << request_id;
+         }
+         radio_conf_params.sent_vaps_list_update = true;
++        radio_conf_params.vaps_list_update_retry_at =
++            std::chrono::steady_clock::now() +
++            std::chrono::seconds(VAP_LIST_UPDATE_TIMEOUT_SECONDS);
+ 
+         radio_conf_params.timeout =
+             std::chrono::steady_clock::now() +
+@@ -1428,6 +1621,13 @@ void ApAutoConfigurationTask::configuration_complete_wait_action(const std::stri
+     }
+ 
+     if (!radio_conf_params.received_vaps_list_update) {
++        if (std::chrono::steady_clock::now() >= radio_conf_params.vaps_list_update_retry_at) {
++            LOG(WARNING) << "Timed out waiting for correlated VAP inventory on " << radio_iface
++                         << "; retrying the request";
++            radio_conf_params.sent_vaps_list_update = false;
++            radio_conf_params.expected_vaps_list_request_id = 0;
++            radio_conf_params.vaps_list_update_retry_at = {};
++        }
+         return;
+     }
+     LOG(INFO) << "received_vaps_list_update is true";
+@@ -3038,6 +3238,9 @@ void ApAutoConfigurationTask::handle_bss_configuration_response(
+             rcp.enabled_bssids.clear();
+             rcp.sent_vaps_list_update     = false;
+             rcp.received_vaps_list_update = false;
++            rcp.expected_vaps_list_request_id = 0;
++            rcp.m1_vaps_list_refresh_pending  = false;
++            rcp.m1_vaps_list_refresh_ready    = false;
+ 
+             // A radio that was already CONFIGURED (i.e. this is a live reconfiguration
+             // after initial onboarding, not the initial M2-driven flow) must be moved
+@@ -3641,6 +3844,9 @@ void ApAutoConfigurationTask::handle_ap_autoconfiguration_wsc(ieee1905_1::CmduMe
+         radio_conf_params.enabled_bssids.clear();
+         radio_conf_params.sent_vaps_list_update     = false;
+         radio_conf_params.received_vaps_list_update = false;
++        radio_conf_params.expected_vaps_list_request_id = 0;
++        radio_conf_params.m1_vaps_list_refresh_pending  = false;
++        radio_conf_params.m1_vaps_list_refresh_ready    = false;
+     } else {
+         LOG(DEBUG) << "preserving radio_conf_params for "
+                    << radio->front.iface_name << " (no BSS configuration sent this cycle)";
+@@ -3787,6 +3993,11 @@ void ApAutoConfigurationTask::restart_autoconfiguration_for_all_radios()
+ {
+     auto db = AgentDB::get();
+ 
++    if (m_start_all_radios_pending) {
++        LOG(DEBUG) << "Coalescing AP-autoconfiguration renew with a deferred all-radio start";
++        return;
++    }
++
+     // DPP onboarding never uses legacy WSC M1/M2 - it re-syncs BSS configuration via
+     // Reconfiguration Trigger instead (see handle_ap_autoconfiguration_wsc_renew()). Without
+     // this guard, a backhaul connection-type switch (wired<->wireless) would force every radio
+@@ -3798,6 +4009,24 @@ void ApAutoConfigurationTask::restart_autoconfiguration_for_all_radios()
+         return;
+     }
+ 
++    const auto is_in_progress = [](eState state) {
++        return state == eState::CONTROLLER_DISCOVERY ||
++               state == eState::WAIT_FOR_CONTROLLER_DISCOVERY_COMPLETE ||
++               state == eState::SEND_AP_AUTOCONFIGURATION_WSC_M1 ||
++               state == eState::WAIT_AP_AUTOCONFIGURATION_WSC_M2 ||
++               state == eState::WAIT_AP_CONFIGURATION_COMPLETE;
++    };
++    const bool any_radio_in_progress =
++        std::any_of(m_radios_conf_params.begin(), m_radios_conf_params.end(),
++                    [&](const auto &entry) { return is_in_progress(entry.second.state); });
++    if (any_radio_in_progress) {
++        m_restart_all_radios_pending = true;
++        m_task_is_active              = true;
++        LOG(INFO) << "Deferring AP-autoconfiguration restart until the current per-radio "
++                     "onboarding transaction completes";
++        return;
++    }
++
+     db->statuses.controller_discovery_completed = false;
+ 
+     if (db->device_conf.sequential_ap_autoconfig) {
+@@ -3832,14 +4061,6 @@ void ApAutoConfigurationTask::restart_autoconfiguration_for_all_radios()
+         }
+ 
+         auto &radio_conf_params = m_radios_conf_params[radio->front.iface_name];
+-        const bool renew_already_in_progress =
+-            (radio_conf_params.state == eState::SEND_AP_AUTOCONFIGURATION_WSC_M1) ||
+-            (radio_conf_params.state == eState::WAIT_AP_AUTOCONFIGURATION_WSC_M2);
+-        if (renew_already_in_progress) {
+-            LOG(DEBUG) << "Ignore duplicate renew on " << radio->front.iface_name
+-                       << " while state is " << fsm_state_to_string(radio_conf_params.state);
+-            continue;
+-        }
+ 
+         if (radio->wifi_channel.get_freq_type() == beerocks::eFreqType::FREQ_6G &&
+             db->device_conf.certification_mode &&
+@@ -3861,17 +4082,9 @@ void ApAutoConfigurationTask::restart_autoconfiguration_for_all_radios()
+         radio_conf_params.enabled_bssids.clear();
+         radio_conf_params.sent_vaps_list_update     = false;
+         radio_conf_params.received_vaps_list_update = false;
+-
+-        if (radio_conf_params.state == eState::WAIT_AP_CONFIGURATION_COMPLETE) {
+-            LOG(INFO) << "Rearming completed radio " << radio->front.iface_name
+-                      << " for AP-Autoconfiguration Renew and WSC M1";
+-        }
+-
+-        // Refresh VAP info to ensure accurate BSS configuration matching
+-        if (!send_ap_bss_info_update_request(radio->front.iface_name)) {
+-            LOG(WARNING) << "send_ap_bss_info_update_request has failed for "
+-                         << radio->front.iface_name;
+-        }
++        radio_conf_params.expected_vaps_list_request_id = 0;
++        radio_conf_params.m1_vaps_list_refresh_pending  = false;
++        radio_conf_params.m1_vaps_list_refresh_ready    = false;
+ 
+         // The controller's bridge MAC may have been invalidated (e.g. by a backhaul
+         // reconnect resetting it to ZERO_MAC) since the last successful discovery.
+@@ -6372,20 +6585,18 @@ void ApAutoConfigurationTask::handle_vs_wifi_credentials_update_response(
+         radio_conf_params.enabled_bssids.clear();
+         radio_conf_params.sent_vaps_list_update     = false;
+         radio_conf_params.received_vaps_list_update = false;
++        radio_conf_params.expected_vaps_list_request_id = 0;
++        radio_conf_params.m1_vaps_list_refresh_pending  = false;
++        radio_conf_params.m1_vaps_list_refresh_ready    = false;
+ 
+         auto db = AgentDB::get();
+         if (db->dpp_extender_config.onboarding_type == AgentDB::OnboardingType::DPP) {
+-            // DPP skips WSC M1. Requeue the last per-radio configuration through the existing
+-            // staggered sender so a failed radio is retried without changing other radios.
++            // DPP skips WSC M1. Reconcile the possibly partially-created VAPs before retrying
++            // the last per-radio configuration through the existing staggered sender.
+             auto last_infos_it = m_last_bss_infos.find(radio_iface);
+             if (last_infos_it != m_last_bss_infos.end() && !last_infos_it->second.empty()) {
+-                if (m_pending_bss_config_sends.find(radio_iface) ==
+-                    m_pending_bss_config_sends.end()) {
+-                    m_pending_bss_config_send_order.push_back(radio_iface);
+-                    m_pending_bss_config_sends[radio_iface] = last_infos_it->second;
+-                    LOG(DEBUG) << "requeued failed DPP credentials update for radio="
+-                               << radio_iface << " bss_count=" << last_infos_it->second.size();
+-                }
++                radio_conf_params.retry_dpp_after_vaps_snapshot = true;
++                radio_conf_params.dpp_vaps_snapshot_pending     = false;
+                 m_task_is_active = true;
+             } else {
+                 LOG(ERROR) << "No cached DPP BSS configuration available for failed radio "
+@@ -6448,12 +6659,24 @@ void ApAutoConfigurationTask::handle_vs_wifi_credentials_update_response(
+     // this exact purpose — is the guaranteed sync point that keeps the controller's BSS
+     // SSID (and therefore the DM/qmesh-lib topology cache) from going stale after an
+     // SSID-only credentials update.
+-    LOG(DEBUG) << "re-requesting VAPS_LIST_UPDATE for " << radio_iface
++    LOG(DEBUG) << "requesting correlated VAPS_LIST_UPDATE for " << radio_iface
+                << " after credentials update, num_of_bss_available="
+                << radio_conf_params.num_of_bss_available;
+-    if (!send_ap_bss_info_update_request(radio_iface)) {
++    const auto request_id = next_vaps_list_request_id();
++    radio_conf_params.expected_vaps_list_request_id = request_id;
++    if (!send_ap_bss_info_update_request(radio_iface, request_id)) {
+         LOG(DEBUG) << "send_ap_bss_info_update_request has failed for "
+                    << radio_iface << " after credentials update";
++        radio_conf_params.expected_vaps_list_request_id = 0;
++    } else {
++        radio_conf_params.sent_vaps_list_update     = true;
++        radio_conf_params.received_vaps_list_update = false;
++        radio_conf_params.vaps_list_update_retry_at =
++            std::chrono::steady_clock::now() +
++            std::chrono::seconds(VAP_LIST_UPDATE_TIMEOUT_SECONDS);
++        radio_conf_params.timeout =
++            std::chrono::steady_clock::now() +
++            std::chrono::seconds(WAIT_IFACES_INSIDE_THE_BRIDGE_TIMEOUT_SECONDS);
+     }
+ }
+ 
+@@ -6485,8 +6708,25 @@ void ApAutoConfigurationTask::handle_vs_ap_enabled_notification(
+                                   return bssid.mac == vap_info.mac;
+                               });
+     if (bssid == radio->front.bssids.end()) {
+-        LOG(ERROR) << "Radio does not contain BSSID: " << vap_info.mac;
+-        return;
++        const int vap_idx = int(notification_in->vap_id()) - int(beerocks::IFACE_VAP_ID_MIN);
++        if (vap_info.mac != net::network_utils::ZERO_MAC && vap_idx >= 0 &&
++            vap_idx < int(radio->front.bssids.size())) {
++            auto slot = radio->front.bssids.begin() + vap_idx;
++            if (!slot->active || slot->mac == net::network_utils::ZERO_MAC) {
++                slot->mac        = vap_info.mac;
++                slot->iface_name = vap_info.iface_name;
++                bssid            = slot;
++                LOG(INFO) << "AP_ENABLED learned new BSSID " << vap_info.mac << " in VAP slot "
++                          << vap_idx << " on " << radio_iface;
++            }
++        }
++        if (bssid == radio->front.bssids.end()) {
++            LOG(WARNING) << "AP_ENABLED BSSID " << vap_info.mac
++                         << " is not in AgentDB; requesting a complete VAP inventory for "
++                         << radio_iface;
++            send_ap_bss_info_update_request(radio_iface);
++            return;
++        }
+     }
+ 
+     // Save the previous bBSS/disallow state before overwriting this DB entry.
+@@ -6497,6 +6737,7 @@ void ApAutoConfigurationTask::handle_vs_ap_enabled_notification(
+     const bool disallow_profile2_was = bssid->backhaul_bss_disallow_profile2_agent_association;
+ 
+     // Update VAP info (BSSID) in the AgentDB
++    bssid->iface_name    = vap_info.iface_name;
+     bssid->ssid          = vap_info.ssid;
+     bssid->fronthaul_bss = vap_info.fronthaul_vap;
+     bssid->backhaul_bss  = vap_info.backhaul_vap;
+@@ -6730,6 +6971,55 @@ void ApAutoConfigurationTask::handle_vs_vaps_list_update_notification(
+     m_btl_ctx.update_vaps_info(fronthaul_iface, notification_in->params().vaps);
+     m_btl_ctx.update_vaps_type(fronthaul_iface, notification_in->vap_type_list().vap_types);
+ 
++    radio_conf_params.num_of_bss_available =
++        std::count_if(radio->front.bssids.begin(), radio->front.bssids.end(),
++                      [](beerocks::AgentDB::sRadio::sFront::sBssid b) {
++                          return b.mac != net::network_utils::ZERO_MAC;
++                      });
++
++    const auto request_id = notification_in->request_id();
++    const bool request_matches = request_id != 0 &&
++                                 request_id == radio_conf_params.expected_vaps_list_request_id;
++    if (request_matches) {
++        radio_conf_params.expected_vaps_list_request_id = 0;
++        if (radio_conf_params.m1_vaps_list_refresh_pending) {
++            radio_conf_params.m1_vaps_list_refresh_pending = false;
++            radio_conf_params.m1_vaps_list_refresh_ready   = true;
++            LOG(INFO) << "VAP inventory request " << request_id
++                      << " reconciled before WSC M1 on " << radio_iface;
++        }
++        if (radio_conf_params.sent_vaps_list_update) {
++            radio_conf_params.received_vaps_list_update = true;
++            radio_conf_params.vaps_list_update_retry_at = {};
++        }
++
++        if (radio_conf_params.retry_dpp_after_vaps_snapshot) {
++            auto last_infos_it = m_last_bss_infos.find(radio_iface);
++            if (last_infos_it != m_last_bss_infos.end() && !last_infos_it->second.empty()) {
++                if (m_pending_bss_config_sends.find(radio_iface) ==
++                    m_pending_bss_config_sends.end()) {
++                    m_pending_bss_config_send_order.push_back(radio_iface);
++                    m_pending_bss_config_sends[radio_iface] = last_infos_it->second;
++                    LOG(INFO) << "Requeued failed DPP credentials update for " << radio_iface
++                              << " after VAP inventory reconciliation";
++                }
++                radio_conf_params.retry_dpp_after_vaps_snapshot = false;
++                radio_conf_params.dpp_vaps_snapshot_pending     = false;
++                radio_conf_params.sent_vaps_list_update         = false;
++                radio_conf_params.received_vaps_list_update     = false;
++                radio_conf_params.num_of_bss_available          = 0;
++                m_task_is_active                                = true;
++            } else {
++                LOG(ERROR) << "No cached DPP BSS configuration available after refreshing "
++                           << radio_iface;
++            }
++        }
++    } else {
++        LOG(DEBUG) << "VAP inventory notification request_id=" << request_id
++                   << " does not satisfy pending request "
++                   << radio_conf_params.expected_vaps_list_request_id << " on " << radio_iface;
++    }
++
+     auto notification_out = message_com::create_vs_message<
+         beerocks_message::cACTION_CONTROL_HOSTAP_VAPS_LIST_UPDATE_NOTIFICATION>(m_cmdu_tx);
+     if (!notification_out) {
+@@ -6761,13 +7051,6 @@ void ApAutoConfigurationTask::handle_vs_vaps_list_update_notification(
+         return;
+     }
+ 
+-    radio_conf_params.received_vaps_list_update = true;
+-
+-    radio_conf_params.num_of_bss_available =
+-        std::count_if(radio->front.bssids.begin(), radio->front.bssids.end(),
+-                      [](beerocks::AgentDB::sRadio::sFront::sBssid b) {
+-                          return b.mac != net::network_utils::ZERO_MAC;
+-                      });
+ }
+ 
+ bool ApAutoConfigurationTask::
+@@ -7669,7 +7952,17 @@ bool ApAutoConfigurationTask::send_ap_bss_configuration_message(
+     return true;
+ }
+ 
+-bool ApAutoConfigurationTask::send_ap_bss_info_update_request(const std::string &radio_iface)
++uint32_t ApAutoConfigurationTask::next_vaps_list_request_id()
++{
++    ++m_next_vaps_list_request_id;
++    if (m_next_vaps_list_request_id == 0) {
++        ++m_next_vaps_list_request_id; // Reserve zero for unsolicited inventory notifications.
++    }
++    return m_next_vaps_list_request_id;
++}
++
++bool ApAutoConfigurationTask::send_ap_bss_info_update_request(const std::string &radio_iface,
++                                                               uint32_t request_id)
+ {
+     // request the current vap list from ap_manager
+     auto request = message_com::create_vs_message<
+@@ -7678,6 +7971,7 @@ bool ApAutoConfigurationTask::send_ap_bss_info_update_request(const std::string
+         LOG(ERROR) << "Failed building cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_REQUEST message!";
+         return false;
+     }
++    request->request_id() = request_id;
+     auto ap_manager_fd = m_btl_ctx.get_ap_manager_fd(radio_iface);
+     if (!m_btl_ctx.send_cmdu(ap_manager_fd, m_cmdu_tx)) {
+         LOG(ERROR) << "Failed to send AP manager BSS list update request";
+diff --git a/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.h b/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.h
+index e9f7909f8..7fbdcec22 100644
+--- a/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.h
++++ b/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.h
+@@ -134,6 +134,14 @@ private:
+         std::unordered_set<sMacAddr> enabled_bssids;
+         bool sent_vaps_list_update;
+         bool received_vaps_list_update;
++        std::chrono::steady_clock::time_point vaps_list_update_retry_at{};
++        uint32_t expected_vaps_list_request_id = 0;
++        bool m1_vaps_list_refresh_pending      = false;
++        bool m1_vaps_list_refresh_ready         = false;
++        std::chrono::steady_clock::time_point m1_vaps_list_retry_at{};
++        bool retry_dpp_after_vaps_snapshot = false;
++        bool dpp_vaps_snapshot_pending     = false;
++        std::chrono::steady_clock::time_point dpp_vaps_list_retry_at{};
+     };
+ 
+     /**
+@@ -246,8 +254,14 @@ private:
+     std::unordered_map<eFreqType, sDiscoveryStatus, std::hash<int>> m_discovery_status;
+ 
+     bool m_task_is_active = false;
++    bool m_restart_all_radios_pending = false;
++    bool m_start_all_radios_pending = false;
++    bool m_processing_deferred_start = false;
++    std::unordered_set<std::string> m_pending_radio_starts;
++    uint32_t m_next_vaps_list_request_id = 0;
+ 
+     void start_next_sequential_radio();
++    uint32_t next_vaps_list_request_id();
+ 
+     /**
+      * @brief Stores the last bss_infos per radio interface name.
+@@ -673,7 +687,8 @@ private:
+      */
+     bool send_backhaul_supplicant_restart();
+ 
+-    bool send_ap_bss_info_update_request(const std::string &radio_iface);
++    bool send_ap_bss_info_update_request(const std::string &radio_iface,
++                                         uint32_t request_id = 0);
+ 
+     bool send_ap_connected_sta_notifications_request(const std::string &radio_iface);
+ 
+diff --git a/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp b/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
+index defbc443a..046106331 100644
+--- a/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
++++ b/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
+@@ -6706,10 +6706,10 @@ bool ap_wlan_hal_nl80211::update_vap_credentials(
+                                     LOG(WARNING) << "num_links not found or empty in result";
+                                 }
+                             }
+-                            // Capture the bss name up front: remove_bss() below erases the
+-                            // available_vaps entry that vap_info references, which would
+-                            // otherwise leave vap_info (and vap_info.bss) dangling for the
+-                            // remainder of this block.
++                            // Capture the BSS name up front: remove_bss() and remove_mld_link()
++                            // can erase the available_vaps entry that vap_info references,
++                            // leaving vap_info (and vap_info.bss) dangling for the remainder of
++                            // this block.
+                             const std::string vap_bss_name = vap_info.bss;
+                             // UCI stores the base VAP name, whereas hostapd may report an MLO
+                             // link name here. Use the actual BSS interface rather than vap_id
+@@ -9874,26 +9874,31 @@ int ap_wlan_hal_nl80211::add_bss(std::string &ifname, son::wireless_utils::sBssI
+ bool ap_wlan_hal_nl80211::remove_mld_link(std::string &link_iface_name, sMacAddr &link_mac,
+                                           bool *removed_last_link,
+                                           std::vector<std::string> *removed_family) {
++    // link_iface_name may refer to an entry in available_vaps. Copy it before pruning that
++    // entry below, so removing the local VAP cannot invalidate a reference still used here.
++    const std::string removed_iface = link_iface_name;
+     std::string link_mac_string = tlvf::mac_to_string(link_mac);
+ 
+-    if (link_iface_name.empty() || (link_mac_string == "00:00:00:00:00:00")) {
++    if (removed_iface.empty() || (link_mac_string == "00:00:00:00:00:00")) {
+         LOG(ERROR) << __func__ << ": Invalid arguments";
+         return false;
+     }
+ /* For sanity check to remove link : Start */
+     int8_t link_id = -1;
+-    std::string base_iface;
+-    extractLinkBaseInterface(link_iface_name, base_iface);
+-    LOG(DEBUG) << "Base iface " << base_iface ;
+-    if (!m_nl80211_client->get_bss_link_id(base_iface, link_mac_string, link_id)) {
++    std::string mld_base_iface;
++    extractLinkBaseInterface(removed_iface, mld_base_iface);
++    LOG(DEBUG) << "Base iface " << mld_base_iface;
++    // get_bss_link_id() overwrites its interface argument with the resolved link name; keep
++    // the unsuffixed base separately for the local family cleanup below.
++    std::string resolved_iface = mld_base_iface;
++    if (!m_nl80211_client->get_bss_link_id(resolved_iface, link_mac_string, link_id)) {
+         LOG(ERROR) << " get_bss_link_id failed " ;
+         return false;
+     }
+-    // base_iface will be again populated with link_iface_name
+-    if (base_iface.compare(link_iface_name) == 0) {
+-        LOG(DEBUG) << "Valid link to remove :" << link_iface_name;
++    if (resolved_iface.compare(removed_iface) == 0) {
++        LOG(DEBUG) << "Valid link to remove :" << removed_iface;
+     } else {
+-        LOG(ERROR) << "Not a valid link to remove: " << link_iface_name;
++        LOG(ERROR) << "Not a valid link to remove: " << removed_iface;
+         return false;
+     }
+ /* For sanity check to remove link : End */
+@@ -9904,29 +9909,29 @@ bool ap_wlan_hal_nl80211::remove_mld_link(std::string &link_iface_name, sMacAddr
+     LOG(DEBUG) << "CMD framed : " << remove_cmd.str();
+     bool link_removed = false;
+     for (int attempt = 1; attempt <= LINK_REMOVE_CMD_MAX_ATTEMPTS; ++attempt) {
+-        if (wpa_ctrl_send_msg(remove_cmd.str(), link_iface_name)) {
++        if (wpa_ctrl_send_msg(remove_cmd.str(), removed_iface)) {
+             link_removed = true;
+             break;
+         }
+         LOG(WARNING) << "LINK_REMOVE attempt " << attempt << "/" << LINK_REMOVE_CMD_MAX_ATTEMPTS
+-                     << " failed for " << link_iface_name
++                     << " failed for " << removed_iface
+                      << " (hostapd may still be completing a sibling link's reconfiguration)";
+         if (attempt < LINK_REMOVE_CMD_MAX_ATTEMPTS) {
+             std::this_thread::sleep_for(LINK_REMOVE_CMD_RETRY_DELAY);
+         }
+     }
+     if (!link_removed) {
+-        LOG(ERROR) << "Failed to remove link: " << link_id << " of " << link_iface_name
++        LOG(ERROR) << "Failed to remove link: " << link_id << " of " << removed_iface
+                    << " after " << LINK_REMOVE_CMD_MAX_ATTEMPTS << " attempts";
+         return false;
+     }
+ 
+-    // If the link we just removed was the last one, the MLD interface behind it
+-    // no longer carries any links - delete its netdev too, otherwise it stays
+-    // bound to its ifindex and forces re-created VAPs onto a new interface name.
++    // The link count is MLD-wide: it tells us whether the shared MLD netdev can be removed,
++    // not whether this particular radio still has a local VAP. Keep it for MLD-wide cleanup
++    // only; this radio's VAP inventory is pruned independently below.
+     parsed_obj_map_t status_result;
+     int remaining_links = -1;
+-    if (wpa_ctrl_send_msg("STATUS", status_result, link_iface_name)) {
++    if (wpa_ctrl_send_msg("STATUS", status_result, removed_iface)) {
+         auto it = status_result.find("num_links");
+         if (it != status_result.end() && !it->second.empty() &&
+             std::all_of(it->second.begin(), it->second.end(), ::isdigit)) {
+@@ -9934,50 +9939,100 @@ bool ap_wlan_hal_nl80211::remove_mld_link(std::string &link_iface_name, sMacAddr
+         }
+     }
+     if (remaining_links <= 0) {
+-        LOG(INFO) << link_iface_name << " has no remaining links - removing netdev";
+-        if (!m_nl80211_client->remove_vap_interface(link_iface_name)) {
+-            LOG(ERROR) << "Failed to remove vap iface: " << link_iface_name;
++        LOG(INFO) << removed_iface << " has no remaining links - removing netdev";
++        // remove_vap_interface() accepts a non-const reference; preserve the immutable snapshot
++        // used by the cleanup below in case the client updates its argument.
++        std::string iface_to_remove = removed_iface;
++        if (!m_nl80211_client->remove_vap_interface(iface_to_remove)) {
++            LOG(ERROR) << "Failed to remove vap iface: " << removed_iface;
+         }
+     }
+     if (removed_last_link) {
+         *removed_last_link = (remaining_links <= 0);
+     }
+ 
+-    // Remove the fd for this link iface. Only sweep the whole family (base netdev +
+-    // remaining "_link<N>" siblings) when this was the last link - other links may still
+-    // be live and must not be torn down here.
++    // Remove control-socket mappings. Only sweep the whole family (base netdev + remaining
++    // "_link<N>" siblings) when the MLD itself is gone; otherwise sibling links may still be
++    // live on other radios.
+     std::vector<std::string> family;
+     if (remaining_links <= 0) {
+-        family = get_interface_family(link_iface_name);
++        family = get_interface_family(removed_iface);
+         for (const auto &family_iface : family) {
+             base_wlan_hal_nl80211::remove_interface(family_iface);
+         }
++    } else {
++        base_wlan_hal_nl80211::remove_interface(removed_iface);
++        family.push_back(removed_iface);
++    }
++
++    // available_vaps is this HAL's per-radio inventory. Remove the torn-down BSS even when
++    // its MLD still has links on sibling radios; waiting for remaining_links == 0 leaves this
++    // radio's last link cached as its primary interface during zero-VAP operation.
++    bool removed_local_vap = false;
++    for (auto vap_it = m_radio_info.available_vaps.begin();
++         vap_it != m_radio_info.available_vaps.end();) {
++        if (vap_it->second.mac == link_mac_string || vap_it->second.bss == removed_iface) {
++            LOG(DEBUG) << __func__ << ": removing local VAP id=" << vap_it->first
++                       << " iface=" << vap_it->second.bss << " from radio inventory";
++            vap_it = m_radio_info.available_vaps.erase(vap_it);
++            removed_local_vap = true;
++            continue;
++        }
+ 
+-        // remove_mld_link() is also used for the last link of a radio's primary MLD BSS. In
+-        // that case there is no remove_bss() call to clear the primary interface state, so the
+-        // next zero-VAP refresh would keep querying the removed link and repeatedly rebuild a
+-        // dead per-interface control socket. Remove the corresponding family from the local VAP
+-        // view and clear the primary only when no other VAP remains on this radio.
+-        for (auto vap_it = m_radio_info.available_vaps.begin();
+-             vap_it != m_radio_info.available_vaps.end();) {
++        // If the whole MLD is gone, also discard any stale local entry for this BSS family.
++        // This is deliberately not done while sibling MLD links remain.
++        if (remaining_links <= 0) {
+             std::string vap_base;
+             extractLinkBaseInterface(vap_it->second.bss, vap_base);
+-            if (vap_base == base_iface) {
++            if (vap_base == mld_base_iface) {
+                 vap_it = m_radio_info.available_vaps.erase(vap_it);
+-            } else {
+-                ++vap_it;
++                removed_local_vap = true;
++                continue;
+             }
+         }
++        ++vap_it;
++    }
++    if (!removed_local_vap) {
++        LOG(DEBUG) << __func__ << ": no matching local VAP entry for " << removed_iface
++                   << " (it may already have been cleared by a zero-VAP refresh)";
++    }
+ 
+-        if (m_radio_info.active_BSSs.empty() && m_radio_info.available_vaps.empty()) {
+-            LOG(INFO) << __func__ << ": last MLD BSS removed; clearing stale primary interface "
+-                      << m_radio_info.iface_name;
++    const bool primary_link_removed = m_radio_info.iface_name == removed_iface ||
++                                      get_iface_name() == removed_iface;
++    if (m_radio_info.available_vaps.empty()) {
++        // Local radio state, not the global MLD link count or all control-socket mappings,
++        // determines whether this radio still has a usable primary interface.
++        LOG(INFO) << __func__ << ": no local VAPs remain; clearing primary interface "
++                  << m_radio_info.iface_name;
++        set_iface_name(std::string());
++        m_radio_info.iface_name.clear();
++    } else if (primary_link_removed) {
++        // Normally update_vap_credentials() promotes a surviving BSS before removing the
++        // primary. Keep a defensive runtime fallback for a link removal that reaches here
++        // without that promotion, but only promote an interface that can be registered.
++        std::string replacement_iface;
++        for (const auto &vap : m_radio_info.available_vaps) {
++            const auto &candidate = vap.second.bss;
++            if (candidate.empty() || candidate == removed_iface) {
++                continue;
++            }
++            if (base_wlan_hal_nl80211::add_interface(candidate) >= 0) {
++                replacement_iface = candidate;
++                break;
++            }
++        }
++
++        if (replacement_iface.empty()) {
++            LOG(WARNING) << __func__ << ": primary link " << removed_iface
++                         << " was removed, but no remaining local VAP interface is usable; "
++                            "clearing the stale primary name";
+             set_iface_name(std::string());
+             m_radio_info.iface_name.clear();
++        } else {
++            LOG(INFO) << __func__ << ": primary link " << removed_iface
++                      << " was removed; promoting local VAP " << replacement_iface;
++            update_default_iface_name(replacement_iface);
+         }
+-    } else {
+-        base_wlan_hal_nl80211::remove_interface(link_iface_name);
+-        family.push_back(link_iface_name);
+     }
+     if (removed_family) {
+         *removed_family = family;
+diff --git a/common/beerocks/tlvf/AutoGenerated/include/beerocks/tlvf/beerocks_message_apmanager.h b/common/beerocks/tlvf/AutoGenerated/include/beerocks/tlvf/beerocks_message_apmanager.h
+index a268480ab..c66be1980 100644
+--- a/common/beerocks/tlvf/AutoGenerated/include/beerocks/tlvf/beerocks_message_apmanager.h
++++ b/common/beerocks/tlvf/AutoGenerated/include/beerocks/tlvf/beerocks_message_apmanager.h
+@@ -278,6 +278,7 @@ class cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_REQUEST : public BaseClass
+         static eActionOp_APMANAGER get_action_op(){
+             return (eActionOp_APMANAGER)(ACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_REQUEST);
+         }
++        uint32_t& request_id();
+         void class_swap() override;
+         bool finalize() override;
+         static size_t get_initial_size();
+@@ -285,6 +286,7 @@ class cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_REQUEST : public BaseClass
+     private:
+         bool init();
+         eActionOp_APMANAGER* m_action_op = nullptr;
++        uint32_t* m_request_id = nullptr;
+ };
+ 
+ class cACTION_APMANAGER_HOSTAP_GENERATE_CLIENT_ASSOCIATION_NOTIFICATIONS_REQUEST : public BaseClass
+@@ -316,8 +318,10 @@ class cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_NOTIFICATION : public BaseClass
+         static eActionOp_APMANAGER get_action_op(){
+             return (eActionOp_APMANAGER)(ACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_NOTIFICATION);
+         }
++        uint32_t& request_id();
+         sVapsList& params();
+         sVapTypesList& vap_type_list();
++        uint8_t& radio_in_cac();
+         void class_swap() override;
+         bool finalize() override;
+         static size_t get_initial_size();
+@@ -325,8 +329,10 @@ class cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_NOTIFICATION : public BaseClass
+     private:
+         bool init();
+         eActionOp_APMANAGER* m_action_op = nullptr;
++        uint32_t* m_request_id = nullptr;
+         sVapsList* m_params = nullptr;
+         sVapTypesList* m_vap_type_list = nullptr;
++        uint8_t* m_radio_in_cac = nullptr;
+ };
+ 
+ class cACTION_APMANAGER_HOSTAP_CHANNEL_SWITCH_ACS_START : public BaseClass
+diff --git a/common/beerocks/tlvf/AutoGenerated/src/beerocks/tlvf/beerocks_message_apmanager.cpp b/common/beerocks/tlvf/AutoGenerated/src/beerocks/tlvf/beerocks_message_apmanager.cpp
+index 0e7fccc01..9a6bdfaf1 100644
+--- a/common/beerocks/tlvf/AutoGenerated/src/beerocks/tlvf/beerocks_message_apmanager.cpp
++++ b/common/beerocks/tlvf/AutoGenerated/src/beerocks/tlvf/beerocks_message_apmanager.cpp
+@@ -948,9 +948,14 @@ BaseClass(base->getBuffPtr(), base->getBuffRemainingBytes(), parse){
+ }
+ cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_REQUEST::~cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_REQUEST() {
+ }
++uint32_t& cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_REQUEST::request_id() {
++    return (uint32_t&)(*m_request_id);
++}
++
+ void cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_REQUEST::class_swap()
+ {
+     tlvf_swap(8*sizeof(eActionOp_APMANAGER), reinterpret_cast<uint8_t*>(m_action_op));
++    tlvf_swap(32, reinterpret_cast<uint8_t*>(m_request_id));
+ }
+ 
+ bool cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_REQUEST::finalize()
+@@ -983,6 +988,7 @@ bool cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_REQUEST::finalize()
+ size_t cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_REQUEST::get_initial_size()
+ {
+     size_t class_size = 0;
++    class_size += sizeof(uint32_t); // request_id
+     return class_size;
+ }
+ 
+@@ -992,6 +998,11 @@ bool cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_REQUEST::init()
+         TLVF_LOG(ERROR) << "Not enough available space on buffer. Class init failed";
+         return false;
+     }
++    m_request_id = reinterpret_cast<uint32_t*>(m_buff_ptr__);
++    if (!buffPtrIncrementSafe(sizeof(uint32_t))) {
++        LOG(ERROR) << "buffPtrIncrementSafe(" << std::dec << sizeof(uint32_t) << ") Failed!";
++        return false;
++    }
+     if (m_parse__) { class_swap(); }
+     return true;
+ }
+@@ -1064,6 +1075,10 @@ BaseClass(base->getBuffPtr(), base->getBuffRemainingBytes(), parse){
+ }
+ cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_NOTIFICATION::~cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_NOTIFICATION() {
+ }
++uint32_t& cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_NOTIFICATION::request_id() {
++    return (uint32_t&)(*m_request_id);
++}
++
+ sVapsList& cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_NOTIFICATION::params() {
+     return (sVapsList&)(*m_params);
+ }
+@@ -1072,9 +1087,14 @@ sVapTypesList& cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_NOTIFICATION::vap_type_
+     return (sVapTypesList&)(*m_vap_type_list);
+ }
+ 
++uint8_t& cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_NOTIFICATION::radio_in_cac() {
++    return (uint8_t&)(*m_radio_in_cac);
++}
++
+ void cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_NOTIFICATION::class_swap()
+ {
+     tlvf_swap(8*sizeof(eActionOp_APMANAGER), reinterpret_cast<uint8_t*>(m_action_op));
++    tlvf_swap(32, reinterpret_cast<uint8_t*>(m_request_id));
+     m_params->struct_swap();
+     m_vap_type_list->struct_swap();
+ }
+@@ -1109,8 +1129,10 @@ bool cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_NOTIFICATION::finalize()
+ size_t cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_NOTIFICATION::get_initial_size()
+ {
+     size_t class_size = 0;
++    class_size += sizeof(uint32_t); // request_id
+     class_size += sizeof(sVapsList); // params
+     class_size += sizeof(sVapTypesList); // vap_type_list
++    class_size += sizeof(uint8_t); // radio_in_cac
+     return class_size;
+ }
+ 
+@@ -1120,6 +1142,11 @@ bool cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_NOTIFICATION::init()
+         TLVF_LOG(ERROR) << "Not enough available space on buffer. Class init failed";
+         return false;
+     }
++    m_request_id = reinterpret_cast<uint32_t*>(m_buff_ptr__);
++    if (!buffPtrIncrementSafe(sizeof(uint32_t))) {
++        LOG(ERROR) << "buffPtrIncrementSafe(" << std::dec << sizeof(uint32_t) << ") Failed!";
++        return false;
++    }
+     m_params = reinterpret_cast<sVapsList*>(m_buff_ptr__);
+     if (!buffPtrIncrementSafe(sizeof(sVapsList))) {
+         LOG(ERROR) << "buffPtrIncrementSafe(" << std::dec << sizeof(sVapsList) << ") Failed!";
+@@ -1132,6 +1159,11 @@ bool cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_NOTIFICATION::init()
+         return false;
+     }
+     if (!m_parse__) { m_vap_type_list->struct_init(); }
++    m_radio_in_cac = reinterpret_cast<uint8_t*>(m_buff_ptr__);
++    if (!buffPtrIncrementSafe(sizeof(uint8_t))) {
++        LOG(ERROR) << "buffPtrIncrementSafe(" << std::dec << sizeof(uint8_t) << ") Failed!";
++        return false;
++    }
+     if (m_parse__) { class_swap(); }
+     return true;
+ }
+diff --git a/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_apmanager.yaml b/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_apmanager.yaml
+index a3ea0230b..3fa462c82 100755
+--- a/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_apmanager.yaml
++++ b/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_apmanager.yaml
+@@ -109,12 +109,14 @@ cACTION_APMANAGER_HOSTAP_AP_ENABLED_NOTIFICATION:
+ 
+ cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_REQUEST:
+   _type: class
++  request_id: uint32_t
+ 
+ cACTION_APMANAGER_HOSTAP_GENERATE_CLIENT_ASSOCIATION_NOTIFICATIONS_REQUEST:
+   _type: class
+ 
+ cACTION_APMANAGER_HOSTAP_VAPS_LIST_UPDATE_NOTIFICATION:
+   _type: class
++  request_id: uint32_t
+   params: sVapsList
+   vap_type_list: sVapTypesList
+   radio_in_cac: uint8_t # bool, credentials update deferred because radio is in DFS CAC
+diff --git a/controller/src/beerocks/master/son_management.cpp b/controller/src/beerocks/master/son_management.cpp
+index 04774b2f1..fba99eff9 100644
+--- a/controller/src/beerocks/master/son_management.cpp
++++ b/controller/src/beerocks/master/son_management.cpp
+@@ -858,7 +858,7 @@ void son_management::handle_cli_message(int sd, std::shared_ptr<beerocks_header>
+ 
+         // Paces the Renew out over time instead of firing everything synchronously: unicasts
+         // farthest-agent-first (waiting for each agent's M2 or a timeout before moving on),
+-        // then the multicast backstop, then finally the local/co-located agent. See
++        // then the multicast backstop, and finally the local/co-located agent. See
+         // ap_config_renew_sequencer_task for the full sequencing.
+         bool ok = true;
+         if (database.get_ap_config_renew_sequencer_task_id() != -1) {
+diff --git a/controller/src/beerocks/master/tasks/ap_config_renew_sequencer_task.cpp b/controller/src/beerocks/master/tasks/ap_config_renew_sequencer_task.cpp
+index 1598d9f05..a4c19ade0 100644
+--- a/controller/src/beerocks/master/tasks/ap_config_renew_sequencer_task.cpp
++++ b/controller/src/beerocks/master/tasks/ap_config_renew_sequencer_task.cpp
+@@ -48,23 +48,27 @@ void ap_config_renew_sequencer_task::work()
+         set_events_timeout(AGENT_M2_TIMEOUT_MS);
+         break;
+     }
+-    case WAIT_BEFORE_MULTICAST: {
+-        state = SEND_MULTICAST;
+-        break;
+-    }
+     case WAIT_FOR_AGENT: {
+         // Should not be reached directly - handle_event()/handle_events_timeout() move the
+         // state forward and re-arm wait_for_event() as needed.
+         break;
+     }
++    case WAIT_BETWEEN_UNICAST: {
++        state = SEND_NEXT_UNICAST;
++        break;
++    }
++    case WAIT_BEFORE_MULTICAST: {
++        state = SEND_MULTICAST;
++        break;
++    }
+     case SEND_MULTICAST: {
+         if (!son_actions::send_single_ap_config_renew_msg(
+                 cmdu_tx, database, network_utils::MULTICAST_1905_MAC_ADDR, true)) {
+             TASK_LOG(ERROR) << "Failed to send multicast AP-Config Renew";
+         }
+-        database.notify_cmdu_sent(network_utils::MULTICAST_1905_MAC_ADDR,
+-                                  static_cast<uint16_t>(
+-                                      ieee1905_1::eMessageType::AP_AUTOCONFIGURATION_RENEW_MESSAGE));
++        database.notify_cmdu_sent(
++            network_utils::MULTICAST_1905_MAC_ADDR,
++            static_cast<uint16_t>(ieee1905_1::eMessageType::AP_AUTOCONFIGURATION_RENEW_MESSAGE));
+ 
+         state = WAIT_AFTER_MULTICAST;
+         wait_for(RENEW_STAGE_GAP_MS);
+@@ -106,7 +110,12 @@ void ap_config_renew_sequencer_task::handle_event(int event_type, void *obj)
+     }
+ 
+     TASK_LOG(DEBUG) << "M2 confirmed for agent " << agent_awaiting_m2 << " - advancing";
+-    state = SEND_NEXT_UNICAST;
++    if (next_agent_idx < agents.size()) {
++        state = WAIT_BETWEEN_UNICAST;
++        wait_for(UNICAST_STAGE_GAP_MS);
++    } else {
++        state = SEND_NEXT_UNICAST;
++    }
+ }
+ 
+ void ap_config_renew_sequencer_task::handle_events_timeout(std::multiset<int> pending_events)
+@@ -117,7 +126,12 @@ void ap_config_renew_sequencer_task::handle_events_timeout(std::multiset<int> pe
+ 
+     TASK_LOG(DEBUG) << "Timed out waiting for M2 confirmation from agent " << agent_awaiting_m2
+                     << " - proceeding anyway";
+-    state = SEND_NEXT_UNICAST;
++    if (next_agent_idx < agents.size()) {
++        state = WAIT_BETWEEN_UNICAST;
++        wait_for(UNICAST_STAGE_GAP_MS);
++    } else {
++        state = SEND_NEXT_UNICAST;
++    }
+ }
+ 
+ void ap_config_renew_sequencer_task::handle_task_end()
+diff --git a/controller/src/beerocks/master/tasks/ap_config_renew_sequencer_task.h b/controller/src/beerocks/master/tasks/ap_config_renew_sequencer_task.h
+index f8e521421..cf31844a6 100644
+--- a/controller/src/beerocks/master/tasks/ap_config_renew_sequencer_task.h
++++ b/controller/src/beerocks/master/tasks/ap_config_renew_sequencer_task.h
+@@ -17,11 +17,11 @@ namespace son {
+  *        unicast_enable_on_cli_renew, it unicasts the AP-Configuration Renew to remote agents
+  *        one at a time, farthest-from-controller first, giving each up to
+  *        AGENT_M2_TIMEOUT_MS to complete its M1/M2 exchange before moving to the next-nearest
+- *        agent. Once remote processing is complete, it waits RENEW_STAGE_GAP_MS, sends the
+- *        multicast Renew as a reliability backstop, waits the same RENEW_STAGE_GAP_MS, and only
+- *        then unicasts the Renew to the local/co-located agent
+- *        (database.get_local_bridge_mac()) - deliberately last, so the local agent reconfigures
+- *        only after every other agent in the topology already has.
++ *        agent, with UNICAST_STAGE_GAP_MS between consecutive unicast Renew messages. Once remote
++ *        processing is complete, it waits RENEW_STAGE_GAP_MS, sends a multicast Renew as a
++ *        reliability backstop, waits the same gap, and then unicasts the Renew to the local/co-
++ *        located agent (database.get_local_bridge_mac()) - deliberately last, so the local agent
++ *        reconfigures only after every other agent in the topology has.
+  */
+ class ap_config_renew_sequencer_task : public task {
+ public:
+@@ -43,11 +43,13 @@ protected:
+ 
+ private:
+     const int AGENT_M2_TIMEOUT_MS = 4000;
++    const int UNICAST_STAGE_GAP_MS = 1000;
+     const int RENEW_STAGE_GAP_MS  = 4000;
+ 
+     enum states {
+         SEND_NEXT_UNICAST = 0,
+         WAIT_FOR_AGENT,
++        WAIT_BETWEEN_UNICAST,
+         WAIT_BEFORE_MULTICAST,
+         SEND_MULTICAST,
+         WAIT_AFTER_MULTICAST,
+-- 
+2.34.1
+
