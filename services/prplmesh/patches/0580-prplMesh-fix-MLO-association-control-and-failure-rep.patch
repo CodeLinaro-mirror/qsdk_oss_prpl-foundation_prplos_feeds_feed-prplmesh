@@ -1,0 +1,763 @@
+From 0e194d6e84b83a06ce3b7c4edc0662c2458d5262 Mon Sep 17 00:00:00 2001
+From: Gnanaprakash Elumalai <gelumala@qti.qualcomm.com>
+Date: Wed, 18 Nov 2026 23:12:44 +0530
+Subject: [PATCH] prplMesh: fix MLO association control and failure reporting
+
+Problem:
+
+  MLD ACL deny handling could leave associated links active, while MLO
+  Failed Connection Messages could use an AP link BSSID and be duplicated
+  for affiliated links.
+
+Root cause:
+
+  ACL routing conflated MLD, BSSID, and STA link identities and excluded
+  already-associated STAs from deny fan-out. Failure reporting discarded
+  MLO identity on disconnect, forwarded link BSSIDs, and emitted
+  link-scoped events through multiple link managers.
+
+Fix:
+
+  Fan out MLO and aliased-MAC denies across applicable BSSs while
+  preserving legacy scope, and disassociate the matching active link.
+  Retain recently disconnected MLO identity, report the AP MLD BSSID,
+  suppress affiliated-link failure events, and forward one unscoped MLD
+  event while preserving legacy/SLO behavior.
+
+Signed-off-by: Gnanaprakash Elumalai <gelumala@qti.qualcomm.com>
+---
+ .../ap_manager/ap_manager.cpp                 |  58 ++-
+ .../fronthaul_manager/ap_manager/ap_manager.h |   5 +-
+ .../fronthaul_manager/mlo_sta_registry.h      |  58 ++-
+ agent/src/beerocks/slave/son_slave_thread.cpp | 409 +++++++++++-------
+ .../bwl/nl80211/ap_wlan_hal_nl80211.cpp       |  33 ++
+ 5 files changed, 382 insertions(+), 181 deletions(-)
+
+diff --git a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
+index 3ca436fae..f2e700520 100644
+--- a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
++++ b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
+@@ -2018,21 +2018,22 @@ void ApManager::handle_cmdu(ieee1905_1::CmduMessageRx &cmdu_rx)
+                        << " on BSSID " << tlvf::mac_to_string(request->bssid())
+                        << ", disassoc=" << (sta_info.disassoc ? "yes" : "no");
+ 
+-            /* For BTM-capable STAs the BTM request (BSS_TM_REQ) handles the transition.
+-             * For MLD STAs the silent disassoc on a specific link can confuse link management.
+-             * The DENY_ACL (sta_deny below) is sufficient to prevent re-association.
+-             * Re-enable if legacy (non-BTM) steering requires forced disassociation.
++            // The AgentDB marks disassoc only when this STA is currently active
++            // on this exact BSSID. Install the per-BSS deny first, then disconnect
++            // through this VAP so an MLD fan-out does not issue a link disconnect
++            // on an unrelated affiliated BSS. This is a workaround for flows
++            // that require immediate teardown rather than waiting for BTM.
++            if (!ap_wlan_hal->sta_deny(sta_info.mac, request->bssid())) {
++                LOG(WARNING) << "Failed to deny STA " << tlvf::mac_to_string(sta_info.mac);
++            }
++
+             if (sta_info.disassoc) {
+                 if (!ap_wlan_hal->sta_disassoc(it->first, tlvf::mac_to_string(sta_info.mac),
+                                                wfa_map::tlvProfile2ReasonCode::AP_INITIATED)) {
+-                    LOG(WARNING) << "Failed to disassociate STA " << tlvf::mac_to_string(sta_info.mac);
++                    LOG(WARNING) << "Failed to disassociate STA " << tlvf::mac_to_string(sta_info.mac)
++                                 << " on BSSID " << tlvf::mac_to_string(request->bssid());
+                 }
+             }
+-            */
+-
+-            if (!ap_wlan_hal->sta_deny(sta_info.mac, request->bssid())) {
+-                LOG(WARNING) << "Failed to deny STA " << tlvf::mac_to_string(sta_info.mac);
+-            }
+ 
+             // Check if validity period is set then add it to the "disallowed client timeouts" list
+             // This list will be polled in ap_manager_fsm() while in operational state through method
+@@ -5543,13 +5544,48 @@ bool ApManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t event_ptr)
+             return false;
+         }
+ 
++        // For an MLO STA, report the AP MLD address as the BSSID. The HAL failure
++        // event carries the link BSSID that received the request; retain it for
++        // legacy STAs and when this link cannot be mapped to an AP MLD.
++        auto reported_bssid = sta_conn_fail->bssid;
++        const bool sta_is_mlo =
++            m_mlo_sta_registry &&
++            m_mlo_sta_registry->is_mlo_or_recently_disconnected(sta_conn_fail->sta_mac);
++        if (sta_is_mlo) {
++            const auto &available_vaps = ap_wlan_hal->get_radio_info().available_vaps;
++            bool ap_mld_resolved       = false;
++            auto vap_it = std::find_if(
++                available_vaps.begin(), available_vaps.end(), [&](const auto &vap_entry) {
++                    return !vap_entry.second.mac.empty() &&
++                           tlvf::mac_from_string(vap_entry.second.mac) == sta_conn_fail->bssid;
++                });
++            if (vap_it != available_vaps.end() && !vap_it->second.ap_mld_mac.empty()) {
++                const auto ap_mld_mac = tlvf::mac_from_string(vap_it->second.ap_mld_mac);
++                if (ap_mld_mac != beerocks::net::network_utils::ZERO_MAC) {
++                    reported_bssid = ap_mld_mac;
++                    ap_mld_resolved = true;
++                }
++            }
++            if (!ap_mld_resolved) {
++                LOG(WARNING) << "Cannot resolve AP MLD BSSID for failed MLO connection: STA="
++                             << sta_conn_fail->sta_mac
++                             << " link_bssid=" << sta_conn_fail->bssid
++                             << "; reporting link BSSID";
++            }
++        }
++
++        LOG(DEBUG) << "Failed Connection Message BSSID selection: STA=" << sta_conn_fail->sta_mac
++                   << " is_mlo=" << (sta_is_mlo ? "true" : "false")
++                   << " link_bssid=" << sta_conn_fail->bssid
++                   << " reported_bssid=" << reported_bssid;
++
+         // add BSSID
+         auto bssid_tlv = cmdu_tx.addClass<wfa_map::tlvBssid>();
+         if (!bssid_tlv) {
+             LOG(ERROR) << "addClass wfa_map::tlvBssid!";
+             return false;
+         }
+-        bssid_tlv->bssid() = sta_conn_fail->bssid;
++        bssid_tlv->bssid() = reported_bssid;
+ 
+         // add STA
+         auto sta_mac_tlv = cmdu_tx.addClass<wfa_map::tlvStaMacAddressType>();
+diff --git a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.h b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.h
+index 91b4a8a69..5ab23b063 100644
+--- a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.h
++++ b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.h
+@@ -395,8 +395,9 @@ private:
+     std::shared_ptr<beerocks::EventLoop> m_event_loop;
+ 
+     /**
+-     * Registry shared with Monitor to publish MLO-affiliation status per STA MAC,
+-     * populated on STA_Connected/STA_Disconnected. May be null if not provided.
++     * Registry shared with Monitor to publish active MLO-affiliation status per STA MAC;
++     * it also retains a separate short-lived MLO identity after STA_Disconnected for
++     * failed-connection BSSID reporting. May be null if not provided.
+      */
+     std::shared_ptr<beerocks::MloStaRegistry> m_mlo_sta_registry;
+ 
+diff --git a/agent/src/beerocks/fronthaul_manager/mlo_sta_registry.h b/agent/src/beerocks/fronthaul_manager/mlo_sta_registry.h
+index e3ad3ebe8..8ebe81366 100644
+--- a/agent/src/beerocks/fronthaul_manager/mlo_sta_registry.h
++++ b/agent/src/beerocks/fronthaul_manager/mlo_sta_registry.h
+@@ -5,6 +5,8 @@
+ #ifndef _MLO_STA_REGISTRY_H_
+ #define _MLO_STA_REGISTRY_H_
+ 
++#include <algorithm>
++#include <chrono>
+ #include <mutex>
+ #include <unordered_map>
+ 
+@@ -17,7 +19,9 @@ namespace beerocks {
+  * @brief Thread-safe registry of MLO-affiliation status per STA MAC address.
+  *
+  * Shared between ApManager and Monitor:
+- * - ApManager publishes MLO-affiliation status on STA_Connected / STA_Disconnected.
++ * - ApManager publishes active MLO-affiliation status on STA_Connected and
++ *   retains a separate, short-lived identity after STA_Disconnected for failure
++ *   reporting.
+  * - Monitor consults the registry in create_ap_metrics_response() to gate the
+  *   Affiliated STA Metrics TLV.
+  */
+@@ -35,17 +39,29 @@ public:
+     void set_affiliated(const sMacAddr &mac, uint8_t is_mlo)
+     {
+         std::lock_guard<std::mutex> lock(m_mutex);
++        const auto now = std::chrono::steady_clock::now();
++        prune_expired_locked(now);
+         m_registry[mac] = (is_mlo != 0);
++        // A new association supersedes any cached identity from the previous one.
++        m_recently_disconnected_mlo.erase(mac);
+     }
+ 
+     /**
+-     * @brief Remove a STA entry from the registry (on disconnect).
++     * @brief Remove the active association and retain MLO identity briefly for failure
++     *        reporting.
+      *
+-     * @param mac STA MAC address.
++     * @param mac STA MAC address. Previously MLO-affiliated entries remain known for five
++     *            minutes; unknown and legacy entries are removed immediately.
+      */
+     void erase(const sMacAddr &mac)
+     {
+         std::lock_guard<std::mutex> lock(m_mutex);
++        const auto now = std::chrono::steady_clock::now();
++        prune_expired_locked(now);
++        auto it = m_registry.find(mac);
++        if (it != m_registry.end() && it->second) {
++            m_recently_disconnected_mlo[mac] = now + std::chrono::minutes(5);
++        }
+         m_registry.erase(mac);
+     }
+ 
+@@ -53,8 +69,8 @@ public:
+      * @brief Check whether a STA is MLO-affiliated.
+      *
+      * @param mac STA MAC address.
+-     * @return true if the STA is known to be MLO-affiliated, false otherwise
+-     *         (including if the STA is not in the registry).
++     * @return true if the STA is currently MLO-affiliated. Recently disconnected identities
++     *         are intentionally excluded.
+      */
+     bool is_affiliated(const sMacAddr &mac) const
+     {
+@@ -63,9 +79,38 @@ public:
+         return (it != m_registry.end()) && it->second;
+     }
+ 
++    /**
++     * @brief Check if a STA is active MLO-affiliated or was disconnected recently.
++     *
++     * This is intended for failure events that may arrive immediately after the
++     * disconnect notification (for example, an ACL-denied reassociation).
++     */
++    bool is_mlo_or_recently_disconnected(const sMacAddr &mac) const
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        prune_expired_locked(std::chrono::steady_clock::now());
++        auto active_it = m_registry.find(mac);
++        if (active_it != m_registry.end() && active_it->second) {
++            return true;
++        }
++        return m_recently_disconnected_mlo.find(mac) != m_recently_disconnected_mlo.end();
++    }
++
+ private:
+     mutable std::mutex m_mutex;
+ 
++    void prune_expired_locked(std::chrono::steady_clock::time_point now) const
++    {
++        for (auto it = m_recently_disconnected_mlo.begin();
++             it != m_recently_disconnected_mlo.end();) {
++            if (it->second <= now) {
++                it = m_recently_disconnected_mlo.erase(it);
++            } else {
++                ++it;
++            }
++        }
++    }
++
+     struct sMacAddrHash {
+         std::size_t operator()(const sMacAddr &mac) const
+         {
+@@ -85,6 +130,9 @@ private:
+     };
+ 
+     std::unordered_map<sMacAddr, bool, sMacAddrHash, sMacAddrEqual> m_registry;
++    mutable std::unordered_map<sMacAddr, std::chrono::steady_clock::time_point, sMacAddrHash,
++                               sMacAddrEqual>
++        m_recently_disconnected_mlo;
+ };
+ 
+ } // namespace beerocks
+diff --git a/agent/src/beerocks/slave/son_slave_thread.cpp b/agent/src/beerocks/slave/son_slave_thread.cpp
+index 96a997e39..37d57c1d9 100644
+--- a/agent/src/beerocks/slave/son_slave_thread.cpp
++++ b/agent/src/beerocks/slave/son_slave_thread.cpp
+@@ -7805,144 +7805,287 @@ bool slave_thread::handle_client_association_request(ieee1905_1::CmduMessageRx &
+         }
+     }
+ 
+-    auto db    = AgentDB::get();
+-    auto radio = db->get_radio_by_mac(bssid, AgentDB::eMacType::BSSID);
+-    if (!radio) {
+-        LOG(ERROR) << "BSSID " << bssid << " not found in agent radios";
++    auto db = AgentDB::get();
++    struct sStaControlTargets {
++        sMacAddr mac;
++        std::vector<sMacAddr> bssids;
++    };
++    std::vector<sStaControlTargets> sta_control_targets;
++    std::vector<sMacAddr> control_bssids;
++
++    // Resolve routing per STA. An MLD target fans out only for an MLO STA;
++    // legacy clients remain scoped to the concrete BSSID. A reused STA MLD /
++    // affiliated-link MAC gets deny fan-out only when the request targets a
++    // BSSID belonging to that STA's AP MLD.
++    const auto ap_mld_target_bssids = db->get_all_bssids_for_ap_mld(bssid);
++    const bool is_ap_mld_target     = !ap_mld_target_bssids.empty();
++    const bool request_bssid_exists =
++        db->get_radio_by_mac(bssid, AgentDB::eMacType::BSSID) != nullptr;
++
++    for (size_t sta_idx = 0; sta_idx < association_control_request_tlv->sta_list_length();
++         ++sta_idx) {
++        auto sta_tuple = association_control_request_tlv->sta_list(sta_idx);
++        if (!std::get<0>(sta_tuple)) {
++            LOG(ERROR) << "Failed to get STA at index " << sta_idx;
++            return false;
++        }
++
++        const auto sta_mac = std::get<1>(sta_tuple);
++        const auto sta_info = db->get_sta_association_details(sta_mac, bssid);
++        bool is_mlo_sta = sta_info.is_mld_client_association;
++        bool is_aliased_sta_mld_mac = false;
++        sMacAddr sta_ap_mld_mac = net::network_utils::ZERO_MAC;
++
++        auto sta_mld_it = db->associated_sta_mlds.find(sta_mac);
++        if (sta_mld_it != db->associated_sta_mlds.end()) {
++            is_mlo_sta      = true;
++            sta_ap_mld_mac = sta_mld_it->second.mld_config.ap_mld_mac;
++            is_aliased_sta_mld_mac =
++                std::any_of(sta_mld_it->second.affiliated_stas.begin(),
++                            sta_mld_it->second.affiliated_stas.end(),
++                            [&sta_mac](const auto &affiliated_sta) {
++                                return affiliated_sta.affiliated_sta_mac == sta_mac;
++                            });
++        } else {
++            for (const auto &mld_entry : db->associated_sta_mlds) {
++                auto affiliated_it =
++                    std::find_if(mld_entry.second.affiliated_stas.begin(),
++                                 mld_entry.second.affiliated_stas.end(),
++                                 [&sta_mac](const auto &affiliated_sta) {
++                                     return affiliated_sta.affiliated_sta_mac == sta_mac;
++                                 });
++                if (affiliated_it != mld_entry.second.affiliated_stas.end()) {
++                    is_mlo_sta      = true;
++                    sta_ap_mld_mac = mld_entry.second.mld_config.ap_mld_mac;
++                    break;
++                }
++            }
++        }
++
++        sStaControlTargets targets{sta_mac, {}};
++        if (is_ap_mld_target) {
++            if (is_mlo_sta) {
++                targets.bssids = ap_mld_target_bssids;
++            } else if (request_bssid_exists) {
++                // AP MLD MAC aliases one BSSID, but this is a legacy STA:
++                // keep its deny scoped to that one BSSID.
++                targets.bssids.push_back(bssid);
++            }
++        } else if (is_mlo_sta && is_aliased_sta_mld_mac &&
++                   db->get_ap_mld_mac_for_bssid(bssid) == sta_ap_mld_mac) {
++            targets.bssids = db->get_all_bssids_for_ap_mld(sta_ap_mld_mac);
++        } else if (request_bssid_exists) {
++            targets.bssids.push_back(bssid);
++        }
++
++        if (targets.bssids.empty()) {
++            LOG(WARNING) << "No applicable BSSID for association control STA " << sta_mac
++                         << " on requested BSSID/AP MLD " << bssid
++                         << " (is_mlo=" << is_mlo_sta << ")";
++            continue;
++        }
++
++        for (const auto &target_bssid : targets.bssids) {
++            if (std::find(control_bssids.begin(), control_bssids.end(), target_bssid) ==
++                control_bssids.end()) {
++                control_bssids.push_back(target_bssid);
++            }
++        }
++        sta_control_targets.push_back(std::move(targets));
++    }
++
++    if (control_bssids.empty()) {
++        LOG(ERROR) << "No applicable BSSID found for association control target " << bssid;
+         return false;
+     }
+ 
+-    LOG(DEBUG) << "Radio found: iface=" << radio->front.iface_name
+-               << ", radio_mac=" << radio->front.iface_mac;
++    LOG(DEBUG) << "Association control resolved " << bssid << " to "
++               << control_bssids.size() << " local BSSID(s)";
+ 
+-    // Map of STA MAC to association info
+-    std::unordered_map<sMacAddr, AgentDB::StaAssociationInfo> sta_association_info;
++    // For BLOCK/DISALLOW requests, even a STA already associated on a requested
++    // link is denied and disconnected as a workaround for the certification
++    // expectation of immediate teardown.
++    std::string ack_radio_iface;
++    if (auto first_radio = db->get_radio_by_mac(control_bssids.front(), AgentDB::eMacType::BSSID)) {
++        ack_radio_iface = first_radio->front.iface_name;
++    }
+ 
+     if (control_type == wfa_map::tlvClientAssociationControlRequest::UNBLOCK) {
+         LOG(DEBUG) << "Processing UNBLOCK request for "
+             << association_control_request_tlv->sta_list_length() << " STAs";
+ 
+-        auto request_out = message_com::create_vs_message<
+-            beerocks_message::cACTION_APMANAGER_CLIENT_ALLOW_REQUEST>(cmdu_tx, mid);
+-        if (!request_out) {
+-            LOG(ERROR) << "Failed to create CLIENT_ALLOW_REQUEST";
+-            return false;
+-        }
+-
+-        if (!request_out->alloc_mac(association_control_request_tlv->sta_list_length())) {
+-            LOG(ERROR) << "Failed to allocate STA list";
+-            return false;
+-        }
+-
+-        for (size_t sta_idx = 0; sta_idx < association_control_request_tlv->sta_list_length();
+-                sta_idx++) {
+-            auto sta_tuple = association_control_request_tlv->sta_list(sta_idx);
+-            if (!std::get<0>(sta_tuple)) {
+-                LOG(ERROR) << "Failed to get STA at index " << sta_idx;
++        for (const auto &control_bssid : control_bssids) {
++            auto radio = db->get_radio_by_mac(control_bssid, AgentDB::eMacType::BSSID);
++            if (!radio) {
++                LOG(ERROR) << "BSSID " << control_bssid << " not found in agent radios";
+                 return false;
+             }
+-            std::get<1>(request_out->mac(sta_idx)) = std::get<1>(sta_tuple);
+-        }
+-        request_out->bssid() = bssid;
+ 
+-        LOG(DEBUG) << "Sending CLIENT_ALLOW_REQUEST to AP Manager: "
+-            << "bssid=" << bssid
+-            << ", sta_count=" << association_control_request_tlv->sta_list_length();
+-
+-    } else {
+-        LOG(DEBUG) << "Processing BLOCK/DISALLOW request";
++            std::vector<sMacAddr> sta_macs;
++            for (const auto &sta_targets : sta_control_targets) {
++                if (std::find(sta_targets.bssids.begin(), sta_targets.bssids.end(), control_bssid) !=
++                    sta_targets.bssids.end()) {
++                    sta_macs.push_back(sta_targets.mac);
++                }
++            }
++            if (sta_macs.empty()) {
++                continue;
++            }
+ 
+-        // Build list of STAs with association info using the unified API
+-        for (size_t sta_idx = 0; sta_idx < association_control_request_tlv->sta_list_length();
+-                sta_idx++) {
+-            auto sta_tuple = association_control_request_tlv->sta_list(sta_idx);
+-            if (!std::get<0>(sta_tuple)) {
+-                LOG(ERROR) << "Failed to get STA at index " << sta_idx;
++            auto request_out = message_com::create_vs_message<
++                beerocks_message::cACTION_APMANAGER_CLIENT_ALLOW_REQUEST>(cmdu_tx, mid);
++            if (!request_out) {
++                LOG(ERROR) << "Failed to create CLIENT_ALLOW_REQUEST";
+                 return false;
+             }
+ 
+-            auto sta_mac = std::get<1>(sta_tuple);
++            if (!request_out->alloc_mac(sta_macs.size())) {
++                LOG(ERROR) << "Failed to allocate STA list";
++                return false;
++            }
+ 
+-            // Use unified MLO-aware association check API
+-            auto sta_info = db->get_sta_association_details(sta_mac, bssid);
++            for (size_t sta_idx = 0; sta_idx < sta_macs.size(); ++sta_idx) {
++                std::get<1>(request_out->mac(sta_idx)) = sta_macs[sta_idx];
++            }
++            request_out->bssid() = control_bssid;
+ 
+-            LOG(DEBUG) << "AssocCtrl - STA " << sta_mac
+-                << ", is_associated=" << sta_info.is_associated
+-                << ", actual_bssid=" << sta_info.actual_associated_bssid
+-                << ", actual_linkid=" << sta_info.associated_link_mac
+-                << ", is_mld=" << sta_info.is_mld_client_association
+-                << ", is_partner=" << sta_info.is_requested_bssid_mld_partner;
++            LOG(DEBUG) << "Sending CLIENT_ALLOW_REQUEST to AP Manager: "
++                       << "bssid=" << control_bssid
++                       << ", sta_count=" << sta_macs.size();
+ 
+-            // Store the association info for this STA
+-            sta_association_info[sta_mac] = sta_info;
++            const auto &radio_manager = m_radio_managers[radio->front.iface_name];
++            send_cmdu(radio_manager.ap_manager_fd, cmdu_tx);
+         }
+ 
+-        auto request_out = message_com::create_vs_message<
+-            beerocks_message::cACTION_APMANAGER_CLIENT_DISALLOW_REQUEST>(cmdu_tx, mid);
+-        if (!request_out) {
+-            LOG(ERROR) << "Failed to create CLIENT_DISALLOW_REQUEST";
+-            return false;
+-        }
++    } else {
++        LOG(DEBUG) << "Processing BLOCK/DISALLOW request";
+ 
+-        // For BLOCK mode, only exclude STAs whose associated link MAC matches the requested BSSID
+-        // (those will get an error code in the ACK). All others are included in the disallow list.
+-        size_t disallow_sta_length = 0;
+-        if (control_type == wfa_map::tlvClientAssociationControlRequest::BLOCK) {
+-            for (const auto &entry : sta_association_info) {
+-                // Skip only if STA is associated on the exact requested link
+-                if (entry.second.is_associated &&
+-                        entry.second.associated_link_mac == bssid) {
++        for (const auto &control_bssid : control_bssids) {
++            auto radio = db->get_radio_by_mac(control_bssid, AgentDB::eMacType::BSSID);
++            if (!radio) {
++                LOG(ERROR) << "BSSID " << control_bssid << " not found in agent radios";
++                return false;
++            }
++
++            // Build the deny list from only the STAs routed to this BSSID.
++            std::unordered_map<sMacAddr, AgentDB::StaAssociationInfo> sta_association_info;
++            for (const auto &sta_targets : sta_control_targets) {
++                if (std::find(sta_targets.bssids.begin(), sta_targets.bssids.end(), control_bssid) ==
++                    sta_targets.bssids.end()) {
+                     continue;
+                 }
+-                disallow_sta_length++;
++
++                const auto &sta_mac = sta_targets.mac;
++                auto sta_info = db->get_sta_association_details(sta_mac, control_bssid);
++                LOG(DEBUG) << "AssocCtrl - STA " << sta_mac
++                           << ", bssid=" << control_bssid
++                           << ", is_associated=" << sta_info.is_associated
++                           << ", actual_bssid=" << sta_info.actual_associated_bssid
++                           << ", actual_linkid=" << sta_info.associated_link_mac
++                           << ", is_mld=" << sta_info.is_mld_client_association
++                           << ", is_partner=" << sta_info.is_requested_bssid_mld_partner;
++                sta_association_info[sta_mac] = sta_info;
+             }
+-        } else {
+-            disallow_sta_length = sta_association_info.size();
+-        }
+ 
+-        if (!request_out->alloc_sta(disallow_sta_length)) {
+-            LOG(ERROR) << "Failed to allocate STA list for " << disallow_sta_length << " STAs";
+-            return false;
+-        }
++            if (sta_association_info.empty()) {
++                continue;
++            }
+ 
+-        size_t sta_idx = 0;
+-        for (const auto &entry : sta_association_info) {
+-            const auto &sta_mac  = entry.first;
+-            const auto &sta_info = entry.second;
++            // Keep every routed STA in the deny request, including one already
++            // active on this BSS. Inactive partner BSSs receive the deny only;
++            // disassociation is marked only for the appropriate active link.
++            const size_t disallow_sta_length = sta_association_info.size();
+ 
+-            // In BLOCK mode, only skip STAs whose associated link MAC matches the requested BSSID
+-            // (they will get an error code in the ACK). STAs on a different link are still blocked.
+-            if ((control_type == wfa_map::tlvClientAssociationControlRequest::BLOCK) &&
+-                    sta_info.is_associated &&
+-                    sta_info.associated_link_mac == bssid) {
+-                continue;
++            auto request_out = message_com::create_vs_message<
++                beerocks_message::cACTION_APMANAGER_CLIENT_DISALLOW_REQUEST>(cmdu_tx, mid);
++            if (!request_out) {
++                LOG(ERROR) << "Failed to create CLIENT_DISALLOW_REQUEST";
++                return false;
+             }
+ 
+-            auto &sta_info_out    = std::get<1>(request_out->sta(sta_idx));
+-            sta_info_out.disassoc = sta_info.is_associated;
+-            sta_info_out.mac      = sta_mac;
+-            sta_idx++;
+-        }
++            if (!request_out->alloc_sta(disallow_sta_length)) {
++                LOG(ERROR) << "Failed to allocate STA list for " << disallow_sta_length << " STAs";
++                return false;
++            }
+ 
+-        request_out->bssid() = bssid;
+-        request_out->validity_period_sec() =
+-            (control_type != wfa_map::tlvClientAssociationControlRequest::INDEFINITE_BLOCK)
+-            ? association_control_request_tlv->validity_period_sec()
+-            : 0;
++            size_t sta_idx = 0;
++            for (const auto &entry : sta_association_info) {
++                const bool associated_with_requested_link =
++                    entry.second.is_associated && entry.second.associated_link_mac == control_bssid;
++
++                // If the STA MLD MAC is reused as one of its affiliated link
++                // MACs, the wire request cannot distinguish those identities.
++                // Keep deny fan-out unchanged, but use the matching affiliated
++                // BSSID as the disassociation scope for this aliased identity.
++                sMacAddr aliased_link_bssid = net::network_utils::ZERO_MAC;
++                auto sta_mld_it = db->associated_sta_mlds.find(entry.first);
++                if (sta_mld_it != db->associated_sta_mlds.end()) {
++                    auto aliased_link_it =
++                        std::find_if(sta_mld_it->second.affiliated_stas.begin(),
++                                     sta_mld_it->second.affiliated_stas.end(),
++                                     [&entry](const auto &affiliated_sta) {
++                                         return affiliated_sta.affiliated_sta_mac == entry.first;
++                                     });
++                    if (aliased_link_it != sta_mld_it->second.affiliated_stas.end()) {
++                        aliased_link_bssid = aliased_link_it->bssid;
++                    }
++                }
+ 
+-        LOG(DEBUG) << "Sending CLIENT_DISALLOW_REQUEST to AP Manager: "
+-            << "bssid=" << bssid
+-            << ", disallow_sta_count=" << disallow_sta_length
+-            << ", validity_period_sec=" << request_out->validity_period_sec();
+-    }
++                auto &sta_info_out    = std::get<1>(request_out->sta(sta_idx));
++                // A STA MAC can be the same on multiple MLD identities/links.
++                // Scope teardown by the actual active BSSID, not by MAC equality
++                // or the broader is_associated result (which can resolve a
++                // link-scoped MAC to its MLD association on another BSS).
++                const bool is_aliased_sta_link_mac =
++                    aliased_link_bssid != net::network_utils::ZERO_MAC;
++
++                // Preserve BTM-capable clients for the controller's steering
++                // flow. Force a disassociation only when the exact active-link
++                // record says the STA does not support 802.11v. If capability
++                // state is missing, do not force-disconnect the client.
++                bool should_disassoc = false;
++                if (associated_with_requested_link &&
++                    (!is_aliased_sta_link_mac || aliased_link_bssid == control_bssid)) {
++                    auto active_radio =
++                        db->get_radio_by_mac(entry.second.associated_link_mac,
++                                             AgentDB::eMacType::BSSID);
++                    if (active_radio) {
++                        auto active_client = active_radio->associated_clients.find(
++                            entry.second.associated_clients_key);
++                        if (active_client != active_radio->associated_clients.end()) {
++                            should_disassoc = !active_client->second.supports_11v;
++                        } else {
++                            LOG(WARNING) << "Cannot determine BTM capability for STA "
++                                         << entry.first << " on active BSSID "
++                                         << entry.second.associated_link_mac
++                                         << "; skipping forced disassociation";
++                        }
++                    } else {
++                        LOG(WARNING) << "Cannot find active radio for STA " << entry.first
++                                     << " on BSSID " << entry.second.associated_link_mac
++                                     << "; skipping forced disassociation";
++                    }
++                }
++                sta_info_out.disassoc = should_disassoc;
++                sta_info_out.mac      = entry.first;
++                sta_idx++;
++            }
+ 
+-    const auto &radio_manager = m_radio_managers[radio->front.iface_name];
++            request_out->bssid() = control_bssid;
++            request_out->validity_period_sec() =
++                (control_type != wfa_map::tlvClientAssociationControlRequest::INDEFINITE_BLOCK)
++                ? association_control_request_tlv->validity_period_sec()
++                : 0;
+ 
+-    LOG(DEBUG) << "AssocCtrl - Forwarding request to AP Manager: "
+-               << "iface=" << radio->front.iface_name
+-               << ", ap_manager_fd=" << radio_manager.ap_manager_fd;
++            LOG(DEBUG) << "Sending CLIENT_DISALLOW_REQUEST to AP Manager: "
++                       << "bssid=" << control_bssid
++                       << ", disallow_sta_count=" << disallow_sta_length
++                       << ", validity_period_sec=" << request_out->validity_period_sec();
+ 
+-    send_cmdu(radio_manager.ap_manager_fd, cmdu_tx);
++            const auto &radio_manager = m_radio_managers[radio->front.iface_name];
++            send_cmdu(radio_manager.ap_manager_fd, cmdu_tx);
++        }
++    }
+ 
+     // Send ACK back to controller
+     if (!cmdu_tx.create(mid, ieee1905_1::eMessageType::ACK_MESSAGE)) {
+@@ -7950,66 +8093,6 @@ bool slave_thread::handle_client_association_request(ieee1905_1::CmduMessageRx &
+         return false;
+     }
+ 
+-    // Add error codes for STAs connected to the requested BSSID (or its MLO partner links) in BLOCK mode
+-    std::string ack_radio_iface = radio->front.iface_name; // Default to requested radio
+-
+-    if (control_type == wfa_map::tlvClientAssociationControlRequest::BLOCK) {
+-        size_t error_count = 0;
+-        for (const auto &entry : sta_association_info) {
+-            const auto &sta_mac  = entry.first;
+-            const auto &sta_info = entry.second;
+-
+-            bool add_error_code = false;
+-
+-            if (sta_info.is_associated) {
+-                if (sta_info.is_mld_client_association) {
+-                    // For MLO associations, check if the requested BSSID is a partner link
+-                    add_error_code = (sta_info.associated_link_mac == bssid);
+-                } else {
+-                    // For non-MLO associations, check if the actual BSSID matches the requested BSSID
+-                    add_error_code = (sta_info.associated_link_mac == bssid);
+-                }
+-            }
+-
+-            if (add_error_code) {
+-                auto error_code_tlv = cmdu_tx.addClass<wfa_map::tlvErrorCode>();
+-                if (!error_code_tlv) {
+-                    LOG(ERROR) << "Failed to add error code TLV for STA " << sta_mac;
+-                    continue;
+-                }
+-
+-                error_code_tlv->reason_code() =
+-                    wfa_map::tlvErrorCode::STA_ASSOCIATED_WITH_A_BSS_OPERATED_BY_THE_AGENT;
+-
+-                error_code_tlv->sta_mac() = sta_mac;
+-                error_count++;
+-
+-                // Find the radio where this STA is actually associated to send ACK from correct radio
+-                auto actual_radio = db->get_radio_by_mac(sta_info.associated_link_mac,
+-                                                         AgentDB::eMacType::BSSID);
+-                if (actual_radio) {
+-                    ack_radio_iface = actual_radio->front.iface_name;
+-                    LOG(DEBUG) << "AssocCtrl - STA " << sta_mac << " is associated to Link addr "
+-                               << sta_info.associated_link_mac << " on radio " << ack_radio_iface
+-                               << " (requested BSSID: " << bssid << ")";
+-                }
+-            } else {
+-                // Mirrors the BTM path's rejection log: without this, a missing Error Code
+-                // TLV is indistinguishable from the TLV having been dropped on the wire.
+-                LOG(DEBUG) << "AssocCtrl - no Error Code TLV for STA " << sta_mac
+-                           << ": is_associated=" << sta_info.is_associated
+-                           << ", associated_link_mac=" << sta_info.associated_link_mac
+-                           << " (requested BSSID: " << bssid
+-                           << "), is_mld=" << sta_info.is_mld_client_association
+-                           << ", is_partner=" << sta_info.is_requested_bssid_mld_partner;
+-            }
+-        }
+-        if (error_count > 0) {
+-            LOG(DEBUG) << "AssocCtrl - Added " << error_count
+-                       << " error code TLVs for STAs connected to requested BSSID or its MLO partner links in BLOCK mode";
+-        }
+-    }
+-
+     LOG(DEBUG) << "Sending ACK (0x8000) to controller: mid=0x"
+                << std::hex << mid << std::dec << " from radio " << ack_radio_iface;
+     return send_cmdu_to_controller(ack_radio_iface, cmdu_tx);
+diff --git a/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp b/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
+index 43b43c005..51b150bf7 100644
+--- a/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
++++ b/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
+@@ -9128,6 +9128,39 @@ bool ap_wlan_hal_nl80211::process_nl80211_event(parsed_obj_map_t &parsed_obj)
+     // This event is used to build the FAILED_CONNECTION_MESSAGE with RSN Diagnostic Report TLV.
+     case Event::STA_Connection_Fail: {
+ 
++        if (own_link_id >= 0) {
++            int interface_link_id = -1;
++            extractLinkId(interface, interface_link_id);
++
++            // On MLO, hostapd can report the same failed MLD association once for each
++            // affiliated link and once for the MLD itself. Only the MLD-level report
++            // (no link-specific interface or LINKID) should become a Failed Connection
++            // Message. Drop link-scoped reports here, before they reach AP Manager.
++            const auto linkid_it = parsed_obj.find("LINKID");
++            const bool has_link_id =
++                from_global_sock && linkid_it != parsed_obj.end() &&
++                !linkid_it->second.empty() &&
++                std::all_of(linkid_it->second.begin(), linkid_it->second.end(),
++                            [](unsigned char c) { return std::isdigit(c); });
++
++            if (interface_link_id >= 0 || has_link_id) {
++                LOG(DEBUG) << "Ignoring affiliated-link CTRL-EVENT-CONNECTION-FAIL: iface="
++                           << interface
++                           << (has_link_id ? ", LINKID=" + linkid_it->second : "");
++                return true;
++            }
++
++            // The unscoped global MLD event is visible to each link's AP manager. Let
++            // only the primary link's manager forward it, otherwise the same MLD event
++            // would still produce one message per affiliated link.
++            if (from_global_sock && own_link_id != 0) {
++                LOG(DEBUG) << "Ignoring duplicate MLD-level CTRL-EVENT-CONNECTION-FAIL on "
++                           << "non-primary link manager: iface=" << interface
++                           << " own_link_id=" << own_link_id;
++                return true;
++            }
++        }
++
+         auto msg_buff = ALLOC_SMART_BUFFER(sizeof(sStaConnectionFail));
+         auto msg      = reinterpret_cast<sStaConnectionFail *>(msg_buff.get());
+         LOG_IF(!msg, FATAL) << "Memory allocation failed!";
+-- 
+2.34.1
+
