@@ -1,0 +1,1039 @@
+From ff36a4b764d1fb9f8e9e372b11070babee4ccce0 Mon Sep 17 00:00:00 2001
+From: Gnanaprakash Elumalai <gelumala@qti.qualcomm.com>
+Date: Thu, 29 Oct 2026 12:48:01 +0530
+Subject: [PATCH 1/3] prplMesh: consolidate MLO BTM steering CLI support
+
+Problem:
+  steer_client could not reliably steer MLO clients using BTM-only
+  requests or target BSSIDs unknown to the controller.
+
+Root cause:
+  The CLI lacked independent BTM controls, the steering path used
+  unresolved affiliated-link identities, and unknown targets provided no
+  radio metadata for the request.
+
+Fix:
+  Resolve affiliated STA and serving AP link identities; expose BTM flags
+  and BTM-only mode while retaining ACL fallback for non-BTM STAs; and
+  optionally forward unknown targets with explicit channel and
+  operating-class metadata.
+
+Map STA/AP MLD identities to serving-link identities and normalize BTM
+reports; expose CLI BTM controls; require explicit channel and operating
+class for unknown targets; and retain ACL fallback when BTM support is
+unknown or unsupported.
+
+Change-Id: Id33b8add78c12283cb51c0a6bf4cd3b7e965123a
+Signed-off-by: Gnanaprakash Elumalai <gelumala@qti.qualcomm.com>
+---
+ agent/src/beerocks/slave/agent_db.cpp         |  15 +
+ agent/src/beerocks/slave/agent_db.h           |   1 +
+ agent/src/beerocks/slave/son_slave_thread.cpp | 145 +++++++--
+ .../bcl/include/bcl/beerocks_config_file.h    |   2 +
+ .../bcl/source/beerocks_config_file.cpp       |   1 +
+ .../beerocks/tlvf/beerocks_message_cli.yaml   |   4 +
+ controller/config/beerocks_controller.conf.in |   1 +
+ .../src/beerocks/cli/beerocks_cli_socket.cpp  |  79 ++++-
+ .../src/beerocks/cli/beerocks_cli_socket.h    |   4 +-
+ .../beerocks/master/beerocks_master_main.cpp  |   2 +
+ controller/src/beerocks/master/db/db.h        |   1 +
+ .../src/beerocks/master/son_actions.cpp       |   5 +-
+ controller/src/beerocks/master/son_actions.h  |   2 +-
+ .../src/beerocks/master/son_management.cpp    |  36 ++-
+ .../master/tasks/client_steering_task.cpp     | 283 +++++++++++-------
+ .../master/tasks/client_steering_task.h       |   4 +
+ 16 files changed, 415 insertions(+), 170 deletions(-)
+
+diff --git a/agent/src/beerocks/slave/agent_db.cpp b/agent/src/beerocks/slave/agent_db.cpp
+index d93c45642..07ddff074 100644
+--- a/agent/src/beerocks/slave/agent_db.cpp
++++ b/agent/src/beerocks/slave/agent_db.cpp
+@@ -390,6 +390,20 @@ AgentDB::StaAssociationInfo AgentDB::get_sta_association_details(const sMacAddr&
+         // which reflects the HAL's APMLDMacAddress field for the STA itself.
+         info.is_mld_client_association = matched_client->is_mlo;
+ 
++        if (info.is_mld_client_association) {
++            auto mld_it = associated_sta_mlds.find(lookup_mac);
++            if (mld_it != associated_sta_mlds.end()) {
++                auto affiliated_it = std::find_if(
++                    mld_it->second.affiliated_stas.begin(), mld_it->second.affiliated_stas.end(),
++                    [&](const auto &affiliated) {
++                        return affiliated.bssid == info.actual_associated_bssid;
++                    });
++                if (affiliated_it != mld_it->second.affiliated_stas.end()) {
++                    info.associated_sta_link_mac = affiliated_it->affiliated_sta_mac;
++                }
++            }
++        }
++
+         if (info.is_mld_client_association) {
+             if (is_wildcard) {
+                 // Wildcard case - consider it as a valid partner for MLO
+@@ -411,6 +425,7 @@ AgentDB::StaAssociationInfo AgentDB::get_sta_association_details(const sMacAddr&
+             << ", requested_bssid=" << tlv_bssid
+             << ", actual_bssid=" << info.actual_associated_bssid
+             << ", associated_link_mac=" << info.associated_link_mac
++            << ", associated_sta_link_mac=" << info.associated_sta_link_mac
+             << ", is_mld=" << info.is_mld_client_association
+             << ", is_partner=" << info.is_requested_bssid_mld_partner;
+     }
+diff --git a/agent/src/beerocks/slave/agent_db.h b/agent/src/beerocks/slave/agent_db.h
+index 606367b09..34c52f648 100644
+--- a/agent/src/beerocks/slave/agent_db.h
++++ b/agent/src/beerocks/slave/agent_db.h
+@@ -1062,6 +1062,7 @@ public:
+         bool is_associated = false;
+         sMacAddr actual_associated_bssid = net::network_utils::ZERO_MAC;
+         sMacAddr associated_link_mac = net::network_utils::ZERO_MAC;  // Link MAC (BSSID) where STA is associated
++        sMacAddr associated_sta_link_mac = net::network_utils::ZERO_MAC; // Affiliated STA MAC on that link
+         bool is_mld_client_association = false;
+         bool is_requested_bssid_mld_partner = false;
+         // Key the association was found under in sRadio::associated_clients. Equal to the
+diff --git a/agent/src/beerocks/slave/son_slave_thread.cpp b/agent/src/beerocks/slave/son_slave_thread.cpp
+index cf9ccad5b..8d239c48c 100644
+--- a/agent/src/beerocks/slave/son_slave_thread.cpp
++++ b/agent/src/beerocks/slave/son_slave_thread.cpp
+@@ -4893,8 +4893,35 @@ bool slave_thread::handle_cmdu_ap_manager_message(const std::string &fronthaul_i
+             LOG(ERROR) << "addClass wfa_map::tlvSteeringBTMReport failed";
+             return false;
+         }
+-        //TODO Add target BSSID
+-        steering_btm_report_tlv->sta_mac() = response_in->params().mac;
++
++        // hostapd may report the affiliated STA link MAC even though the
++        // steering request was addressed to the STA MLD MAC. The controller
++        // matches BTM reports using the MLD identity, so normalize the report
++        // back to that identity before filling the TLV.
++        auto agent_db = AgentDB::get();
++        sMacAddr report_sta_mac = response_in->params().mac;
++        sMacAddr report_bssid   = net::network_utils::ZERO_MAC;
++        for (const auto &mld_entry : agent_db->associated_sta_mlds) {
++            if (mld_entry.first == report_sta_mac) {
++                break;
++            }
++
++            const auto affiliated_it = std::find_if(
++                mld_entry.second.affiliated_stas.begin(), mld_entry.second.affiliated_stas.end(),
++                [&](const auto &affiliated) {
++                    return affiliated.affiliated_sta_mac == report_sta_mac;
++                });
++            if (affiliated_it != mld_entry.second.affiliated_stas.end()) {
++                LOG(DEBUG) << "Normalizing BTM response STA link " << report_sta_mac
++                           << " to STA MLD " << mld_entry.first;
++                report_bssid   = affiliated_it->bssid;
++                report_sta_mac = mld_entry.first;
++                break;
++            }
++        }
++
++        // TODO Add target BSSID
++        steering_btm_report_tlv->sta_mac() = report_sta_mac;
+         steering_btm_report_tlv->btm_status_code() =
+             static_cast<wfa_map::tlvSteeringBTMReport::eBTMStatusCode>(
+                 response_in->params().status_code);
+@@ -4910,9 +4937,9 @@ bool slave_thread::handle_cmdu_ap_manager_message(const std::string &fronthaul_i
+         */
+         if (response_in->params().source_bssid != net::network_utils::ZERO_MAC) {
+             steering_btm_report_tlv->bssid() = response_in->params().source_bssid;
++        } else if (report_bssid != net::network_utils::ZERO_MAC) {
++            steering_btm_report_tlv->bssid() = report_bssid;
+         } else {
+-            auto agent_db = AgentDB::get();
+-
+             /*
+                 For finding BSSID in AgentDB need to find STA entry.
+                 STA entry can be found by checking associated clients list
+@@ -4923,7 +4950,7 @@ bool slave_thread::handle_cmdu_ap_manager_message(const std::string &fronthaul_i
+                 auto sta =
+                     find_if(radio->associated_clients.begin(), radio->associated_clients.end(),
+                             [&](const std::pair<sMacAddr, AgentDB::sRadio::sClient> &sta) {
+-                                return sta.first == steering_btm_report_tlv->sta_mac();
++                                return sta.first == report_sta_mac;
+                             });
+                 if (sta != radio->associated_clients.end()) {
+                     steering_btm_report_tlv->bssid() = sta->second.link_mac;
+@@ -8084,19 +8111,52 @@ bool slave_thread::handle_client_steering_request(ieee1905_1::CmduMessageRx &cmd
+                                     ? steering_request_tlv_profile2->bssid()
+                                     : steering_request_tlv->bssid();
+ 
+-        auto db    = AgentDB::get();
+-        auto radio = db->get_radio_by_mac(source_bssid, AgentDB::eMacType::BSSID);
++        auto db                 = AgentDB::get();
++        auto radio              = db->get_radio_by_mac(source_bssid, AgentDB::eMacType::BSSID);
++        // A directly resolved BSSID may also be an AP-MLD alias; keep it
++        // link-scoped because the address alone cannot distinguish its scope.
++        bool source_is_ap_mld   = false;
+         if (!radio) {
+-            LOG(ERROR) << "Radio with BSSID " << source_bssid
+-                       << " as requested on steering request, not found ";
+-            return false;
++            // Profile-2 requests may carry the AP MLD address. Resolve it to a
++            // local affiliated BSSID so the association lookup and subsequent
++            // AP-manager routing still have a concrete link to operate on.
++            auto source_bssids = db->get_all_bssids_for_ap_mld(source_bssid);
++            if (source_bssids.empty()) {
++                LOG(ERROR) << "Radio with BSSID/AP MLD " << source_bssid
++                           << " as requested on steering request, not found ";
++                return false;
++            }
++            radio = db->get_radio_by_mac(source_bssids.front(), AgentDB::eMacType::BSSID);
++            if (!radio) {
++                LOG(ERROR) << "No radio found for AP MLD " << source_bssid;
++                return false;
++            }
++            source_is_ap_mld = true;
+         }
+ 
+         // Use the unified API to check STA association status with MLO awareness
+         auto sta_info = db->get_sta_association_details(sta_mac, source_bssid);
++        const auto requested_source_bssid = source_bssid;
++        if (sta_info.is_associated && source_is_ap_mld &&
++            sta_info.actual_associated_bssid != net::network_utils::ZERO_MAC) {
++            auto associated_radio =
++                db->get_radio_by_mac(sta_info.actual_associated_bssid, AgentDB::eMacType::BSSID);
++            if (!associated_radio) {
++                LOG(ERROR) << "BTM Steering: no radio owns associated BSSID "
++                           << sta_info.actual_associated_bssid << " for AP MLD source "
++                           << requested_source_bssid;
++                return false;
++            }
++
++            LOG(DEBUG) << "BTM Steering: resolving AP MLD source " << requested_source_bssid
++                       << " to STA-associated BSSID " << sta_info.actual_associated_bssid;
++            source_bssid = sta_info.actual_associated_bssid;
++            radio        = associated_radio;
++        }
+ 
+         LOG(DEBUG) << "BTM Steering: STA " << sta_mac
+-                   << ", requested_bssid=" << source_bssid
++                   << ", requested_bssid=" << requested_source_bssid
++                   << ", resolved_source_bssid=" << source_bssid
+                    << ", is_associated=" << sta_info.is_associated
+                    << ", actual_bssid=" << sta_info.actual_associated_bssid
+                    << ", actual_linkid=" << sta_info.associated_link_mac
+@@ -8123,19 +8183,15 @@ bool slave_thread::handle_client_steering_request(ieee1905_1::CmduMessageRx &cmd
+             return send_cmdu_to_controller({}, cmdu_tx);
+         }
+ 
+-        if (!sta_info.is_requested_bssid_mld_partner) {
+-            // STA is associated to a different BSSID on this agent than the requested
+-            // source BSSID (e.g. after a roam, or a wildcard-target BTM request where
+-            // the controller sends source_bssid=wlan1 but the agent DB still shows the
+-            // STA on wlan2). Per Multi-AP spec §17.1.33, if the STA is associated to
+-            // any BSS operated by the agent the BTM Request must still be sent.
+-            // Forward the request as received — using the source BSSID from the TLV —
+-            // to the ap_manager that owns that BSSID. Do NOT redirect to the actual
+-            // associated radio; the controller's view of the topology is authoritative.
++        if (!sta_info.is_requested_bssid_mld_partner && !sta_info.is_mld_client_association) {
++            // Per Multi-AP spec §17.1.33, if the STA is associated to any BSS
++            // operated by this agent the BTM Request must still be sent. Preserve
++            // concrete source BSSIDs from the controller; an AP MLD source is
++            // resolved to the actual associated BSSID above before routing.
+             LOG(INFO) << "BTM Steering: STA " << sta_mac
+                       << " tracked on BSSID " << sta_info.associated_link_mac
+-                      << " but request specifies source BSSID " << source_bssid
+-                      << " — forwarding BTM request as received to source BSSID radio";
++                      << " but request specifies source BSSID " << requested_source_bssid
++                      << " — forwarding BTM request to source BSSID radio";
+         }
+ 
+         // Validation passed - proceed with steering request
+@@ -8156,6 +8212,19 @@ bool slave_thread::handle_client_steering_request(ieee1905_1::CmduMessageRx &cmd
+             return false;
+         }
+         auto associated_sta = sta_radio->associated_clients.find(sta_info.associated_clients_key);
++        if (associated_sta == sta_radio->associated_clients.end()) {
++            LOG(ERROR) << "BTM Steering: STA " << sta_mac
++                       << " association disappeared from radio " << sta_radio->front.iface_name;
++            return false;
++        }
++
++        // hostapd handles BSS_TM_REQ on the link-specific station table. For an MLO
++        // client, the station identity in that table is the affiliated link MAC,
++        // while the controller and AgentDB use the STA MLD MAC as the stable identity.
++        const sMacAddr steering_sta_mac =
++            (sta_info.associated_sta_link_mac != net::network_utils::ZERO_MAC)
++                ? sta_info.associated_sta_link_mac
++                : sta_mac;
+ 
+         /* Skip BTM steering if:
+          * 1. The STA is explicitly listed in the BTM steering disallowed set.
+@@ -8181,15 +8250,26 @@ bool slave_thread::handle_client_steering_request(ieee1905_1::CmduMessageRx &cmd
+                 return false;
+             }
+ 
++            sMacAddr disconnect_bssid = source_bssid;
++            if (sta_info.is_mld_client_association &&
++                sta_info.associated_link_mac != net::network_utils::ZERO_MAC) {
++                auto actual_radio =
++                    db->get_radio_by_mac(sta_info.associated_link_mac, AgentDB::eMacType::BSSID);
++                if (actual_radio) {
++                    radio = actual_radio;
++                    disconnect_bssid = sta_info.associated_link_mac;
++                }
++            }
++
+             auto it = std::find_if(radio->front.bssids.begin(), radio->front.bssids.end(),
+                                    [&](const beerocks::AgentDB::sRadio::sFront::sBssid &bssid) {
+-                                       return bssid.mac == source_bssid;
++                                       return bssid.mac == disconnect_bssid;
+                                    });
+ 
+             int8_t index =
+                 (it != radio->front.bssids.end()) ? it - radio->front.bssids.begin() : -1;
+ 
+-            request_out->mac()    = sta_mac;
++            request_out->mac()    = steering_sta_mac;
+             request_out->vap_id() = index;
+             request_out->type()   = beerocks_message::eDisconnect_Type_Deauth;
+             request_out->reason() = wfa_map::tlvProfile2ReasonCode::INVALID_AUTHENTICATION;
+@@ -8214,20 +8294,19 @@ bool slave_thread::handle_client_steering_request(ieee1905_1::CmduMessageRx &cmd
+             return false;
+         }
+ 
+-        request_out->params().mac       = sta_mac;
++        request_out->params().mac       = steering_sta_mac;
+         request_out->params().cur_bssid = source_bssid;
+ 
+-        // For MLO clients where the controller's source_bssid is a partner link
+-        // (is_partner=true), the BTM request must be sent via the ap_manager that
+-        // owns the actual associated link, not the partner link.  Re-resolve radio
+-        // and cur_bssid to the actual link so the correct ap_manager receives the
+-        // message and sends BSS_TM_REQ on the right interface.
+-        if (sta_info.is_mld_client_association && sta_info.is_requested_bssid_mld_partner &&
+-            sta_info.associated_link_mac != source_bssid) {
++        // For MLO clients, both the peer identity and the source BSSID must be
++        // link-specific. The driver/hostapd station table is owned by the AP
++        // link on which the STA is associated, even when the controller names
++        // the AP MLD or one of its partner BSSIDs in the request.
++        if (sta_info.is_mld_client_association &&
++            sta_info.associated_link_mac != net::network_utils::ZERO_MAC) {
+             auto actual_radio =
+                 db->get_radio_by_mac(sta_info.associated_link_mac, AgentDB::eMacType::BSSID);
+             if (actual_radio) {
+-                LOG(DEBUG) << "BTM Steering MLO: redirecting from partner link "
++                LOG(DEBUG) << "BTM Steering MLO: resolving request source "
+                            << source_bssid << " (iface=" << radio->front.iface_name
+                            << ") to actual link " << sta_info.associated_link_mac
+                            << " (iface=" << actual_radio->front.iface_name << ")";
+diff --git a/common/beerocks/bcl/include/bcl/beerocks_config_file.h b/common/beerocks/bcl/include/bcl/beerocks_config_file.h
+index fbf1be942..ad8d150d3 100644
+--- a/common/beerocks/bcl/include/bcl/beerocks_config_file.h
++++ b/common/beerocks/bcl/include/bcl/beerocks_config_file.h
+@@ -93,6 +93,8 @@ public:
+         std::string roaming_sticky_client_rssi_threshold;
+         std::string credentials_change_timeout_sec;
+         std::string use_dataelements_vap_configs;
++        // Allow controller-originated steering to carry a target BSSID absent from its DB.
++        std::string allow_unknown_target_bssid = "0";
+ 
+         //[health_monitoring] (controller)
+         std::string health_monitoring_enabled;
+diff --git a/common/beerocks/bcl/source/beerocks_config_file.cpp b/common/beerocks/bcl/source/beerocks_config_file.cpp
+index 76d7c0538..43abeea17 100644
+--- a/common/beerocks/bcl/source/beerocks_config_file.cpp
++++ b/common/beerocks/bcl/source/beerocks_config_file.cpp
+@@ -120,6 +120,7 @@ bool config_file::read_master_config_file(const std::string &config_file_path, s
+                         mandatory_master),
+ 
+         std::make_tuple("use_dataelements_vap_configs=", &conf.use_dataelements_vap_configs, 0),
++        std::make_tuple("allow_unknown_target_bssid=", &conf.allow_unknown_target_bssid, 0),
+     };
+ 
+     // Dynamically add SMD profile entries for each profile index up to MAX_SMD_PROFILES
+diff --git a/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_cli.yaml b/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_cli.yaml
+index 3c5f54611..6a5f06dfd 100755
+--- a/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_cli.yaml
++++ b/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_cli.yaml
+@@ -95,6 +95,10 @@ cACTION_CLI_CLIENT_BSS_STEER_REQUEST:
+   client_mac: sMacAddr
+   bssid: sMacAddr
+   disassoc_timer_ms: uint32_t
++  disassoc_imminent: uint8_t
++  abridged: uint8_t
++  target_channel_number: uint8_t
++  target_operating_class: uint8_t
+ 
+ cACTION_CLI_CLIENT_BEACON_11K_REQUEST:
+   _type: class
+diff --git a/controller/config/beerocks_controller.conf.in b/controller/config/beerocks_controller.conf.in
+index b3a26c93b..ffdfef457 100644
+--- a/controller/config/beerocks_controller.conf.in
++++ b/controller/config/beerocks_controller.conf.in
+@@ -14,6 +14,7 @@ ucc_listener_port=8002 # 0 - disabled
+ 
+ #   Client steering feature:
+ load_legacy_client_roaming=1
++allow_unknown_target_bssid=0 # 0 - require target BSSID in controller DB; 1 - forward unknown targets
+ 
+ #   SMD feature:
+ enable_smd=0 # 0 - disabled, 1 - enabled (SMD - Seamless Mobility Domain)
+diff --git a/controller/src/beerocks/cli/beerocks_cli_socket.cpp b/controller/src/beerocks/cli/beerocks_cli_socket.cpp
+index f9343cf18..0b72b60a7 100644
+--- a/controller/src/beerocks/cli/beerocks_cli_socket.cpp
++++ b/controller/src/beerocks/cli/beerocks_cli_socket.cpp
+@@ -119,10 +119,14 @@ void cli_socket::setFunctionsMapAndArray()
+         "initiate a cross rx_rssi measurement of given 'client mac' and  'hostap_mac' ",
+         static_cast<pFunction>(&cli_socket::cross_rx_rssi_measurement_caller), 2, 3, STRING_ARG,
+         STRING_ARG, INT_ARG);
+-    insertCommandToMap("steer_client", "<client_mac> <bssid> [<disassoc_timer>]",
+-                       "steer given 'client mac' to 'bssid'  using 11v",
+-                       static_cast<pFunction>(&cli_socket::steer_client_caller), 2, 3, STRING_ARG,
+-                       STRING_ARG, INT_ARG);
++    insertCommandToMap(
++        "steer_client",
++        "<client_mac> <bssid> [<disassoc_timer_ms> [<disassoc_imminent true|false> "
++        "[<abridged true|false> [<channel> <op_class>]]]]",
++        "steer client using 11v; flags accept true/false or 1/0; target channel and op_class are "
++        "optional",
++        static_cast<pFunction>(&cli_socket::steer_client_caller), 2, 7, STRING_ARG, STRING_ARG,
++        INT_ARG, STRING_ARG, STRING_ARG, INT_ARG, INT_ARG);
+     insertCommandToMap(
+         "steer_ire", "<client_mac> <bssid> ", "steer given 'slave mac' to 'bssid' using roam",
+         static_cast<pFunction>(&cli_socket::steer_ire_caller), 2, 2, STRING_ARG, STRING_ARG);
+@@ -391,12 +395,55 @@ int cli_socket::cross_rx_rssi_measurement_caller(int numOfArgs)
+ 
+ int cli_socket::steer_client_caller(int numOfArgs)
+ {
+-    if (numOfArgs == 2)
+-        return steer_client(args.stringArgs[0], args.stringArgs[1]);
+-    else if (numOfArgs == 3)
+-        return steer_client(args.stringArgs[0], args.stringArgs[1], args.intArgs[2]);
+-    else
++    if (numOfArgs == 6) {
++        std::cout << "Both channel and op_class must be provided" << std::endl;
+         return -1;
++    }
++
++    int disassoc_timer_ms = (numOfArgs >= 3) ? args.intArgs[2] : 0;
++    bool disassoc_imminent = (numOfArgs == 3) && (disassoc_timer_ms != 0);
++    bool abridged = false;
++    uint8_t target_channel_number = 0;
++    uint8_t target_operating_class = 0;
++
++    auto parse_bool_arg = [](const std::string &value, bool &result) {
++        if (value == "true" || value == "1") {
++            result = true;
++            return true;
++        }
++        if (value == "false" || value == "0") {
++            result = false;
++            return true;
++        }
++        return false;
++    };
++
++    if (numOfArgs >= 4 && !parse_bool_arg(args.stringArgs[3], disassoc_imminent)) {
++        std::cout << "Invalid disassoc_imminent value; expected true/false or 1/0" << std::endl;
++        return -1;
++    }
++    if (numOfArgs >= 5 && !parse_bool_arg(args.stringArgs[4], abridged)) {
++        std::cout << "Invalid abridged value; expected true/false or 1/0" << std::endl;
++        return -1;
++    }
++    if (numOfArgs == 7) {
++        const int channel_number = args.intArgs[5];
++        const int operating_class = args.intArgs[6];
++        if (channel_number < 1 || channel_number > 255) {
++            std::cout << "Invalid channel; expected a value from 1 to 255" << std::endl;
++            return -1;
++        }
++        if (operating_class < 1 || operating_class > 255) {
++            std::cout << "Invalid op_class; expected a value from 1 to 255" << std::endl;
++            return -1;
++        }
++        target_channel_number = static_cast<uint8_t>(channel_number);
++        target_operating_class = static_cast<uint8_t>(operating_class);
++    }
++
++    return steer_client(args.stringArgs[0], args.stringArgs[1], disassoc_timer_ms,
++                        disassoc_imminent, abridged, target_channel_number,
++                        target_operating_class);
+ }
+ 
+ int cli_socket::steer_ire_caller(int numOfArgs)
+@@ -642,7 +689,9 @@ int cli_socket::cross_rx_rssi_measurement(std::string client_mac, std::string ho
+     return 0;
+ }
+ 
+-int cli_socket::steer_client(std::string client_mac, std::string bssid, int disassoc_timer_ms)
++int cli_socket::steer_client(std::string client_mac, std::string bssid, int disassoc_timer_ms,
++                             bool disassoc_imminent, bool abridged,
++                             uint8_t target_channel_number, uint8_t target_operating_class)
+ {
+     auto request =
+         message_com::create_vs_message<beerocks_message::cACTION_CLI_CLIENT_BSS_STEER_REQUEST>(
+@@ -651,9 +700,13 @@ int cli_socket::steer_client(std::string client_mac, std::string bssid, int disa
+         LOG(ERROR) << "Failed building cACTION_CLI_CLIENT_BSS_STEER_REQUEST message!";
+         return -1;
+     }
+-    request->client_mac()        = tlvf::mac_from_string(client_mac);
+-    request->bssid()             = tlvf::mac_from_string(bssid);
+-    request->disassoc_timer_ms() = disassoc_timer_ms;
++    request->client_mac()             = tlvf::mac_from_string(client_mac);
++    request->bssid()                  = tlvf::mac_from_string(bssid);
++    request->disassoc_timer_ms()      = disassoc_timer_ms;
++    request->disassoc_imminent()      = disassoc_imminent;
++    request->abridged()               = abridged;
++    request->target_channel_number()  = target_channel_number;
++    request->target_operating_class() = target_operating_class;
+     wait_response                = true;
+     message_com::send_cmdu(master_socket, cmdu_tx);
+     waitResponseReady();
+diff --git a/controller/src/beerocks/cli/beerocks_cli_socket.h b/controller/src/beerocks/cli/beerocks_cli_socket.h
+index 8c984806f..eb0c53472 100644
+--- a/controller/src/beerocks/cli/beerocks_cli_socket.h
++++ b/controller/src/beerocks/cli/beerocks_cli_socket.h
+@@ -102,7 +102,9 @@ private:
+     int cross_rx_rssi_measurement(std::string client_mac, std::string hostap_mac,
+                                   uint16_t center_frequency = 0);
+ 
+-    int steer_client(std::string client_mac, std::string bssid, int disassoc_timer_ms = 0);
++    int steer_client(std::string client_mac, std::string bssid, int disassoc_timer_ms = 0,
++                     bool disassoc_imminent = false, bool abridged = false,
++                     uint8_t target_channel_number = 0, uint8_t target_operating_class = 0);
+ 
+     int steer_ire(std::string client_mac, std::string bssid);
+ 
+diff --git a/controller/src/beerocks/master/beerocks_master_main.cpp b/controller/src/beerocks/master/beerocks_master_main.cpp
+index b9aab7501..b2cbf4f1b 100644
+--- a/controller/src/beerocks/master/beerocks_master_main.cpp
++++ b/controller/src/beerocks/master/beerocks_master_main.cpp
+@@ -240,6 +240,8 @@ static void fill_master_config(son::db::sDbMasterConfig &master_conf,
+     master_conf.load_monitor_on_vaps       = (main_master_conf.load_monitor_on_vaps == "1");
+     master_conf.use_dataelements_vap_configs =
+         (main_master_conf.use_dataelements_vap_configs == "1");
++    master_conf.allow_unknown_target_bssid =
++        (main_master_conf.allow_unknown_target_bssid == "1");
+ 
+     master_conf.ire_rssi_report_rate_sec =
+         beerocks::string_utils::stoi(main_master_conf.ire_rssi_report_rate_sec);
+diff --git a/controller/src/beerocks/master/db/db.h b/controller/src/beerocks/master/db/db.h
+index ae93ef198..6dd865cd2 100644
+--- a/controller/src/beerocks/master/db/db.h
++++ b/controller/src/beerocks/master/db/db.h
+@@ -247,6 +247,7 @@ public:
+         unsigned int rcpi_steering_threshold;
+         bool enable_unicast_renew;
+         bool unicast_enable_on_cli_renew = true;
++        bool allow_unknown_target_bssid = false;
+ 
+         //Health monitoring task configuration
+         bool health_monitoring_enabled = false;
+diff --git a/controller/src/beerocks/master/son_actions.cpp b/controller/src/beerocks/master/son_actions.cpp
+index 61232f4d1..041802a6f 100644
+--- a/controller/src/beerocks/master/son_actions.cpp
++++ b/controller/src/beerocks/master/son_actions.cpp
+@@ -190,11 +190,12 @@ void son_actions::unblock_sta(db &database, ieee1905_1::CmduMessageTx &cmdu_tx,
+ int son_actions::steer_sta(db &database, ieee1905_1::CmduMessageTx &cmdu_tx, task_pool &tasks,
+                            std::string sta_mac, std::string chosen_hostap,
+                            const std::string &triggered_by, const std::string &steering_type,
+-                           bool disassoc_imminent, int disassoc_timer_ms, bool steer_restricted)
++                           bool disassoc_imminent, int disassoc_timer_ms, bool steer_restricted,
++                           bool abridged)
+ {
+     auto new_task = std::make_shared<client_steering_task>(
+         database, cmdu_tx, tasks, sta_mac, chosen_hostap, triggered_by, steering_type,
+-        disassoc_imminent, disassoc_timer_ms, steer_restricted);
++        disassoc_imminent, disassoc_timer_ms, steer_restricted, true, true, abridged);
+ 
+     tasks.add_task(new_task);
+     return new_task->id;
+diff --git a/controller/src/beerocks/master/son_actions.h b/controller/src/beerocks/master/son_actions.h
+index e0dfc3968..ea616ee43 100644
+--- a/controller/src/beerocks/master/son_actions.h
++++ b/controller/src/beerocks/master/son_actions.h
+@@ -40,7 +40,7 @@ public:
+                          const std::string &triggered_by, const std::string &steering_type,
+                          bool disassoc_imminent,
+                          int disassoc_timer_ms = beerocks::BSS_STEER_DISASSOC_TIMER_MS,
+-                         bool steer_restricted = false);
++                         bool steer_restricted = false, bool abridged = false);
+     static void disconnect_client(db &database, ieee1905_1::CmduMessageTx &cmdu_tx,
+                                   const std::string &client_mac, const std::string &bssid,
+                                   eDisconnectType type, uint32_t reason,
+diff --git a/controller/src/beerocks/master/son_management.cpp b/controller/src/beerocks/master/son_management.cpp
+index 04774b2f1..4f9732288 100644
+--- a/controller/src/beerocks/master/son_management.cpp
++++ b/controller/src/beerocks/master/son_management.cpp
+@@ -702,13 +702,39 @@ void son_management::handle_cli_message(int sd, std::shared_ptr<beerocks_header>
+         std::string client_mac = tlvf::mac_to_string(request->client_mac());
+         std::string hostap_mac = tlvf::mac_to_string(request->bssid());
+         std::string triggered_by{" On-Demand CLI"};
+-        uint8_t disassoc_imminent = request->disassoc_timer_ms() ? uint8_t(1) : uint8_t(0);
++        bool disassoc_imminent = request->disassoc_imminent();
++        bool abridged           = request->abridged();
++        const auto target_channel_number = request->target_channel_number();
++        const auto target_operating_class = request->target_operating_class();
++
++        // Match the NBAPI steering path: skip ACL BLOCK messages when the STA
++        // supports BTM. If BTM is unavailable, client_steering_task will still
++        // use ACL as the legacy steering mechanism.
++        bool is_btm_supported = false; // Unknown capability: retain the legacy ACL fallback.
++        auto sta_cap          = database.get_sta_current_capabilities(client_mac);
++        if (sta_cap) {
++            is_btm_supported = (sta_cap->btm_supported != 0);
++        } else {
++            auto station = database.get_station(tlvf::mac_from_string(client_mac));
++            if (station) {
++                is_btm_supported = database.get_node_11v_capability(*station);
++            }
++        }
++
+         LOG(DEBUG) << "CLI steer sta request for " << client_mac << " to hostap: " << hostap_mac
+                    << " disassoc_imminent=" << int(disassoc_imminent)
+-                   << " disassoc_timer=" << int(request->disassoc_timer_ms());
+-        son_actions::steer_sta(database, cmdu_tx, tasks, client_mac, hostap_mac, triggered_by,
+-                               std::string(), int(disassoc_imminent),
+-                               int(request->disassoc_timer_ms()));
++                   << " abridged=" << int(abridged)
++                   << " disassoc_timer=" << int(request->disassoc_timer_ms())
++                   << " target_channel=" << int(target_channel_number)
++                   << " target_op_class=" << int(target_operating_class)
++                   << " acl_allowed=false is_btm_supported=" << is_btm_supported;
++        auto new_task = std::make_shared<client_steering_task>(
++            database, cmdu_tx, tasks, client_mac, hostap_mac, triggered_by,
++            std::string() /* steering_type */, disassoc_imminent,
++            int(request->disassoc_timer_ms()), false /* steer_restricted */,
++            false /* acl_allowed */, is_btm_supported, abridged, target_channel_number,
++            target_operating_class);
++        tasks.add_task(new_task);
+ 
+         break;
+     }
+diff --git a/controller/src/beerocks/master/tasks/client_steering_task.cpp b/controller/src/beerocks/master/tasks/client_steering_task.cpp
+index 520e4a741..640182489 100644
+--- a/controller/src/beerocks/master/tasks/client_steering_task.cpp
++++ b/controller/src/beerocks/master/tasks/client_steering_task.cpp
+@@ -31,13 +31,17 @@ client_steering_task::client_steering_task(db &database, ieee1905_1::CmduMessage
+                                            const std::string &steering_type, bool disassoc_imminent,
+                                            int disassoc_timer_ms, bool steer_restricted,
+                                            bool acl_allowed, bool is_btm_supported, bool abridged,
++                                           uint8_t target_channel_number,
++                                           uint8_t target_operating_class,
+                                            const std::string &task_name)
+     : task(task_name), m_database(database), m_cmdu_tx(cmdu_tx), m_tasks(tasks), m_sta_mac(sta_mac),
+       m_target_bssid(target_bssid), //Chosen VAP BSSID to steer the client to
+       m_triggered_by(triggered_by), m_steering_type(steering_type),
+       m_disassoc_imminent(disassoc_imminent), m_disassoc_timer_ms(disassoc_timer_ms),
+       m_steer_restricted(steer_restricted), m_acl_allowed(acl_allowed),
+-      m_is_btm_supported(is_btm_supported), m_abridged(abridged)
++      m_is_btm_supported(is_btm_supported), m_abridged(abridged),
++      m_target_channel_number(target_channel_number),
++      m_target_operating_class(target_operating_class)
+ {
+ }
+ 
+@@ -112,11 +116,15 @@ void client_steering_task::work()
+         }
+         std::shared_ptr<Agent::sRadio> target_radio =
+             m_database.get_radio_by_bssid(tlvf::mac_from_string(m_target_bssid));
+-        if (!target_radio) {
++        if (!target_radio && !m_database.config.allow_unknown_target_bssid) {
+             TASK_LOG(ERROR) << "radio hosting " << m_target_bssid << " not found";
+             finish();
+             break;
+         }
++        if (!target_radio) {
++            TASK_LOG(DEBUG) << "unknown target BSSID " << m_target_bssid
++                            << ": skipping band-specific steering failure accounting";
++        }
+ 
+         if (!m_steering_success && m_disassoc_imminent) {
+             TASK_LOG(DEBUG) << "steering failed for " << m_sta_mac << " from " << m_original_bssid
+@@ -155,32 +163,32 @@ void client_steering_task::work()
+                  * might need to split this logic to high and low bands of 5GHz
+                  * since some clients can support one but not the other
+             */
+-            if (m_database.is_radio_24ghz(original_radio->radio_uid) &&
++            if (target_radio && m_database.is_radio_24ghz(original_radio->radio_uid) &&
+                 m_database.is_radio_5ghz(target_radio->radio_uid)) {
+                 TASK_LOG(DEBUG) << "steering from 2.4GHz to 5GHz failed --> updating failed 5ghz "
+                                    "steering attempt";
+                 m_database.update_sta_failed_5ghz_steer_attempt(m_sta_mac);
+-            } else if (m_database.is_radio_24ghz(original_radio->radio_uid) &&
++            } else if (target_radio && m_database.is_radio_24ghz(original_radio->radio_uid) &&
+                        m_database.is_radio_6ghz(target_radio->radio_uid)) {
+                 TASK_LOG(DEBUG) << "steering from 2.4GHz to 6GHz failed --> updating failed 6ghz "
+                                    "steering attempt";
+                 m_database.update_sta_failed_6ghz_steer_attempt(m_sta_mac);
+-            } else if (m_database.is_radio_5ghz(original_radio->radio_uid) &&
++            } else if (target_radio && m_database.is_radio_5ghz(original_radio->radio_uid) &&
+                        m_database.is_radio_24ghz(target_radio->radio_uid)) {
+                 TASK_LOG(DEBUG) << "steering from 5GHz to 2.4GHz failed, updating failed 2.4ghz "
+                                    "steering attempt";
+                 m_database.update_sta_failed_24ghz_steer_attempt(m_sta_mac);
+-            } else if (m_database.is_radio_5ghz(original_radio->radio_uid) &&
++            } else if (target_radio && m_database.is_radio_5ghz(original_radio->radio_uid) &&
+                        m_database.is_radio_6ghz(target_radio->radio_uid)) {
+                 TASK_LOG(DEBUG) << "steering from 5GHz to 6GHz failed, updating failed 6ghz "
+                                    "steering attempt";
+                 m_database.update_sta_failed_6ghz_steer_attempt(m_sta_mac);
+-            } else if (m_database.is_radio_6ghz(original_radio->radio_uid) &&
++            } else if (target_radio && m_database.is_radio_6ghz(original_radio->radio_uid) &&
+                        m_database.is_radio_24ghz(target_radio->radio_uid)) {
+                 TASK_LOG(DEBUG) << "steering from 6GHz to 2.4GHz failed, updating failed 2.4ghz "
+                                    "steering attempt";
+                 m_database.update_sta_failed_24ghz_steer_attempt(m_sta_mac);
+-            } else if (m_database.is_radio_6ghz(original_radio->radio_uid) &&
++            } else if (target_radio && m_database.is_radio_6ghz(original_radio->radio_uid) &&
+                        m_database.is_radio_5ghz(target_radio->radio_uid)) {
+                 TASK_LOG(DEBUG) << "steering from 6GHz to 5GHz failed, updating failed 5ghz "
+                                    "steering attempt";
+@@ -260,37 +268,78 @@ bool client_steering_task::steer_sta()
+         return false;
+     }
+ 
+-    // Find the “target” AP’s radio & agent for the unblock step
++    // Resolve the target AP for the UNBLOCK step and target-channel metadata.
+     const auto target_radio_mac = m_database.get_bss_parent_radio(m_target_bssid);
+-    if (target_radio_mac.empty()) {
+-        LOG(ERROR) << "parent radio for target-bssid=" << m_target_bssid
+-                   << " not found, exiting steering task";
++    auto target_agent = m_database.get_agent_by_bssid(tlvf::mac_from_string(m_target_bssid));
++    const bool target_radio_known = !target_radio_mac.empty();
++    const bool target_agent_known =
++        target_agent && !tlvf::mac_to_string(target_agent->al_mac).empty();
++    const bool target_unblock_available = target_radio_known && target_agent_known;
++
++    if (!target_unblock_available) {
++        if (!m_database.config.allow_unknown_target_bssid) {
++            if (!target_radio_known) {
++                LOG(ERROR) << "parent radio for target-bssid=" << m_target_bssid
++                           << " not found, exiting steering task";
++            } else {
++                LOG(ERROR) << "Parent agent for bssid= " << m_target_bssid
++                           << " not found, exiting steering task";
++            }
++            return false;
++        }
++        LOG(WARNING) << "allow_unknown_target_bssid enabled: proceeding with target "
++                     << m_target_bssid << " without target UNBLOCK";
++    }
++
++    if (!target_radio_known &&
++        (m_target_channel_number == 0 || m_target_operating_class == 0)) {
++        LOG(ERROR) << "Unknown target BSSID requires channel and operating class: "
++                   << m_target_bssid;
+         return false;
+     }
+ 
+-    auto target_agent = m_database.get_agent_by_bssid(tlvf::mac_from_string(m_target_bssid));
+-    if (!target_agent || tlvf::mac_to_string(target_agent->al_mac).empty()) {
+-        LOG(ERROR) << "Parent agent for bssid= " << m_target_bssid
+-                   << " not found, exiting steering task";
++    // Use explicit target metadata when provided, otherwise use the known target radio's data.
++    // Unknown targets were required to provide both values above.
++    const auto steering_radio_mac =
++        target_radio_known ? target_radio_mac : original_radio_mac;
++    auto steering_radio =
++        m_database.get_radio_by_uid(tlvf::mac_from_string(steering_radio_mac));
++    if (!steering_radio) {
++        LOG(ERROR) << "Cannot resolve radio for steering metadata, radio="
++                   << steering_radio_mac;
+         return false;
+     }
++    const auto steering_wifi_channel =
++        m_database.get_radio_wifi_channel(steering_radio->radio_uid);
++    const auto steering_operating_class =
++        m_database.get_radio_operating_class(steering_radio->radio_uid);
++    const auto target_channel_number = (m_target_channel_number == 0)
++                                           ? steering_wifi_channel.get_channel()
++                                           : m_target_channel_number;
++    const auto target_operating_class = m_target_operating_class == 0
++                                            ? steering_operating_class
++                                            : m_target_operating_class;
+ 
+-    dm_update_multi_ap_steering_params(m_database.get_node_11v_capability(*client));
++    if (target_radio_known) {
++        dm_update_multi_ap_steering_params(m_database.get_node_11v_capability(*client));
++    }
+ 
+-    // Send 17.1.27    Client Association Control Request : Unblock
+-    std::unordered_set<sMacAddr> unblock_list{tlvf::mac_from_string(m_sta_mac)};
++    if (target_unblock_available) {
++        // Send 17.1.27 Client Association Control Request: Unblock.
++        std::unordered_set<sMacAddr> unblock_list{tlvf::mac_from_string(m_sta_mac)};
+ 
+-    son_actions::send_client_association_control(
+-        m_database, m_cmdu_tx, target_agent->al_mac, tlvf::mac_from_string(m_target_bssid),
+-        unblock_list, 0, wfa_map::tlvClientAssociationControlRequest::UNBLOCK);
++        son_actions::send_client_association_control(
++            m_database, m_cmdu_tx, target_agent->al_mac, tlvf::mac_from_string(m_target_bssid),
++            unblock_list, 0, wfa_map::tlvClientAssociationControlRequest::UNBLOCK);
+ 
+-    // Notify BML that the client is now allowed on the new AP
+-    bml_task::client_allow_req_available_event client_allow_event{
+-        .sta_mac    = m_sta_mac,
+-        .hostap_mac = m_target_bssid,
+-        .ip         = m_database.get_sta_ipv4(m_sta_mac)};
+-    m_tasks.push_event(m_database.get_bml_task_id(), bml_task::CLIENT_ALLOW_REQ_EVENT_AVAILABLE,
+-                       &client_allow_event);
++        // Notify BML that the client is now allowed on the new AP.
++        bml_task::client_allow_req_available_event client_allow_event{
++            .sta_mac    = m_sta_mac,
++            .hostap_mac = m_target_bssid,
++            .ip         = m_database.get_sta_ipv4(m_sta_mac)};
++        m_tasks.push_event(m_database.get_bml_task_id(), bml_task::CLIENT_ALLOW_REQ_EVENT_AVAILABLE,
++                           &client_allow_event);
++    }
+ 
+     // If already a backhaul-STA, send the backhaul-steering CMDU to the agent owning the BSTA
+     if (client->is_bSta()) {
+@@ -323,21 +372,14 @@ bool client_steering_task::steer_sta()
+             return false;
+         }
+ 
+-        auto target_radio = m_database.get_radio_by_bssid(tlvf::mac_from_string(m_target_bssid));
+-        if (!target_radio) {
+-            LOG(ERROR) << "No radio found hosting BSS " << m_target_bssid;
+-            return false;
+-        }
+-        auto wifi_channel = m_database.get_radio_wifi_channel(target_radio->radio_uid);
+-        if (wifi_channel.is_empty()) {
+-            LOG(WARNING) << "empty wifi channel of " << m_target_bssid << " in DB";
++        if (target_channel_number == 0 || target_operating_class == 0) {
++            LOG(WARNING) << "missing channel or operating class for target " << m_target_bssid;
+         }
+ 
+         bh_steer_req_tlv->backhaul_station_mac()  = tlvf::mac_from_string(m_sta_mac);
+         bh_steer_req_tlv->target_bssid()          = tlvf::mac_from_string(m_target_bssid);
+-        bh_steer_req_tlv->target_channel_number() = wifi_channel.get_channel();
+-        bh_steer_req_tlv->operating_class() =
+-            m_database.get_radio_operating_class(tlvf::mac_from_string(target_radio_mac));
++        bh_steer_req_tlv->target_channel_number() = target_channel_number;
++        bh_steer_req_tlv->operating_class()       = target_operating_class;
+         bh_steer_req_tlv->finalize();
+ 
+         // Send to the agent that owns the BSTA, not to the AP it's connected to
+@@ -345,7 +387,7 @@ bool client_steering_task::steer_sta()
+ 
+         // Notify BML of backhaul-roam
+         bml_task::bh_roam_req_available_event bh_roam_event{.bssid   = m_target_bssid,
+-                                                            .channel = wifi_channel.get_channel()};
++                                                            .channel = target_channel_number};
+         m_tasks.push_event(m_database.get_bml_task_id(), bml_task::BH_ROAM_REQ_EVENT_AVAILABLE,
+                            &bh_roam_event);
+ 
+@@ -365,78 +407,88 @@ bool client_steering_task::steer_sta()
+      */
+     const bool effective_acl = m_acl_allowed || !m_is_btm_supported;
+ 
+-    if (!effective_acl) {
+-        LOG(DEBUG) << "effective_acl=false: skipping ACL BLOCK for STA " << m_sta_mac
+-                   << " → target " << m_target_bssid << " (BTM-only mode)";
+-    } else {
++    if (effective_acl) {
++        auto hostaps = m_database.get_active_radios();
+ 
+-    auto hostaps = m_database.get_active_radios();
+-
+-    hostaps.erase(target_radio_mac); // remove chosen hostap from the general list
+-    for (auto &hostap : hostaps) {
+-        /*
+-        * send disallow to all others
+-        */
+-        std::shared_ptr<Agent::sRadio> radio =
+-            m_database.get_radio_by_uid(tlvf::mac_from_string(hostap));
+-        if (!radio) {
+-            continue;
++        if (target_radio_known) {
++            hostaps.erase(target_radio_mac); // remove the chosen hostap from the general list
+         }
+-        const auto &ssid = m_database.get_bss_ssid(tlvf::mac_from_string(m_target_bssid));
+-        for (const auto &bss : radio->bsses) {
+-            if (bss.second->ssid != ssid) {
+-                continue;
++        const auto steering_ssid =
++            target_radio_known ? m_database.get_bss_ssid(tlvf::mac_from_string(m_target_bssid))
++                               : m_ssid_name;
++        if (steering_ssid.empty()) {
++            LOG(WARNING) << "Skipping ACL BLOCK for unknown target " << m_target_bssid
++                         << ": no SSID available from the target or serving BSS";
++        } else {
++            if (!target_radio_known) {
++                LOG(DEBUG)
++                    << "Unknown target BSSID: applying ACL BLOCK to other BSSes with serving SSID "
++                    << steering_ssid;
+             }
++            for (auto &hostap : hostaps) {
++                /* Send disallow to all other BSSes. */
++                std::shared_ptr<Agent::sRadio> radio =
++                    m_database.get_radio_by_uid(tlvf::mac_from_string(hostap));
++                if (!radio) {
++                    continue;
++                }
++                for (const auto &bss : radio->bsses) {
++                    if (bss.second->ssid != steering_ssid) {
++                        continue;
++                    }
+ 
+-            /*
+-             * TODO: PPM-2250
+-             * Temporay fix: when steering station supporting 11v,
+-             * do not disallow station on the original bss to let btm happen before deauth,
+-             */
+-            if (tlvf::mac_to_string(bss.first) == m_original_bssid) {
+-
+-                /*
+-                 * Always skip ACL BLOCK on the serving (source) BSS.
+-                 *
+-                 * Blocking the serving BSS would prevent the STA from receiving
+-                 * the BTM request frame (sent after the ACL BLOCK) and from
+-                 * completing the transition.  The STA must remain associated to
+-                 * its current BSS until it successfully roams to the target BSS.
+-                 *
+-                 * Previously this was conditional on BTM support, but that caused
+-                 * non-BTM STAs to be blocked on their serving BSS, which broke
+-                 * the steering flow for those clients.
+-                 */
+-                LOG(DEBUG) << "Skipping ACL BLOCK on serving BSS "
+-                           << tlvf::mac_to_string(bss.first)
+-                           << " for STA " << m_sta_mac;
+-                continue;
+-            }
++                    /*
++                     * TODO: PPM-2250
++                     * Temporay fix: when steering station supporting 11v,
++                     * do not disallow station on the original bss to let btm happen before deauth,
++                     */
++                    if (tlvf::mac_to_string(bss.first) == m_original_bssid) {
++
++                        /*
++                         * Always skip ACL BLOCK on the serving (source) BSS.
++                         *
++                         * Blocking the serving BSS would prevent the STA from receiving
++                         * the BTM request frame (sent after the ACL BLOCK) and from
++                         * completing the transition. The STA must remain associated to
++                         * its current BSS until it successfully roams to the target BSS.
++                         *
++                         * Previously this was conditional on BTM support, but that caused
++                         * non-BTM STAs to be blocked on their serving BSS, which broke
++                         * the steering flow for those clients.
++                         */
++                        LOG(DEBUG) << "Skipping ACL BLOCK on serving BSS "
++                                   << tlvf::mac_to_string(bss.first) << " for STA " << m_sta_mac;
++                        continue;
++                    }
+ 
+-            // Send 17.1.27	Client Association Control Request : Block
+-            std::shared_ptr<Agent> agent = m_database.get_agent_by_radio_uid(radio->radio_uid);
+-            if (!agent) {
+-                continue;
++                    // Send 17.1.27 Client Association Control Request: Block.
++                    std::shared_ptr<Agent> agent =
++                        m_database.get_agent_by_radio_uid(radio->radio_uid);
++                    if (!agent) {
++                        continue;
++                    }
++                    std::unordered_set<sMacAddr> block_list{tlvf::mac_from_string(m_sta_mac)};
++
++                    son_actions::send_client_association_control(
++                        m_database, m_cmdu_tx, agent->al_mac, bss.first, block_list,
++                        STEERING_WAIT_TIME_MS / 1000,
++                        wfa_map::tlvClientAssociationControlRequest::TIMED_BLOCK);
++
++                    // Update BML listeners.
++                    bml_task::client_disallow_req_available_event client_disallow_event;
++                    client_disallow_event.sta_mac    = m_sta_mac;
++                    client_disallow_event.hostap_mac = hostap;
++                    m_tasks.push_event(m_database.get_bml_task_id(),
++                                       bml_task::CLIENT_DISALLOW_REQ_EVENT_AVAILABLE,
++                                       &client_disallow_event);
++                }
+             }
+-            std::unordered_set<sMacAddr> block_list{tlvf::mac_from_string(m_sta_mac)};
+-
+-            son_actions::send_client_association_control(
+-                m_database, m_cmdu_tx, agent->al_mac, bss.first, block_list,
+-                STEERING_WAIT_TIME_MS / 1000,
+-                wfa_map::tlvClientAssociationControlRequest::TIMED_BLOCK);
+-
+-            // update bml listeners
+-            bml_task::client_disallow_req_available_event client_disallow_event;
+-            client_disallow_event.sta_mac    = m_sta_mac;
+-            client_disallow_event.hostap_mac = hostap;
+-            m_tasks.push_event(m_database.get_bml_task_id(),
+-                               bml_task::CLIENT_DISALLOW_REQ_EVENT_AVAILABLE,
+-                               &client_disallow_event);
+         }
++    } else {
++        LOG(DEBUG) << "effective_acl=false: skipping ACL BLOCK for STA " << m_sta_mac
++                   << " → target " << m_target_bssid << " (BTM-only mode)";
+     }
+ 
+-    } // end if (effective_acl)
+-
+     //Send STEERING request after 3 seconds, as ACL takes time to set
+     if (effective_acl) {
+         UTILS_SLEEP_MSEC(3000);
+@@ -498,24 +550,20 @@ bool client_steering_task::steer_sta()
+         }
+     }
+     std::get<1>(bssid_list).target_bssid = effective_target_bssid;
+-    std::get<1>(bssid_list).target_bss_operating_class =
+-        m_database.get_radio_operating_class(tlvf::mac_from_string(target_radio_mac));
++    std::get<1>(bssid_list).target_bss_operating_class = target_operating_class;
+ 
+-    auto wifi_channel = m_database.get_radio_wifi_channel(tlvf::mac_from_string(target_radio_mac));
+-    if (wifi_channel.is_empty()) {
+-        LOG(WARNING) << "empty wifi channel of " << m_target_bssid << " in DB";
++    if (target_channel_number == 0 || target_operating_class == 0) {
++        LOG(WARNING) << "missing channel or operating class for target " << m_target_bssid
++                     << " (supply them to steer_client when target metadata is unavailable)";
+     }
+-    std::get<1>(bssid_list).target_bss_channel_number = wifi_channel.get_channel();
++    std::get<1>(bssid_list).target_bss_channel_number = target_channel_number;
+ 
+     son_actions::send_cmdu_to_agent(source_agent->al_mac, m_cmdu_tx, m_database,
+                                     original_radio_mac);
+     TASK_LOG(DEBUG) << "sending steering request, sta " << m_sta_mac << " steer from bssid "
+                     << m_original_bssid << " to bssid " << m_target_bssid
+                     << " (effective_target=" << effective_target_bssid << ") channel "
+-                    << std::to_string(std::get<1>(bssid_list).target_bss_channel_number)
+-                    << " freq_type="
+-                    << beerocks::utils::convert_frequency_type_to_string(
+-                           wifi_channel.get_freq_type())
++                    << int(target_channel_number) << " op_class=" << int(target_operating_class)
+                     << " disassoc_timer=" << m_disassoc_timer_ms
+                     << " disassoc_imminent=" << m_disassoc_imminent << " id=" << int(id);
+ 
+@@ -622,7 +670,12 @@ void client_steering_task::handle_event(int event_type, void *obj)
+ 
+         auto bss = m_database.get_bss(tlvf::mac_from_string(m_target_bssid));
+         if (!bss) {
+-            LOG(ERROR) << "Failed to get BSS with mac: " << m_target_bssid;
++            if (m_database.config.allow_unknown_target_bssid) {
++                LOG(DEBUG) << "Skipping BTM response counter for unknown target BSSID "
++                           << m_target_bssid;
++            } else {
++                LOG(ERROR) << "Failed to get BSS with mac: " << m_target_bssid;
++            }
+             return;
+         }
+ 
+diff --git a/controller/src/beerocks/master/tasks/client_steering_task.h b/controller/src/beerocks/master/tasks/client_steering_task.h
+index 0efdaa484..2873a7994 100644
+--- a/controller/src/beerocks/master/tasks/client_steering_task.h
++++ b/controller/src/beerocks/master/tasks/client_steering_task.h
+@@ -33,6 +33,8 @@ public:
+                          bool acl_allowed             = true,
+                          bool is_btm_supported        = true,
+                          bool abridged                = false,
++                         uint8_t target_channel_number = 0,
++                         uint8_t target_operating_class = 0,
+                          const std::string &task_name = std::string("client_steering_task"));
+     virtual ~client_steering_task() {}
+     bool handle_ieee1905_1_msg(const sMacAddr &src_mac,
+@@ -108,6 +110,8 @@ private:
+     bool m_acl_allowed         = true;
+     bool m_is_btm_supported    = true; /**< true = send 802.11v BTM Request; false = legacy disassoc */
+     bool m_abridged            = false; /**< BTM Request Mode Abridged bit */
++    const uint8_t m_target_channel_number;
++    const uint8_t m_target_operating_class;
+ 
+     /**
+      * @brief The timestamp of steering event in data model of steering events.
+-- 
+2.34.1
+
