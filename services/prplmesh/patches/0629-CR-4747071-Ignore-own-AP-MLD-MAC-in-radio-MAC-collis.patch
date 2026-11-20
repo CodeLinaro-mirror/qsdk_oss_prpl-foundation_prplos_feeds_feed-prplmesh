@@ -1,0 +1,135 @@
+From 8b642b2afc78a0c73402e6ba7e834595772dd79c Mon Sep 17 00:00:00 2001
+From: Girija P <gpandiya@qti.qualcomm.com>
+Date: Fri, 20 Nov 2026 22:47:18 +0530
+Subject: [PATCH] CR 4747071: Ignore own AP MLD MAC in radio MAC collision
+ checks
+
+When a radio MAC is also its AP MLD address, ignore AP-side reservations
+from affiliated radios; they do not indicate a collision. Continue checking
+STA reservations, claimed BSSID ranges, and live STA addresses.
+
+When no collision exists, restore the configured radio MAC as the persisted
+RUID if an earlier collision caused it to be replaced
+
+Signed-off-by: Girija P <gpandiya@qti.qualcomm.com>
+---
+ .../bwl/nl80211/ap_wlan_hal_nl80211.cpp       | 34 +++++++++++++++++--
+ .../bwl/nl80211/bssid_pool_registry.cpp       | 34 +++++++++++++++++++
+ .../bwl/nl80211/bssid_pool_registry.h         |  9 +++++
+ 3 files changed, 75 insertions(+), 2 deletions(-)
+
+diff --git a/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp b/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
+index 046106331..63772566f 100644
+--- a/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
++++ b/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
+@@ -11084,10 +11084,40 @@ bool ap_wlan_hal_nl80211::validate_radio_mac()
+         bssid_pool_registry::sync_ap_addresses(radio_registry_id, {});
+     }
+ 
++    // hostapd uses the first link's own address as the AP MLD address, so the radio MAC of that
++    // link is also the AP MLD address. Every radio affiliated with the same AP MLD reserves that
++    // address, which is not a collision with this radio's own identity. When the radio MAC is
++    // one of this radio's own AP MLD addresses, only STA-side reservations and claimed BSSID
++    // ranges can collide with it.
++    const bool radio_mac_is_own_ap_mld = mld_status_bssids.count(normalized_radio_mac) != 0;
++    const bool radio_mac_reserved =
++        radio_mac_is_own_ap_mld
++            ? bssid_pool_registry::is_address_reserved_by_sta_or_range(normalized_radio_mac)
++            : bssid_pool_registry::is_address_reserved(normalized_radio_mac);
+     const bool radio_mac_collision =
+-        bssid_pool_registry::is_address_reserved(normalized_radio_mac) ||
+-        live_sta_addresses.count(normalized_radio_mac) != 0;
++        radio_mac_reserved || live_sta_addresses.count(normalized_radio_mac) != 0;
+     if (!radio_mac_collision) {
++        // An earlier run may have persisted a replacement RUID for a collision that no longer
++        // applies (e.g. the radio's own AP MLD address). Persist the radio MAC again so the RUID
++        // read back from UCI (no-VAP radio, monitor fallback) is the same across reboots.
++        std::string persisted_radio_mac;
++        std::string normalized_persisted_radio_mac;
++        if (beerocks::bpl::bpl_cfg_get_radio_mac_by_phy(m_radio_info.phy_name,
++                                                        persisted_radio_mac) &&
++            bssid_pool_registry::normalize_mac_address(persisted_radio_mac,
++                                                       normalized_persisted_radio_mac) &&
++            normalized_persisted_radio_mac != normalized_radio_mac) {
++            if (beerocks::bpl::bpl_cfg_set_radio_mac_by_phy(m_radio_info.phy_name,
++                                                             normalized_radio_mac)) {
++                LOG(INFO) << __func__ << " restored persisted RUID "
++                          << normalized_persisted_radio_mac << " -> " << normalized_radio_mac
++                          << " for phy " << m_radio_info.phy_name;
++            } else {
++                LOG(WARNING) << __func__ << " could not restore persisted RUID "
++                             << normalized_persisted_radio_mac << " -> " << normalized_radio_mac
++                             << " for phy " << m_radio_info.phy_name;
++            }
++        }
+         return true;
+     }
+ 
+diff --git a/common/beerocks/bwl/nl80211/bssid_pool_registry.cpp b/common/beerocks/bwl/nl80211/bssid_pool_registry.cpp
+index f5e49145c..d1a1875b8 100644
+--- a/common/beerocks/bwl/nl80211/bssid_pool_registry.cpp
++++ b/common/beerocks/bwl/nl80211/bssid_pool_registry.cpp
+@@ -347,6 +347,40 @@ bool is_address_reserved(const std::string &mac_address)
+     return false;
+ }
+ 
++bool is_address_reserved_by_sta_or_range(const std::string &mac_address)
++{
++    std::string normalized_mac_address;
++    if (!normalize_mac_address(mac_address, normalized_mac_address)) {
++        return false;
++    }
++
++    ScopedRegistryLock lock;
++    if (!lock.valid()) {
++        return false;
++    }
++
++    std::vector<Reservation> reservations;
++    std::vector<RangeReservation> ranges;
++    if (!read_registry(lock.fd(), reservations, ranges)) {
++        return false;
++    }
++
++    static const std::string sta_owner_prefix("sta:");
++    for (const auto &reservation : reservations) {
++        if (reservation.mac_address == normalized_mac_address &&
++            reservation.radio_id.compare(0, sta_owner_prefix.size(), sta_owner_prefix) == 0) {
++            return true;
++        }
++    }
++    for (const auto &range : ranges) {
++        if (std::find(range.addresses.begin(), range.addresses.end(), normalized_mac_address) !=
++            range.addresses.end()) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ bool is_address_reserved_by_other(const std::string &owner_id,
+                                   const std::string &mac_address)
+ {
+diff --git a/common/beerocks/bwl/nl80211/bssid_pool_registry.h b/common/beerocks/bwl/nl80211/bssid_pool_registry.h
+index 05b79818b..60782f365 100644
+--- a/common/beerocks/bwl/nl80211/bssid_pool_registry.h
++++ b/common/beerocks/bwl/nl80211/bssid_pool_registry.h
+@@ -53,6 +53,15 @@ void sync_sta_addresses(const std::string &sta_iface,
+  */
+ bool is_address_reserved(const std::string &mac_address);
+ 
++/**
++ * @brief Check whether an address is reserved by a STA manager or lies in a claimed BSSID range.
++ *
++ * AP-side address reservations (BSSIDs and AP MLD addresses reported by hostapd) are not
++ * considered. Used when the caller already knows the address is one of its own AP addresses,
++ * so that other radios affiliated with the same AP MLD do not appear as a collision.
++ */
++bool is_address_reserved_by_sta_or_range(const std::string &mac_address);
++
+ /**
+  * @brief Check whether an address is reserved by a different manager.
+  */
+-- 
+2.34.1
+
