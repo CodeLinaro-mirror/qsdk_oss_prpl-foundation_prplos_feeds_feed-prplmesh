@@ -1,0 +1,614 @@
+From d91f7efee32b52b4e7dd4e879b13145c558eb62d Mon Sep 17 00:00:00 2001
+From: Muthuchamy Kumar <muthucha@qti.qualcomm.com>
+Date: Thu, 19 Nov 2026 19:31:29 +0530
+Subject: [PATCH] qmesh: Apply traffic separtion based on TS Policy TLV
+
+Configure the primary vlan only if TS Policy TLV and default 802.1Q TLV
+is send by the ocntroller
+
+Signed-off-by: Muthuchamy Kumar <muthucha@qti.qualcomm.com>
+---
+ .../slave/tasks/ap_autoconfiguration_task.cpp | 150 +++--------
+ .../slave/tasks/ap_autoconfiguration_task.h   |   5 +-
+ .../traffic_separation_utils.h                |  79 ++++++
+ .../traffic_separation_utils_test.cpp         | 254 ++++++++++++++++++
+ 4 files changed, 370 insertions(+), 118 deletions(-)
+
+diff --git a/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp b/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp
+index aac9407e2..2c38d4c74 100644
+--- a/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp
++++ b/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp
+@@ -17,6 +17,7 @@
+ #include "../agent_db.h"
+ #include "../son_slave_thread.h"
+ #include "../tlvf_utils.h"
++#include "../traffic_separation/traffic_separation_utils.h"
+ #include "multi_vendor.h"
+ #include <bcl/beerocks_config_file.h>
+ #include <bcl/beerocks_defines.h>
+@@ -3292,15 +3293,9 @@ void ApAutoConfigurationTask::handle_bss_configuration_response(
+ 
+     // Per EasyMesh §17.1.54: Default 802.1Q Settings TLV (optional) and Traffic
+     // Separation Policy TLV (optional) may be received on this message.
+-    if (!handle_profile2_default_802dotq_settings_tlv(cmdu_rx)) {
+-        LOG(ERROR) << "handle_profile2_default_802dotq_settings_tlv has failed!";
+-    }
+-
+     std::unordered_set<std::string> misconfigured_ssids;
+-    if (!cmdu_rx.getClass<wfa_map::tlvProfile2TrafficSeparationPolicy>()) {
+-        LOG(INFO) << "tlvProfile2TrafficSeparationPolicy not found in BSS Configuration Response";
+-    } else if (!handle_profile2_traffic_separation_policy_tlv(cmdu_rx, misconfigured_ssids)) {
+-        LOG(ERROR) << "handle_profile2_traffic_separation_policy_tlv has failed!";
++    if (!handle_traffic_separation_tlvs(cmdu_rx, misconfigured_ssids)) {
++        LOG(ERROR) << "Failed handling traffic separation TLVs in BSS Configuration Response";
+     }
+ 
+     // Per EasyMesh §17.1.55: send BSS Configuration Result with required TLVs.
+@@ -3412,20 +3407,10 @@ void ApAutoConfigurationTask::handle_ap_autoconfiguration_wsc(ieee1905_1::CmduMe
+         return;
+     }
+ 
+-    if (!handle_profile2_default_802dotq_settings_tlv(cmdu_rx)) {
+-        LOG(ERROR) << "handle_profile2_default_802dotq_settings_tlv has failed!";
+-        return;
+-    }
+-
+     std::unordered_set<std::string> misconfigured_ssids;
+-    // tlvProfile2TrafficSeparationPolicy is not mandatory.
+-    if (!cmdu_rx.getClass<wfa_map::tlvProfile2TrafficSeparationPolicy>()) {
+-        LOG(INFO) << "tlvProfile2TrafficSeparationPolicy not found";
+-    } else {
+-        if (!handle_profile2_traffic_separation_policy_tlv(cmdu_rx, misconfigured_ssids)) {
+-            LOG(ERROR) << "handle_profile2_traffic_separation_policy_tlv has failed!";
+-            return;
+-        }
++    if (!handle_traffic_separation_tlvs(cmdu_rx, misconfigured_ssids)) {
++        LOG(ERROR) << "Failed handling traffic separation TLVs in WSC message";
++        return;
+     }
+ 
+     // Parse SMD Policy Config TLVs from M2 (already parsed by multi-vendor framework)
+@@ -4163,30 +4148,12 @@ void ApAutoConfigurationTask::handle_multi_ap_policy_config_request(
+     const auto prev_ssid_vid_mapping    = db->traffic_separation.ssid_vid_mapping;
+     const bool ts_already_applied       = db->traffic_separation.ts_applied;
+ 
+-    if (!handle_profile2_default_802dotq_settings_tlv(cmdu_rx)) {
+-        LOG(ERROR) << "handle_profile2_default_802dotq_settings_tlv has failed!";
+-        return;
+-    }
+-
+     std::unordered_set<std::string> misconfigured_ssids;
+-    auto ts_policy_tlv = cmdu_rx.getClass<wfa_map::tlvProfile2TrafficSeparationPolicy>();
+-    // tlvProfile2TrafficSeparationPolicy is not mandatory. Preserve the current TS policy when
+-    // this TLV is absent, because Multi-AP Policy messages may be received per-radio.
+-    const bool ts_policy_tlv_present = static_cast<bool>(ts_policy_tlv);
+-    if (!ts_policy_tlv_present) {
+-        LOG(INFO) << "tlvProfile2TrafficSeparationPolicy not found; preserving current TS policy";
+-    } else if (!handle_profile2_traffic_separation_policy_tlv(cmdu_rx, misconfigured_ssids)) {
+-        LOG(ERROR) << "handle_profile2_traffic_separation_policy_tlv has failed!";
++    if (!handle_traffic_separation_tlvs(cmdu_rx, misconfigured_ssids)) {
++        LOG(ERROR) << "Failed handling traffic separation TLVs in Policy Config Request";
+         return;
+     }
+ 
+-    if (ts_policy_tlv_present && db->traffic_separation.ssid_vid_mapping.empty()) {
+-        // Explicit empty TS TLV means TS policy is disabled.
+-        db->traffic_separation.primary_vlan_id = 0;
+-        db->traffic_separation.default_pcp     = 0;
+-        db->traffic_separation.secondary_vlans_ids.clear();
+-    }
+-
+     std::vector<std::pair<wfa_map::tlvProfile2ErrorCode::eReasonCode, sMacAddr>> bss_errors;
+     if (!misconfigured_ssids.empty()) {
+         bss_errors.push_back({wfa_map::tlvProfile2ErrorCode::eReasonCode::
+@@ -4874,93 +4841,46 @@ bool ApAutoConfigurationTask::store_rsn_parameters_configuration_tlv(
+     return true;
+ }
+ 
+-bool ApAutoConfigurationTask::handle_profile2_default_802dotq_settings_tlv(
+-    ieee1905_1::CmduMessageRx &cmdu_rx)
++bool ApAutoConfigurationTask::handle_traffic_separation_tlvs(
++    ieee1905_1::CmduMessageRx &cmdu_rx, std::unordered_set<std::string> &misconfigured_ssids)
+ {
+     auto db = AgentDB::get();
+-
+-    auto dot1q_settings = cmdu_rx.getClass<wfa_map::tlvProfile2Default802dotQSettings>();
+-    // tlvProfile2Default802dotQSettings is not mandatory.
+-    if (!dot1q_settings) {
+-        LOG(INFO) << "No tlvProfile2Default802dotQSettings";
+-        return true;
++    auto default_settings         = cmdu_rx.getClass<wfa_map::tlvProfile2Default802dotQSettings>();
++    auto policy                   = cmdu_rx.getClass<wfa_map::tlvProfile2TrafficSeparationPolicy>();
++    uint16_t backhaul_primary_vid = 0;
++    if (!apply_traffic_separation_policy(db->traffic_separation, default_settings, policy,
++                                         misconfigured_ssids, backhaul_primary_vid)) {
++        LOG(ERROR) << "Invalid traffic separation settings; retaining the previous policy";
++        return false;
+     }
+ 
+-    LOG(DEBUG) << "Primary VLAN ID: " << dot1q_settings->primary_vlan_id()
+-               << ", PCP: " << dot1q_settings->default_pcp();
+-
+-    db->traffic_separation.primary_vlan_id = dot1q_settings->primary_vlan_id();
+-    db->traffic_separation.default_pcp     = dot1q_settings->default_pcp();
++    LOG(DEBUG) << "FIX_VALIDATE_4748713: received default VID="
++               << (default_settings ? default_settings->primary_vlan_id() : 0)
++               << " policy_present=" << static_cast<bool>(policy)
++               << " accepted_ssids=" << db->traffic_separation.ssid_vid_mapping.size()
++               << " transport_vid=" << db->traffic_separation.primary_vlan_id
++               << " backhaul_vid_request=" << backhaul_primary_vid;
+ 
+     for (auto radio : db->get_radios_list()) {
++        auto ap_manager_fd = m_btl_ctx.get_ap_manager_fd(radio->front.iface_name);
++        if (ap_manager_fd == beerocks::net::FileDescriptor::invalid_descriptor) {
++            LOG(WARNING) << "Cannot update backhaul VID: AP manager unavailable for "
++                         << radio->front.iface_name;
++            continue;
++        }
+         auto pvid_set_request = message_com::create_vs_message<
+             beerocks_message::cACTION_APMANAGER_HOSTAP_SET_PRIMARY_VLAN_ID_REQUEST>(m_cmdu_tx);
+         if (!pvid_set_request) {
+-            LOG(ERROR) << "Failed building message!";
+-            return false;
++            LOG(ERROR) << "Failed building backhaul VID request for " << radio->front.iface_name;
++            continue;
+         }
+ 
+-        pvid_set_request->primary_vlan_id() = dot1q_settings->primary_vlan_id();
++        pvid_set_request->primary_vlan_id() = backhaul_primary_vid;
+ 
+         // Send ACTION_APMANAGER_HOSTAP_SET_PRIMARY_VLAN_ID_REQUEST.
+-        auto ap_manager_fd = m_btl_ctx.get_ap_manager_fd(radio->front.iface_name);
+-        m_btl_ctx.send_cmdu(ap_manager_fd, m_cmdu_tx);
+-    }
+-
+-    return true;
+-}
+-
+-bool ApAutoConfigurationTask::handle_profile2_traffic_separation_policy_tlv(
+-    ieee1905_1::CmduMessageRx &cmdu_rx, std::unordered_set<std::string> &misconfigured_ssids)
+-{
+-    auto traffic_seperation_policy =
+-        cmdu_rx.getClass<wfa_map::tlvProfile2TrafficSeparationPolicy>();
+-
+-    if (!traffic_seperation_policy) {
+-        LOG(ERROR) << "tlvProfile2TrafficSeparationPolicy not found!";
+-        return false;
+-    }
+-
+-    auto db = AgentDB::get();
+-
+-    std::unordered_map<std::string, uint16_t> tmp_ssid_vid_mapping;
+-    for (int i = 0; i < traffic_seperation_policy->ssids_vlan_id_list_length(); i++) {
+-        auto ssid_vid_tuple = traffic_seperation_policy->ssids_vlan_id_list(i);
+-        if (!std::get<0>(ssid_vid_tuple)) {
+-            LOG(ERROR) << "Failed to get ssid_vid mapping, idx=" << i;
+-            return false;
+-        }
+-        auto &ssid_vid_mapping = std::get<1>(ssid_vid_tuple);
+-
+-        tmp_ssid_vid_mapping[ssid_vid_mapping.ssid_name_str()] = ssid_vid_mapping.vlan_id();
+-        LOG(DEBUG) << "SSID: " << ssid_vid_mapping.ssid_name_str()
+-                   << ", VID: " << ssid_vid_mapping.vlan_id();
+-    }
+-
+-    // Overwriting the whole container instead of pushing one by one, since we need to remove
+-    // old configuration from previous configurations messages.
+-    db->traffic_separation.ssid_vid_mapping = tmp_ssid_vid_mapping;
+-
+-    // Erase excessive secondary VIDs.
+-    if (db->traffic_separation.ssid_vid_mapping.size() >
+-        db->traffic_separation.max_number_of_vlans_ids) {
+-
+-        for (auto it = std::next(db->traffic_separation.ssid_vid_mapping.begin(),
+-                                 db->traffic_separation.max_number_of_vlans_ids);
+-             it != db->traffic_separation.ssid_vid_mapping.end();) {
+-
+-            auto &ssid = it->first;
+-            misconfigured_ssids.insert(ssid);
+-            it = db->traffic_separation.ssid_vid_mapping.erase(it);
+-        }
+-    }
+-
+-    // Rebuild secondary VLAN IDs from the effective SSID->VID map.
+-    db->traffic_separation.secondary_vlans_ids.clear();
+-    for (const auto &ssid_vid_pair : db->traffic_separation.ssid_vid_mapping) {
+-        auto vlan_id = ssid_vid_pair.second;
+-        if (vlan_id != db->traffic_separation.primary_vlan_id) {
+-            db->traffic_separation.secondary_vlans_ids.insert(vlan_id);
++        if (!m_btl_ctx.send_cmdu(ap_manager_fd, m_cmdu_tx)) {
++            LOG(ERROR) << "Failed sending backhaul VID=" << backhaul_primary_vid
++                       << " to AP manager for " << radio->front.iface_name;
+         }
+     }
+ 
+diff --git a/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.h b/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.h
+index 7fbdcec22..290c7f1fc 100644
+--- a/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.h
++++ b/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.h
+@@ -454,9 +454,8 @@ private:
+     bool store_rsn_parameters_configuration_tlv(ieee1905_1::CmduMessageRx &cmdu_rx);
+ 
+     /* TLV handlers: */
+-    bool handle_profile2_default_802dotq_settings_tlv(ieee1905_1::CmduMessageRx &cmdu_rx);
+-    bool handle_profile2_traffic_separation_policy_tlv(
+-        ieee1905_1::CmduMessageRx &cmdu_rx, std::unordered_set<std::string> &misconfigured_ssids);
++    bool handle_traffic_separation_tlvs(ieee1905_1::CmduMessageRx &cmdu_rx,
++                                        std::unordered_set<std::string> &misconfigured_ssids);
+     bool handle_wsc_m2_tlv(ieee1905_1::CmduMessageRx &cmdu_rx, const std::string &radio_iface,
+                            const std::vector<WSC::m2> &m2_list, std::vector<sBssConfig> &infos,
+                            std::unordered_set<std::string> &misconfigured_ssids);
+diff --git a/agent/src/beerocks/slave/traffic_separation/traffic_separation_utils.h b/agent/src/beerocks/slave/traffic_separation/traffic_separation_utils.h
+index ca4828a92..612088ae2 100644
+--- a/agent/src/beerocks/slave/traffic_separation/traffic_separation_utils.h
++++ b/agent/src/beerocks/slave/traffic_separation/traffic_separation_utils.h
+@@ -10,10 +10,17 @@
+ #define TRAFFIC_SEPARATION_UTILS_H
+ 
+ #include <cstdint>
++#include <iterator>
++#include <memory>
+ #include <string>
++#include <unordered_map>
++#include <unordered_set>
++#include <utility>
+ 
+ #include <bcl/beerocks_defines.h>
+ #include <bcl/son/son_wireless_utils.h>
++#include <tlvf/wfa_map/tlvProfile2Default802dotQSettings.h>
++#include <tlvf/wfa_map/tlvProfile2TrafficSeparationPolicy.h>
+ 
+ #include "../agent_db.h"
+ 
+@@ -140,6 +147,78 @@ inline std::string strip_link_suffix(const std::string &iface_name)
+ 
+ } // namespace net
+ 
++/**
++ * @brief Resolve controller TS settings and the VID to advertise on backhaul BSSes.
++ *
++ * Default settings alone do not enable TS. Without an effective SSID policy,
++ * preserve an association-learned transport VID but advertise no backhaul VID.
++ * An explicitly empty policy disables TS and clears the effective settings.
++ * Invalid input leaves the previous state and advertisement output unchanged.
++ */
++inline bool apply_traffic_separation_policy(
++    AgentDB::sTrafficSeparation &ts_db,
++    const std::shared_ptr<wfa_map::tlvProfile2Default802dotQSettings> &default_settings,
++    const std::shared_ptr<wfa_map::tlvProfile2TrafficSeparationPolicy> &policy,
++    std::unordered_set<std::string> &misconfigured_ssids, uint16_t &backhaul_primary_vid)
++{
++    if (policy && policy->ssids_vlan_id_list_length() != 0 && !default_settings) {
++        return false;
++    }
++    if (default_settings && default_settings->primary_vlan_id() > net::MAX_VLAN_ID) {
++        return false;
++    }
++
++    auto candidate = ts_db;
++    std::unordered_set<std::string> rejected_ssids;
++    if (policy) {
++        std::unordered_map<std::string, uint16_t> ssid_vid_mapping;
++        for (size_t i = 0; i < policy->ssids_vlan_id_list_length(); ++i) {
++            auto entry = policy->ssids_vlan_id_list(i);
++            if (!std::get<0>(entry)) {
++                return false;
++            }
++            auto &mapping                             = std::get<1>(entry);
++            ssid_vid_mapping[mapping.ssid_name_str()] = mapping.vlan_id();
++        }
++        candidate.ssid_vid_mapping = std::move(ssid_vid_mapping);
++
++        // Preserve the existing capability filtering of SSID-to-VID mappings.
++        if (candidate.ssid_vid_mapping.size() > candidate.max_number_of_vlans_ids) {
++            for (auto it = std::next(candidate.ssid_vid_mapping.begin(),
++                                     candidate.max_number_of_vlans_ids);
++                 it != candidate.ssid_vid_mapping.end();) {
++                rejected_ssids.insert(it->first);
++                it = candidate.ssid_vid_mapping.erase(it);
++            }
++        }
++    }
++
++    if (policy && policy->ssids_vlan_id_list_length() == 0) {
++        candidate.primary_vlan_id = 0;
++        candidate.default_pcp     = 0;
++    } else if (!candidate.ssid_vid_mapping.empty() && default_settings) {
++        if (default_settings->primary_vlan_id() < net::MIN_VLAN_ID) {
++            return false;
++        }
++        candidate.primary_vlan_id = default_settings->primary_vlan_id();
++        candidate.default_pcp     = default_settings->default_pcp();
++    }
++
++    candidate.secondary_vlans_ids.clear();
++    for (const auto &mapping : candidate.ssid_vid_mapping) {
++        if (mapping.second != candidate.primary_vlan_id) {
++            candidate.secondary_vlans_ids.insert(mapping.second);
++        }
++    }
++
++    // Reassociation without a Default 802.1Q subelement can clear the primary
++    // VID while the SSID policy remains stored. VID 0 then means no advertisement.
++    backhaul_primary_vid = candidate.ssid_vid_mapping.empty() ? 0 : candidate.primary_vlan_id;
++    ts_db                = std::move(candidate);
++    misconfigured_ssids.insert(rejected_ssids.begin(), rejected_ssids.end());
++    return true;
++}
++
+ /**
+  * @brief Determine whether a BSS is a guest BSS.
+  *
+diff --git a/agent/src/beerocks/slave/traffic_separation/unit_tests/traffic_separation_utils_test.cpp b/agent/src/beerocks/slave/traffic_separation/unit_tests/traffic_separation_utils_test.cpp
+index f1adce77a..f5cbbb445 100644
+--- a/agent/src/beerocks/slave/traffic_separation/unit_tests/traffic_separation_utils_test.cpp
++++ b/agent/src/beerocks/slave/traffic_separation/unit_tests/traffic_separation_utils_test.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "../traffic_separation_utils.h"
+ 
++#include <array>
+ #include <gtest/gtest.h>
+ 
+ // cppcheck-suppress-file syntaxError
+@@ -115,4 +116,257 @@ TEST(TrafficSeparationUtilsTest, UntaggedModeMatchesResolvedProfileDisallowFlags
+         is_untagged_mode(false, false, eUnsupportedProfileDisallowPolicy::FORCE_DISALLOW_PROFILE2));
+ }
+ 
++class TrafficSeparationPolicyTest : public ::testing::Test {
++protected:
++    beerocks::AgentDB::sTrafficSeparation state{};
++    std::unordered_set<std::string> misconfigured;
++    uint16_t advertised_vid = 777;
++    std::array<uint8_t, 1024> default_buffer{};
++    std::array<uint8_t, 1024> policy_buffer{};
++    std::shared_ptr<wfa_map::tlvProfile2Default802dotQSettings> defaults;
++    std::shared_ptr<wfa_map::tlvProfile2TrafficSeparationPolicy> policy;
++
++    void SetUp() override { state.max_number_of_vlans_ids = 8; }
++
++    void receive_defaults(uint16_t vid, uint8_t pcp = 0)
++    {
++        auto tx = std::make_shared<wfa_map::tlvProfile2Default802dotQSettings>(
++            default_buffer.data(), default_buffer.size());
++        ASSERT_TRUE(tx->isInitialized());
++        tx->primary_vlan_id() = vid;
++        tx->default_pcp()     = pcp;
++        ASSERT_TRUE(tx->finalize());
++        defaults = std::make_shared<wfa_map::tlvProfile2Default802dotQSettings>(
++            default_buffer.data(), default_buffer.size(), true);
++        ASSERT_TRUE(defaults->isInitialized());
++    }
++
++    void receive_policy(std::initializer_list<std::pair<std::string, uint16_t>> mappings)
++    {
++        auto tx = std::make_shared<wfa_map::tlvProfile2TrafficSeparationPolicy>(
++            policy_buffer.data(), policy_buffer.size());
++        ASSERT_TRUE(tx->isInitialized());
++        for (const auto &mapping : mappings) {
++            auto entry = tx->create_ssids_vlan_id_list();
++            ASSERT_NE(entry, nullptr);
++            ASSERT_TRUE(entry->set_ssid_name(mapping.first));
++            entry->vlan_id() = mapping.second;
++            ASSERT_TRUE(tx->add_ssids_vlan_id_list(entry));
++        }
++        ASSERT_TRUE(tx->finalize());
++        policy = std::make_shared<wfa_map::tlvProfile2TrafficSeparationPolicy>(
++            policy_buffer.data(), policy_buffer.size(), true);
++        ASSERT_TRUE(policy->isInitialized());
++    }
++
++    bool apply()
++    {
++        return beerocks::apply_traffic_separation_policy(state, defaults, policy, misconfigured,
++                                                         advertised_vid);
++    }
++
++    void expect_unchanged(const beerocks::AgentDB::sTrafficSeparation &before)
++    {
++        EXPECT_EQ(state.primary_vlan_id, before.primary_vlan_id);
++        EXPECT_EQ(state.default_pcp, before.default_pcp);
++        EXPECT_EQ(state.ssid_vid_mapping, before.ssid_vid_mapping);
++        EXPECT_EQ(state.secondary_vlans_ids, before.secondary_vlans_ids);
++        EXPECT_EQ(state.ts_applied, before.ts_applied);
++        EXPECT_EQ(advertised_vid, 777);
++        EXPECT_TRUE(misconfigured.empty());
++    }
++};
++
++TEST_F(TrafficSeparationPolicyTest, DefaultsAloneDoNotEnableFreshAgent)
++{
++    receive_defaults(1, 0x60);
++    ASSERT_TRUE(apply());
++    EXPECT_EQ(state.primary_vlan_id, 0);
++    EXPECT_EQ(state.default_pcp, 0);
++    EXPECT_TRUE(state.ssid_vid_mapping.empty());
++    EXPECT_TRUE(state.secondary_vlans_ids.empty());
++    EXPECT_EQ(advertised_vid, 0);
++}
++
++TEST_F(TrafficSeparationPolicyTest, DefaultsAlonePreserveAssociationBootstrap)
++{
++    state.primary_vlan_id = 100;
++    state.default_pcp     = 0x20;
++    receive_defaults(1, 0x60);
++    ASSERT_TRUE(apply());
++    EXPECT_EQ(state.primary_vlan_id, 100);
++    EXPECT_EQ(state.default_pcp, 0x20);
++    EXPECT_EQ(advertised_vid, 0);
++}
++
++TEST_F(TrafficSeparationPolicyTest, MissingTlvsPreserveBootstrapWithoutAdvertisingIt)
++{
++    state.primary_vlan_id = 100;
++    state.ts_applied      = true;
++    ASSERT_TRUE(apply());
++    EXPECT_EQ(state.primary_vlan_id, 100);
++    EXPECT_EQ(advertised_vid, 0);
++}
++
++TEST_F(TrafficSeparationPolicyTest, NonemptyPolicyEnablesAdvertisement)
++{
++    receive_defaults(1, 0x60);
++    receive_policy({{"guest", 20}});
++    ASSERT_TRUE(apply());
++    EXPECT_EQ(state.primary_vlan_id, 1);
++    EXPECT_EQ(state.default_pcp, 0x60);
++    EXPECT_EQ(state.ssid_vid_mapping.at("guest"), 20);
++    EXPECT_EQ(state.secondary_vlans_ids.count(20), 1U);
++    EXPECT_EQ(advertised_vid, 1);
++}
++
++TEST_F(TrafficSeparationPolicyTest, MissingPolicyRetainsMappingAndRebuildsSecondaryVids)
++{
++    state.primary_vlan_id     = 1;
++    state.ssid_vid_mapping    = {{"guest", 20}};
++    state.secondary_vlans_ids = {20};
++    receive_defaults(20, 0x40);
++    ASSERT_TRUE(apply());
++    EXPECT_EQ(state.primary_vlan_id, 20);
++    EXPECT_EQ(state.default_pcp, 0x40);
++    EXPECT_EQ(state.ssid_vid_mapping.at("guest"), 20);
++    EXPECT_TRUE(state.secondary_vlans_ids.empty());
++    EXPECT_EQ(advertised_vid, 20);
++}
++
++TEST_F(TrafficSeparationPolicyTest, AssociationVidChangeRebuildsRetainedPolicy)
++{
++    state.primary_vlan_id     = 20; // Updated by a backhaul association event.
++    state.ssid_vid_mapping    = {{"guest", 20}};
++    state.secondary_vlans_ids = {20}; // Derived before the association update.
++    ASSERT_TRUE(apply());
++    EXPECT_EQ(state.primary_vlan_id, 20);
++    EXPECT_TRUE(state.secondary_vlans_ids.empty());
++    EXPECT_EQ(advertised_vid, 20);
++}
++
++TEST_F(TrafficSeparationPolicyTest, ExplicitDisableOverridesAccompanyingDefaults)
++{
++    state.primary_vlan_id     = 1;
++    state.default_pcp         = 0x40;
++    state.ssid_vid_mapping    = {{"guest", 20}};
++    state.secondary_vlans_ids = {20};
++    receive_defaults(1, 0x60);
++    receive_policy({});
++    ASSERT_TRUE(apply());
++    EXPECT_EQ(state.primary_vlan_id, 0);
++    EXPECT_EQ(state.default_pcp, 0);
++    EXPECT_TRUE(state.ssid_vid_mapping.empty());
++    EXPECT_TRUE(state.secondary_vlans_ids.empty());
++    EXPECT_EQ(advertised_vid, 0);
++
++    receive_defaults(1);
++    receive_policy({{"guest", 20}});
++    ASSERT_TRUE(apply());
++    EXPECT_EQ(state.primary_vlan_id, 1);
++    EXPECT_EQ(advertised_vid, 1);
++}
++
++TEST_F(TrafficSeparationPolicyTest, ReassociationCanClearVidWhileRetainingPolicy)
++{
++    state.primary_vlan_id     = 0; // Association response contained no VLAN subelement.
++    state.ssid_vid_mapping    = {{"guest", 20}};
++    state.secondary_vlans_ids  = {20};
++    ASSERT_TRUE(apply());
++    EXPECT_EQ(state.primary_vlan_id, 0);
++    EXPECT_EQ(state.ssid_vid_mapping.at("guest"), 20);
++    EXPECT_EQ(state.secondary_vlans_ids.count(20), 1U);
++    EXPECT_EQ(advertised_vid, 0);
++}
++
++TEST_F(TrafficSeparationPolicyTest, ExplicitDisableWithoutDefaultsClearsBootstrap)
++{
++    state.primary_vlan_id = 100;
++    receive_policy({});
++    ASSERT_TRUE(apply());
++    EXPECT_EQ(state.primary_vlan_id, 0);
++    EXPECT_EQ(advertised_vid, 0);
++}
++
++TEST_F(TrafficSeparationPolicyTest, NonemptyPolicyWithoutDefaultsIsRejected)
++{
++    state.primary_vlan_id     = 100;
++    state.default_pcp         = 0x40;
++    state.ssid_vid_mapping    = {{"existing", 30}};
++    state.secondary_vlans_ids = {30};
++    const auto before         = state;
++    receive_policy({{"guest", 20}});
++    ASSERT_FALSE(apply());
++    expect_unchanged(before);
++}
++
++TEST_F(TrafficSeparationPolicyTest, ReservedDefaultVidIsRejectedAtomically)
++{
++    state.primary_vlan_id     = 1;
++    state.ssid_vid_mapping    = {{"existing", 30}};
++    state.secondary_vlans_ids = {30};
++    const auto before         = state;
++    receive_defaults(4095);
++    receive_policy({{"guest", 20}});
++    ASSERT_FALSE(apply());
++    expect_unchanged(before);
++}
++
++TEST_F(TrafficSeparationPolicyTest, NonemptyPolicyWithoutDefaultsCannotUseBootstrap)
++{
++    receive_policy({{"guest", 20}});
++    for (uint16_t bootstrap_vid : {uint16_t(0), uint16_t(100)}) {
++        state.primary_vlan_id = bootstrap_vid;
++        const auto before     = state;
++        ASSERT_FALSE(apply());
++        expect_unchanged(before);
++    }
++}
++
++TEST_F(TrafficSeparationPolicyTest, MaximumDefaultVidIsAccepted)
++{
++    receive_defaults(4094);
++    receive_policy({{"guest", 20}});
++    ASSERT_TRUE(apply());
++    EXPECT_EQ(state.primary_vlan_id, 4094);
++    EXPECT_EQ(advertised_vid, 4094);
++}
++
++TEST_F(TrafficSeparationPolicyTest, ZeroDefaultVidCannotEnableNonemptyPolicy)
++{
++    state.primary_vlan_id = 100;
++    const auto before     = state;
++    receive_defaults(0);
++    receive_policy({{"guest", 20}});
++    ASSERT_FALSE(apply());
++    expect_unchanged(before);
++}
++
++TEST_F(TrafficSeparationPolicyTest, LateMalformedTupleDoesNotCommitEarlierTuples)
++{
++    state.primary_vlan_id     = 1;
++    state.ssid_vid_mapping    = {{"existing", 30}};
++    state.secondary_vlans_ids = {30};
++    const auto before         = state;
++    receive_defaults(100);
++    receive_policy({{"guest", 20}});
++    policy->ssids_vlan_id_list_length() = 2;
++    ASSERT_FALSE(apply());
++    expect_unchanged(before);
++}
++
++TEST_F(TrafficSeparationPolicyTest, CapacityFilteringDoesNotEnableAdvertisement)
++{
++    state.primary_vlan_id         = 100;
++    state.max_number_of_vlans_ids = 0;
++    receive_defaults(1);
++    receive_policy({{"guest", 20}});
++    ASSERT_TRUE(apply());
++    EXPECT_EQ(state.primary_vlan_id, 100);
++    EXPECT_TRUE(state.ssid_vid_mapping.empty());
++    EXPECT_TRUE(state.secondary_vlans_ids.empty());
++    EXPECT_EQ(misconfigured.count("guest"), 1U);
++    EXPECT_EQ(advertised_vid, 0);
++}
++
+ } // namespace
+-- 
+2.34.1
+
