@@ -1,0 +1,1436 @@
+From dcdceababcc90e1cc73be340f835c8977d731277 Mon Sep 17 00:00:00 2001
+From: Arockiasathish S <arocs@qti.qualcomm.com>
+Date: Fri, 13 Nov 2026 15:12:07 +0530
+Subject: [PATCH 3/3] sta_wlan_hal_onewifi.cpp
+
+Signed-off-by: Arockiasathish S <arocs@qti.qualcomm.com>
+---
+ .../bwl/onewifi/sta_wlan_hal_onewifi.cpp      | 1303 ++++++++++++++++-
+ 1 file changed, 1259 insertions(+), 44 deletions(-)
+
+diff --git a/common/beerocks/bwl/onewifi/sta_wlan_hal_onewifi.cpp b/common/beerocks/bwl/onewifi/sta_wlan_hal_onewifi.cpp
+index 17f99a11c..c0c57ae54 100644
+--- a/common/beerocks/bwl/onewifi/sta_wlan_hal_onewifi.cpp
++++ b/common/beerocks/bwl/onewifi/sta_wlan_hal_onewifi.cpp
+@@ -3,149 +3,1364 @@
+  */
+ 
+ #include "sta_wlan_hal_onewifi.h"
++#include "onewifi_data_model.h"
++#include "onewifi_log.h"
++
++extern "C" {
++#include "webconfig_external_proto_easymesh.h"
++}
+ 
+ #include <easylogging++.h>
++#include <bcl/network/network_utils.h>
++#include <bcl/beerocks_utils.h>
++#include <bcl/son/son_wireless_utils.h>
++#include <bpl/bpl_cfg.h>
++
++#include <sys/eventfd.h>
++#include <cstring>
++#include <set>
++#include <unordered_set>
++#include <string>
++
++extern "C" {
++#include <webconfig_external_proto.h>
++#include <ccsp/wifi_base.h>
++#include <cjson/cJSON.h>
++}
++
++#ifndef WIFI_WEBCONFIG_DOC_DATA_SOUTH
++#define WIFI_WEBCONFIG_DOC_DATA_SOUTH "Device.WiFi.WebConfig.Data.Subdoc.South"
++#endif
+ 
+ namespace bwl {
+ namespace onewifi {
+ 
++static webconfig_error_t webconfig_dummy_apply(webconfig_subdoc_t *doc,
++                                               webconfig_subdoc_data_t *data)
++{
++    (void)doc;
++    (void)data;
++    return webconfig_error_none;
++}
++
++static bus_error_t sta_north_cb(char *event_name, bus_data_prop_t *prop, void *ctx)
++{
++    (void)event_name;
++    auto *self = static_cast<sta_wlan_hal_onewifi *>(ctx);
++    if (!self || !prop || !prop->value.raw_data.bytes) {
++        ONEWIFI_LOG_WARN("sta_north_cb: null or empty data");
++        return bus_error_invalid_input;
++    }
++    const char *json_str = static_cast<const char *>(prop->value.raw_data.bytes);
++    self->on_onewifi_north_data(json_str, strlen(json_str));
++    return bus_error_success;
++}
++
++// Subscribed to receive assoc-status events from OneWifi (required for bus housekeeping),
++// but connection state is derived from the northbound DM snapshot — not from this payload.
++static bus_error_t sta_assoc_status_cb(char *event_name, bus_data_prop_t *prop, void *ctx)
++{
++    (void)event_name;
++    (void)prop;
++    (void)ctx;
++    return bus_error_success;
++}
++
+ sta_wlan_hal_onewifi::sta_wlan_hal_onewifi(std::string iface_name, hal_event_cb_t callback,
+                                            const beerocks::bpl::BPL_WLAN_IFACE &iface_config,
+                                            hal_conf_t hal_conf)
+     : base_wlan_hal(HALType::Station, iface_name, IfaceType::Intel, callback, hal_conf),
+       base_wlan_hal_onewifi(HALType::Station, iface_name, callback, iface_config, hal_conf)
+ {
++    // Determine whether this sta_iface is shared by more than one radio (MLO).
++    // cfg_get_sta_iface_with_radio_id() returns the sta_iface for each radio_num; if more than
++    // one radio maps to the same iface_name we have a shared MLO iface (phy00-mld2 style) and
++    // must decode all Vap_* subdocs so all affiliated BSS entries enter the DM.
++    {
++        beerocks::bpl::BPL_WLAN_IFACE interfaces[BPL_NUM_OF_INTERFACES] = {};
++        int num_interfaces = BPL_NUM_OF_INTERFACES;
++        if (beerocks::bpl::cfg_get_all_prplmesh_wifi_interfaces(interfaces, &num_interfaces) == 0) {
++            int matches = 0;
++            char sta_buf[BPL_IFNAME_LEN] = {};
++            for (int i = 0; i < num_interfaces; i++) {
++                if (beerocks::bpl::cfg_get_sta_iface_with_radio_id(interfaces[i].radio_num, sta_buf) == 0 &&
++                    iface_name == sta_buf)
++                    matches++;
++            }
++            m_is_mld_shared_iface = (matches > 1);
++        }
++    }
++    ONEWIFI_LOG_INFO("STA: created sta_wlan_hal_onewifi for interface %s (mld_shared=%d)",
++                     iface_name.c_str(), m_is_mld_shared_iface ? 1 : 0);
+ }
+ 
+ sta_wlan_hal_onewifi::~sta_wlan_hal_onewifi()
+ {
++    detach();
+ }
+ 
+-bool sta_wlan_hal_onewifi::start_wps_pbc()
++HALState sta_wlan_hal_onewifi::attach(bool block)
+ {
+-    return true;
++    HALState state = base_wlan_hal_onewifi::attach(block);
++    if (state != HALState::Operational) return state;
++
++    ONEWIFI_LOG_INFO("STA: Attaching OneWifi STA HAL for interface: %s", get_iface_name().c_str());
++
++    if (!check_and_open_bus()) {
++        ONEWIFI_LOG_ERROR("STA: Failed to open OneWifi bus connection");
++        return (m_hal_state = HALState::Failed);
++    }
++
++    wifi_bus_desc_t *bus_desc = get_bus_descriptor();
++    if (!bus_desc) {
++        ONEWIFI_LOG_ERROR("STA: Failed to get OneWifi bus descriptor");
++        return (m_hal_state = HALState::Failed);
++    }
++
++    using bus_event_cb_fn_t = bus_error_t (*)(char *, bus_data_prop_t *, void *);
++
++    struct EventSub {
++        const char       *event_name;
++        bus_event_cb_fn_t callback;
++        bool              is_critical;
++    };
++
++    EventSub subs[] = {
++        {ONEWIFI_WEBCONFIG_DOC_DATA_NORTH, sta_north_cb,        true},
++        {ONEWIFI_ASSOC_STATUS_EVENT,       sta_assoc_status_cb, false},
++    };
++
++    for (const auto &s : subs) {
++        if (bus_desc->bus_event_subs_fn(m_bus_hdl_ptr, s.event_name,
++                                        reinterpret_cast<void *>(s.callback),
++                                        this, 0) != bus_error_success) {
++            if (s.is_critical) {
++                ONEWIFI_LOG_ERROR("STA: Failed to subscribe to critical event: %s", s.event_name);
++                return (m_hal_state = HALState::Failed);
++            }
++            ONEWIFI_LOG_WARN("STA: Failed to subscribe to optional event: %s", s.event_name);
++        } else {
++            ONEWIFI_LOG_INFO("STA: Subscribed to %s", s.event_name);
++        }
++    }
++
++    raw_data_t init_data = {};
++    static constexpr int MAX_INIT_RETRIES = 10;
++    static constexpr int RETRY_SLEEP_MS  = 500;
++    int num_retry = 0;
++
++    if (bus_desc->bus_data_get_fn) {
++        while (bus_desc->bus_data_get_fn(m_bus_hdl_ptr, ONEWIFI_WEBCONFIG_INIT_DML_DATA,
++                                         &init_data) != bus_error_success) {
++            ONEWIFI_LOG_WARN("STA: Failed to get initial DML data, retry %d", num_retry + 1);
++            if (++num_retry >= MAX_INIT_RETRIES) {
++                ONEWIFI_LOG_ERROR("STA: Exceeded max retries for DML data");
++                break;
++            }
++            usleep(RETRY_SLEEP_MS * 1000);
++        }
++    }
++
++    if (init_data.raw_data.bytes && init_data.raw_data_len > 0) {
++        std::unique_ptr<void, decltype(&free)> bytes_guard(init_data.raw_data.bytes, free);
++        init_data.raw_data.bytes = nullptr;
++        ONEWIFI_LOG_INFO("STA: Received initial DML data from OneWifi");
++        on_onewifi_north_data(reinterpret_cast<const char *>(bytes_guard.get()),
++                              init_data.raw_data_len);
++    } else if (num_retry >= MAX_INIT_RETRIES) {
++        ONEWIFI_LOG_ERROR("STA: Failed to get DML data after %d retries, HAL Failed", MAX_INIT_RETRIES);
++        return (m_hal_state = HALState::Failed);
++    }
++
++    ONEWIFI_LOG_INFO("STA: HAL attached successfully for interface: %s", get_iface_name().c_str());
++
++    return HALState::Operational;
+ }
+ 
+-bool sta_wlan_hal_onewifi::initiate_scan()
++bool sta_wlan_hal_onewifi::detach()
+ {
+-    return true;
++    if (m_hal_state == HALState::Uninitialized) return true;
++
++    wifi_bus_desc_t *bus_desc = get_bus_descriptor();
++    if (bus_desc && bus_desc->bus_event_unsubs_fn) {
++        bus_desc->bus_event_unsubs_fn(m_bus_hdl_ptr, ONEWIFI_WEBCONFIG_DOC_DATA_NORTH);
++        bus_desc->bus_event_unsubs_fn(m_bus_hdl_ptr, ONEWIFI_ASSOC_STATUS_EVENT);
++    }
++    if (bus_desc && bus_desc->bus_close_fn) {
++        bus_desc->bus_close_fn(m_bus_hdl_ptr);
++    }
++    if (m_bus_hdl_ptr) memset(m_bus_hdl_ptr, 0, sizeof(bus_handle_t));
++
++    return base_wlan_hal_onewifi::detach();
+ }
+ 
+-bool sta_wlan_hal_onewifi::scan_bss(const sMacAddr &bssid, uint8_t channel,
+-                                    beerocks::eFreqType freq_type)
++void sta_wlan_hal_onewifi::update_sta_radio_info_from_data_model()
+ {
+-    return true;
++    // get_radio_mac() matches by m_iface_config.freq_type against DM radio entries,
++    // so it returns the correct per-band RUID even for MLO shared ifaces where the DM
++    // holds multiple radios after merge_radio_info_from().
++    std::string mac_str = get_radio_mac();
++    if (mac_str.empty()) {
++        ONEWIFI_LOG_WARN("STA: update_sta_radio_info: get_radio_mac returned empty");
++        return;
++    }
++    mac_address_t iface_mac;
++    tlvf::mac_from_string(iface_mac, mac_str);
++
++    unsigned int radio_idx = 0;
++    em_radio_info_t *ri = find_radio_by_mac(m_data_model.get(), iface_mac, &radio_idx);
++    if (!ri) {
++        ONEWIFI_LOG_WARN("STA: update_sta_radio_info: radio not found for mac=%s", mac_str.c_str());
++        return;
++    }
++    ONEWIFI_LOG_DEBUG("STA: update_sta_radio_info: radio[%u] mac=%s enabled=%d band=%d tx_power=%d",
++                      radio_idx, mac_str.c_str(), ri->enabled, ri->band, ri->transmit_power_limit);
++
++    m_radio_info.tx_enabled  = ri->enabled;
++    m_radio_info.radio_state = ri->enabled ? bwl::eRadioState::ENABLED : bwl::eRadioState::DISABLED;
++
++    if (ri->transmit_power_limit > 0)
++        m_radio_info.tx_power = ri->transmit_power_limit;
++
++    switch (ri->band) {
++        case em_freq_band_24:
++            m_radio_info.frequency_band = beerocks::eFreqType::FREQ_24G;
++            m_radio_info.is_5ghz = false;
++            break;
++        case em_freq_band_5:
++            m_radio_info.frequency_band = beerocks::eFreqType::FREQ_5G;
++            m_radio_info.is_5ghz = true;
++            break;
++        case em_freq_band_60:
++        case em_freq_band_6:
++            m_radio_info.frequency_band = beerocks::eFreqType::FREQ_6G;
++            m_radio_info.is_5ghz = false;
++            break;
++        default:
++            ONEWIFI_LOG_WARN("STA: update_sta_radio_info: unknown band=%d", ri->band);
++            break;
++    }
++
++    for (unsigned int i = 0; i < m_data_model->get_num_op_class(); i++) {
++        em_op_class_info_t *oc = m_data_model->get_op_class_info(i);
++        if (!oc || oc->id.type != em_op_class_type_current)
++            continue;
++        if (memcmp(oc->id.ruid, ri->intf.mac, sizeof(mac_address_t)) != 0)
++            continue;
++        m_radio_info.channel = oc->channel;
++        auto bw = son::wireless_utils::operating_class_to_bandwidth(oc->op_class);
++        if (bw != beerocks::eWiFiBandwidth::BANDWIDTH_UNKNOWN) {
++            if (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_6G &&
++                bw == beerocks::eWiFiBandwidth::BANDWIDTH_320) {
++                int f1 = son::wireless_utils::get_vht_central_frequency(
++                    oc->channel, beerocks::eWiFiBandwidth::BANDWIDTH_320_1, m_radio_info.frequency_band);
++                m_radio_info.bandwidth = (f1 != 0)
++                    ? beerocks::eWiFiBandwidth::BANDWIDTH_320_1
++                    : beerocks::eWiFiBandwidth::BANDWIDTH_320_2;
++            } else {
++                m_radio_info.bandwidth = bw;
++            }
++        }
++        m_radio_info.vht_center_freq = son::wireless_utils::get_vht_central_frequency(
++            oc->channel, m_radio_info.bandwidth, m_radio_info.frequency_band);
++        ONEWIFI_LOG_DEBUG("STA: update_sta_radio_info: band=%d channel=%d bw=%d vht_center=%d tx_power=%d from op_class=%d",
++                          static_cast<int>(m_radio_info.frequency_band),
++                          m_radio_info.channel, static_cast<int>(m_radio_info.bandwidth),
++                          m_radio_info.vht_center_freq, m_radio_info.tx_power, oc->op_class);
++        break;
++    }
+ }
+ 
+-int sta_wlan_hal_onewifi::get_scan_results(const std::string &ssid, std::vector<sScanResult> &list,
+-                                           bool parse_vsie)
++void sta_wlan_hal_onewifi::on_onewifi_north_data(const char *json_str, unsigned int len)
+ {
+-    return 0;
++    if (!json_str || len == 0) return;
++
++    ONEWIFI_LOG_INFO("STA: on_onewifi_north_data: len=%u", len);
++
++    webconfig_subdoc_type_t type = webconfig_subdoc_type_private;
++    bool decode_needed           = false;
++    bool is_radio_subdoc         = false;
++
++    {
++        cJSON *json = cJSON_ParseWithLength(json_str, len);
++        if (!json) { ONEWIFI_LOG_ERROR("STA: failed to parse JSON"); return; }
++
++        cJSON *name_item = cJSON_GetObjectItemCaseSensitive(json, "SubDocName");
++        if (!cJSON_IsString(name_item) || !name_item->valuestring) {
++            cJSON_Delete(json); return;
++        }
++        const char *name = name_item->valuestring;
++        ONEWIFI_LOG_DEBUG("STA: SubDocName=%s", name);
++
++        if (strcmp(name, "dml") == 0) {
++            type = webconfig_subdoc_type_dml;
++            decode_needed = true;
++        } else if (strcmp(name, "radio") == 0) {
++            type = webconfig_subdoc_type_radio;
++            decode_needed = is_radio_subdoc = true;
++        } else if (strcmp(name, "radio_6G") == 0) {
++            type = webconfig_subdoc_type_radio_6G;
++            is_radio_subdoc = true;
++            decode_needed = m_is_mld_shared_iface ||
++                            (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_6G);
++        } else if (strcmp(name, "radio_5G") == 0) {
++            type = webconfig_subdoc_type_radio_5G;
++            is_radio_subdoc = true;
++            decode_needed = m_is_mld_shared_iface ||
++                            (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_5G);
++        } else if (strcmp(name, "radio_2.4G") == 0) {
++            type = webconfig_subdoc_type_radio_24G;
++            is_radio_subdoc = true;
++            decode_needed = m_is_mld_shared_iface ||
++                            (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_24G);
++        } else if (strcmp(name, "mesh sta") == 0 || strcmp(name, "mesh_sta") == 0) {
++            type = webconfig_subdoc_type_mesh_sta;
++            decode_needed = true;
++        } else if (strcmp(name, "mesh backhaul sta") == 0 || strcmp(name, "mesh_backhaul_sta") == 0) {
++            type = webconfig_subdoc_type_mesh_backhaul_sta;
++            decode_needed = true;
++        } else if (strcmp(name, "private") == 0) {
++            type = webconfig_subdoc_type_private;
++            decode_needed = true;
++        } else if (strcmp(name, "Vap_6G") == 0) {
++            type = webconfig_subdoc_type_vap_6G;
++            decode_needed = m_is_mld_shared_iface ||
++                            (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_6G);
++        } else if (strcmp(name, "Vap_5G") == 0) {
++            type = webconfig_subdoc_type_vap_5G;
++            decode_needed = m_is_mld_shared_iface ||
++                            (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_5G);
++        } else if (strcmp(name, "Vap_2.4G") == 0) {
++            type = webconfig_subdoc_type_vap_24G;
++            decode_needed = m_is_mld_shared_iface ||
++                            (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_24G);
++        } else {
++            ONEWIFI_LOG_DEBUG("STA: unhandled SubDocName=%s, skipping", name);
++            cJSON_Delete(json);
++            return;
++        }
++
++        cJSON_Delete(json);
++    }
++
++    if (!decode_needed) return;
++
++    bool is_mlo_radio_subdoc = m_is_mld_shared_iface &&
++        (type == webconfig_subdoc_type_radio_6G  ||
++         type == webconfig_subdoc_type_radio_5G  ||
++         type == webconfig_subdoc_type_radio_24G);
++    bool is_mlo_vap_subdoc = m_is_mld_shared_iface &&
++        (type == webconfig_subdoc_type_vap_6G  ||
++         type == webconfig_subdoc_type_vap_5G  ||
++         type == webconfig_subdoc_type_vap_24G);
++    bool is_mlo_subdoc = is_mlo_radio_subdoc || is_mlo_vap_subdoc;
++
++    if (type == webconfig_subdoc_type_dml || (is_radio_subdoc && !is_mlo_radio_subdoc)) {
++        m_data_model->set_num_op_class(0);
++    }
++
++    if (is_mlo_subdoc) {
++        ONEWIFI_LOG_DEBUG("STA: MLO subdoc type=%d mlo_radio=%d mlo_vap=%d DM before: radios=%u bss=%u op_class=%u",
++                          type, is_mlo_radio_subdoc, is_mlo_vap_subdoc,
++                          m_data_model->get_num_radios(), m_data_model->get_num_bss(),
++                          m_data_model->get_num_op_class());
++        onewifi_data_model_t tmp_dm;
++        webconfig_external_easymesh_t tmp_ext = {};
++        webconfig_t tmp_cfg = {};
++        webconfig_proto_easymesh_init(&tmp_ext,
++                                      &tmp_dm,
++                                      nullptr, nullptr,
++                                      onewifi_data_model_t::get_num_radios,
++                                      onewifi_data_model_t::set_num_radios,
++                                      onewifi_data_model_t::get_num_op_class,
++                                      onewifi_data_model_t::set_num_op_class,
++                                      onewifi_data_model_t::get_num_bss,
++                                      onewifi_data_model_t::set_num_bss,
++                                      onewifi_data_model_t::get_device_info,
++                                      onewifi_data_model_t::get_network_info,
++                                      onewifi_data_model_t::get_radio_info,
++                                      onewifi_data_model_t::get_ieee_1905_security_info,
++                                      onewifi_data_model_t::get_bss_info,
++                                      onewifi_data_model_t::get_op_class_info,
++                                      onewifi_data_model_t::get_first_sta_info,
++                                      onewifi_data_model_t::get_next_sta_info,
++                                      onewifi_data_model_t::get_sta_info,
++                                      onewifi_data_model_t::put_sta_info,
++                                      onewifi_data_model_t::get_bss_info_with_mac,
++                                      onewifi_data_model_t::put_scan_results,
++                                      onewifi_data_model_t::update_ap_mld_info,
++                                      onewifi_data_model_t::update_bsta_mld_info,
++                                      onewifi_data_model_t::update_assoc_sta_mld_info,
++                                      onewifi_data_model_t::get_ap_mld_frm_haul_type,
++                                      onewifi_data_model_t::get_radio_cap_info);
++        tmp_cfg.initializer = webconfig_initializer_onewifi;
++        tmp_cfg.apply_data  = webconfig_dummy_apply;
++        if (webconfig_init(&tmp_cfg) != webconfig_error_none) {
++            ONEWIFI_LOG_ERROR("STA: webconfig init failed for MLO subdoc type=%d", type);
++            return;
++        }
++        webconfig_error_t rc = safe_webconfig_decode(&tmp_cfg, json_str, &tmp_ext, &type);
++        if (rc != webconfig_error_none) {
++            ONEWIFI_LOG_ERROR("STA: MLO subdoc decode failed type=%d error=%d", type, rc);
++            return;
++        }
++        if (is_mlo_radio_subdoc) {
++            ONEWIFI_LOG_DEBUG("STA: MLO radio subdoc type=%d tmp_dm: radios=%u op_class=%u; DM before: radios=%u op_class=%u",
++                              type, tmp_dm.get_num_radios(), tmp_dm.get_num_op_class(),
++                              m_data_model->get_num_radios(), m_data_model->get_num_op_class());
++            m_data_model->merge_radio_info_from(tmp_dm);
++            ONEWIFI_LOG_DEBUG("STA: MLO radio subdoc type=%d merged: DM radios=%u op_class=%u",
++                              type, m_data_model->get_num_radios(), m_data_model->get_num_op_class());
++        } else {
++            ONEWIFI_LOG_DEBUG("STA: MLO vap subdoc type=%d tmp_dm: bss=%u; DM before: bss=%u",
++                              type, tmp_dm.get_num_bss(), m_data_model->get_num_bss());
++            m_data_model->merge_bsta_bss_from(tmp_dm);
++            ONEWIFI_LOG_DEBUG("STA: MLO vap subdoc type=%d merged: DM bss=%u", type, m_data_model->get_num_bss());
++        }
++    } else {
++        webconfig_external_easymesh_t ext_data = {};
++        webconfig_t config = {};
++
++        if (!init_webconfig_for_decode(ext_data, config)) {
++            ONEWIFI_LOG_ERROR("STA: webconfig init failed for type=%d", type);
++            return;
++        }
++
++        webconfig_error_t rc = safe_webconfig_decode(&config, json_str, &ext_data, &type);
++        if (rc != webconfig_error_none) {
++            ONEWIFI_LOG_ERROR("STA: decode failed type=%d error=%d", type, rc);
++            return;
++        }
++    }
++
++    ONEWIFI_LOG_DEBUG("STA: decoded subdoc type=%d radios=%u bss=%u",
++                      type, m_data_model->get_num_radios(), m_data_model->get_num_bss());
++
++    if ((type == webconfig_subdoc_type_dml || is_radio_subdoc) &&
++        m_data_model->get_num_radios() > 0) {
++        update_sta_radio_info_from_data_model();
++        ONEWIFI_LOG_INFO("STA: radio info updated for subdoc type=%d", type);
++    }
++
++    bool push_scan_results = false;
++    std::shared_ptr<void> connected_msg;
++    std::shared_ptr<void> disconnected_msg;
++    std::string connected_bssid_log;
++    std::string connected_ssid_log;
++    std::string disconnected_iface_log;
++
++    em_bss_info_t bss_snap = {};
++    bool bss_found = find_bsta_bss(&bss_snap);
++    // For non-MLO: restrict Connected/Disconnected predicates to this band's radio.
++    // get_radio_mac() returns the ruid for our freq_type from the DM.
++    // For MLO: pass zero — predicates scan all affiliated entries.
++    mac_address_t bsta_ruid_filter = {};
++    if (!m_is_mld_shared_iface) {
++        std::string rm = get_radio_mac();
++        if (!rm.empty()) tlvf::mac_from_string(bsta_ruid_filter, rm);
++    }
++    bool have_scan_results = (m_data_model->get_num_scan_results() > 0);
++    uint16_t vlan_id_snap   = bss_found ? static_cast<uint16_t>(bss_snap.vlan_id) : 0;
++    sMacAddr ap_mld_snap    = get_ap_mld_mac();
++    sMacAddr bsta_mld_snap  = get_bsta_mld_mac();
++
++    // Snapshot prior connected state for logging — log outside m_state_mutex to avoid
++    // potential lock inversion if the log implementation acquires an internal lock.
++    bool was_connected;
++    {
++        std::lock_guard<std::mutex> snap(m_state_mutex);
++        was_connected = m_connected;
++    }
++    if (bss_found) {
++        ONEWIFI_LOG_INFO("STA: bSTA ssid='%s' connect_status=%d (was %d) sta_mac=%02x:%02x:%02x:%02x:%02x:%02x",
++                         bss_snap.ssid, bss_snap.connect_status ? 1 : 0, was_connected ? 1 : 0,
++                         bss_snap.sta_mac[0], bss_snap.sta_mac[1], bss_snap.sta_mac[2],
++                         bss_snap.sta_mac[3], bss_snap.sta_mac[4], bss_snap.sta_mac[5]);
++    }
++    if (m_is_mld_shared_iface &&
++        (is_mlo_subdoc || type == webconfig_subdoc_type_dml ||
++         type == webconfig_subdoc_type_mesh_backhaul_sta ||
++         type == webconfig_subdoc_type_mesh_sta)) {
++        log_bsta_bss_debug();
++    }
++
++    bool disable_for_wired = false;
++
++    {
++        std::lock_guard<std::mutex> lock(m_state_mutex);
++
++        if (m_scan_pending && have_scan_results) {
++            m_scan_pending    = false;
++            push_scan_results = true;
++        }
++
++        if (bss_found) {
++            bool now_connected    = m_data_model->any_bsta_bss_connected(bsta_ruid_filter);
++            bool any_bsta_enabled = m_data_model->any_bsta_bss_enabled(bsta_ruid_filter);
++
++            if (m_wired_backhaul) {
++                // Wired backhaul active — suppress bSTA; disable if any bSTA BSS is
++                // enabled, or if we were previously connected.
++                if (any_bsta_enabled || m_connected) {
++                    ONEWIFI_LOG_INFO("STA: on_onewifi_north_data: wired backhaul active, disconnecting bSTA (any_bsta_enabled=%d connected=%d now_connected=%d)",
++                                     any_bsta_enabled ? 1 : 0, m_connected ? 1 : 0, now_connected ? 1 : 0);
++                    disable_for_wired = true;
++                }
++            } else if (now_connected && !m_connected) {
++                char bssid_buf[20] = {};
++                snprintf(bssid_buf, sizeof(bssid_buf), "%02x:%02x:%02x:%02x:%02x:%02x",
++                         bss_snap.sta_mac[0], bss_snap.sta_mac[1], bss_snap.sta_mac[2],
++                         bss_snap.sta_mac[3], bss_snap.sta_mac[4], bss_snap.sta_mac[5]);
++                // m_active_bssid tracks the first connected bSTA's sta_mac; for MLO it is stable
++                // across subdocs because get_bsta_bss_safe always returns the same connected entry.
++                m_active_bssid = bssid_buf;
++                m_connected    = true;
++                m_connecting   = false;
++
++                auto msg_buff = ALLOC_SMART_BUFFER(sizeof(sACTION_BACKHAUL_CONNECTED_NOTIFICATION));
++                auto msg = reinterpret_cast<sACTION_BACKHAUL_CONNECTED_NOTIFICATION *>(msg_buff.get());
++                LOG_IF(!msg, FATAL) << "Memory allocation failed!";
++                memset(msg_buff.get(), 0, sizeof(sACTION_BACKHAUL_CONNECTED_NOTIFICATION));
++                msg->multi_ap_profile         = static_cast<uint8_t>(get_hal_conf().multi_ap_profile);
++                msg->multi_ap_primary_vlan_id = vlan_id_snap;
++                msg->ap_mld_mac_addr          = ap_mld_snap;
++                msg->bsta_mld_mac_addr        = bsta_mld_snap;
++                connected_msg       = msg_buff;
++                connected_bssid_log = bssid_buf;
++                connected_ssid_log  = bss_snap.ssid;
++            }
++            // Guard Disconnected to the connected→disconnected transition only.
++            // Pushing it unconditionally would spam backhaul_manager during the
++            // pre-association phase and abort in-progress connection attempts.
++            else if (!now_connected && m_connected) {
++                m_connected      = false;
++                m_connecting     = false;
++                m_active_bssid   = "";
++                m_active_channel = 0;
++                m_fired_affiliated_macs.clear();
++
++                auto msg_buff = ALLOC_SMART_BUFFER(sizeof(sACTION_BACKHAUL_DISCONNECT_REASON_NOTIFICATION));
++                auto msg = reinterpret_cast<sACTION_BACKHAUL_DISCONNECT_REASON_NOTIFICATION *>(msg_buff.get());
++                LOG_IF(!msg, FATAL) << "Memory allocation failed!";
++                memset(msg_buff.get(), 0, sizeof(sACTION_BACKHAUL_DISCONNECT_REASON_NOTIFICATION));
++                disconnected_msg       = msg_buff;
++                disconnected_iface_log = get_iface_name();
++            }
++        }
++    }
++
++    if (disable_for_wired) {
++        disconnect_backhaul_sta();
++        return;
++    }
++
++    if (bss_found && !m_wired_backhaul &&
++        !m_data_model->any_bsta_bss_enabled(bsta_ruid_filter)) {
++        ONEWIFI_LOG_INFO("STA: northbound: wireless, bSTA not enabled — triggering reconnect");
++        reconnect_backhaul_sta();
++    }
++
++    // Push events outside the lock — consumers may re-enter locked HAL methods
++    if (push_scan_results) {
++        event_queue_push(Event::ScanResults);
++        ONEWIFI_LOG_INFO("STA: scan results available, pushed ScanResults");
++    }
++    if (connected_msg) {
++        event_queue_push(Event::Connected, connected_msg);
++        ONEWIFI_LOG_INFO("STA: Pushed Connected event bssid=%s ssid='%s'",
++                         connected_bssid_log.c_str(), connected_ssid_log.c_str());
++    }
++
++    // MLO only: iterate all affiliated bSTA entries in the DM; fire Affiliated_Link_Connected
++    // once per RUID (keyed by m_fired_affiliated_macs, cleared on disconnect).
++    // Legacy per-band HALs (m_is_mld_shared_iface=false) skip this loop entirely.
++    //
++    // Pattern: build all event buffers and mutate m_fired_affiliated_macs under the lock,
++    // then push events outside the lock (same as connected_msg/disconnected_msg above) so
++    // consumers that re-enter locked HAL methods do not deadlock.
++    std::vector<std::pair<Event, std::shared_ptr<void>>> aff_events;
++    if (m_is_mld_shared_iface && !m_wired_backhaul) {
++        {
++            std::lock_guard<std::mutex> lock(m_state_mutex);
++            auto bsta_snaps = m_data_model->snapshot_active_bsta_bss();
++
++            // current_connected_ruids includes any enabled bSTA entry (enabled=true),
++            // not just fully-connected ones. A band in mid-reassociation (enabled=true,
++            // connect_status=false) must stay in the set so the removal loop doesn't fire a
++            // spurious zero-mac Affiliated_Link_Connected while the band is still active.
++            std::unordered_set<std::string> current_connected_ruids;
++            for (const auto &snap : bsta_snaps) {
++                sMacAddr ruid{};
++                memcpy(ruid.oct, snap.ruid_mac, sizeof(ruid.oct));
++                sMacAddr affiliated_mac{};
++                memcpy(affiliated_mac.oct, snap.sta_mac, sizeof(affiliated_mac.oct));
++
++                ONEWIFI_LOG_DEBUG("STA: MLO aff connect=%d ruid=%s affiliated_mac=%s",
++                                  snap.connect_status ? 1 : 0,
++                                  tlvf::mac_to_string(ruid).c_str(),
++                                  tlvf::mac_to_string(affiliated_mac).c_str());
++
++                if (ruid == beerocks::net::network_utils::ZERO_MAC ||
++                    affiliated_mac == beerocks::net::network_utils::ZERO_MAC)
++                    continue;
++
++                std::string key = tlvf::mac_to_string(ruid);
++                current_connected_ruids.insert(key);
++
++                if (snap.connect_status == false)
++                    continue;
++
++                if (m_fired_affiliated_macs.count(key))
++                    continue;
++                m_fired_affiliated_macs.insert(key);
++
++                // Re-push Connected when a new affiliated link fires on an already-connected
++                // MLO iface so backhaul_manager re-applies VLAN policy for the new band.
++                // Skip if Connected was already scheduled this turn (first-connect): the main
++                // path just set m_connected=true and queued connected_msg; the affiliated loop
++                // would otherwise double-push on that same subdoc.
++                if (m_connected && !connected_msg) {
++                    auto rc_buff = ALLOC_SMART_BUFFER(sizeof(sACTION_BACKHAUL_CONNECTED_NOTIFICATION));
++                    auto *rc_msg = reinterpret_cast<sACTION_BACKHAUL_CONNECTED_NOTIFICATION *>(rc_buff.get());
++                    LOG_IF(!rc_msg, FATAL) << "Memory allocation failed!";
++                    memset(rc_buff.get(), 0, sizeof(sACTION_BACKHAUL_CONNECTED_NOTIFICATION));
++                    rc_msg->multi_ap_profile         = static_cast<uint8_t>(get_hal_conf().multi_ap_profile);
++                    rc_msg->multi_ap_primary_vlan_id = vlan_id_snap;
++                    rc_msg->ap_mld_mac_addr          = ap_mld_snap;
++                    rc_msg->bsta_mld_mac_addr        = bsta_mld_snap;
++                    ONEWIFI_LOG_INFO("STA: MLO new affiliated ruid=%s — re-pushing Connected for VLAN re-apply",
++                                     key.c_str());
++                    aff_events.emplace_back(Event::Connected, rc_buff);
++                }
++
++                auto aff_buff =
++                    ALLOC_SMART_BUFFER(sizeof(sACTION_BACKHAUL_UPDATE_MLD_MAC_NOTIFICATION));
++                auto *aff_msg = reinterpret_cast<sACTION_BACKHAUL_UPDATE_MLD_MAC_NOTIFICATION *>(
++                    aff_buff.get());
++                LOG_IF(!aff_msg, FATAL) << "Memory allocation failed!";
++                memset(aff_buff.get(), 0, sizeof(sACTION_BACKHAUL_UPDATE_MLD_MAC_NOTIFICATION));
++                aff_msg->bsta_mld_mac_address   = bsta_mld_snap;
++                aff_msg->affiliated_mac_address = affiliated_mac;
++                aff_msg->ruid                   = ruid;
++
++                ONEWIFI_LOG_INFO("STA: Pushing Affiliated_Link_Connected ruid=%s affiliated_mac=%s",
++                                 key.c_str(), tlvf::mac_to_string(affiliated_mac).c_str());
++                aff_events.emplace_back(Event::Affiliated_Link_Connected, aff_buff);
++            }
++
++            for (auto it = m_fired_affiliated_macs.begin(); it != m_fired_affiliated_macs.end(); ) {
++                if (current_connected_ruids.count(*it)) {
++                    ++it;
++                    continue;
++                }
++                auto rem_buff =
++                    ALLOC_SMART_BUFFER(sizeof(sACTION_BACKHAUL_UPDATE_MLD_MAC_NOTIFICATION));
++                auto *rem_msg = reinterpret_cast<sACTION_BACKHAUL_UPDATE_MLD_MAC_NOTIFICATION *>(
++                    rem_buff.get());
++                LOG_IF(!rem_msg, FATAL) << "Memory allocation failed!";
++                memset(rem_buff.get(), 0, sizeof(sACTION_BACKHAUL_UPDATE_MLD_MAC_NOTIFICATION));
++                rem_msg->ruid = tlvf::mac_from_string(*it);
++                ONEWIFI_LOG_INFO("STA: Affiliated_Link_Connected (removal) ruid=%s", it->c_str());
++                aff_events.emplace_back(Event::Affiliated_Link_Connected, rem_buff);
++                it = m_fired_affiliated_macs.erase(it);
++            }
++        } // m_state_mutex released here
++
++        for (const auto &item : aff_events)
++            event_queue_push(item.first, item.second);
++    }
++    if (disconnected_msg) {
++        event_queue_push(Event::Disconnected, disconnected_msg);
++        ONEWIFI_LOG_INFO("STA: Pushed Disconnected event for iface=%s", disconnected_iface_log.c_str());
++    }
+ }
+ 
+-bool sta_wlan_hal_onewifi::connect(const std::string &ssid, const std::string &pass, WiFiSec sec,
+-                                   bool mem_only_psk, const std::string &bssid,
+-                                   ChannelFreqPair channel, bool hidden_ssid)
++// Finds the bSTA VAP in the data model for this HAL's radio band.
++// Non-MLO: filters by ruid.mac (the radio link MAC) so subdocs from other bands are excluded.
++// MLO: no ruid filter — any affiliated entry holds the shared credentials/ssid.
++bool sta_wlan_hal_onewifi::find_bsta_bss(em_bss_info_t *out)
+ {
+-    return true;
++    if (m_data_model == nullptr) {
++        ONEWIFI_LOG_ERROR("STA: find_bsta_bss: data model not ready");
++        return false;
++    }
++    if (m_is_mld_shared_iface) {
++        return m_data_model->get_bsta_bss_safe(out);
++    } else {
++        std::string radio_mac_str = get_radio_mac();
++        mac_address_t ruid_filter = {};
++        if (!radio_mac_str.empty())
++            tlvf::mac_from_string(ruid_filter, radio_mac_str);
++        return m_data_model->get_bsta_bss_safe(out, ruid_filter);
++    }
+ }
+ 
+-bool sta_wlan_hal_onewifi::disconnect()
++void sta_wlan_hal_onewifi::log_bsta_bss_debug() const
+ {
+-    return true;
++    if (!m_data_model) return;
++    auto snaps = m_data_model->snapshot_all_bsta_bss();
++    for (unsigned int i = 0; i < snaps.size(); i++) {
++        const em_bss_info_t &b = snaps[i];
++        ONEWIFI_LOG_DEBUG("STA: MLO bSTA[%u] ssid='%s' enabled=%d connect=%d bssid=%02x:%02x:%02x:%02x:%02x:%02x sta_mac=%02x:%02x:%02x:%02x:%02x:%02x",
++                          i, b.ssid, b.enabled ? 1 : 0, b.connect_status ? 1 : 0,
++                          b.bssid.mac[0], b.bssid.mac[1], b.bssid.mac[2],
++                          b.bssid.mac[3], b.bssid.mac[4], b.bssid.mac[5],
++                          b.sta_mac[0], b.sta_mac[1], b.sta_mac[2],
++                          b.sta_mac[3], b.sta_mac[4], b.sta_mac[5]);
++    }
+ }
+ 
+-bool sta_wlan_hal_onewifi::roam(const sMacAddr &bssid, ChannelFreqPair channel)
++static wifi_security_modes_t akm_strings_to_wifi_security_mode(
++    const em_short_string_t akms[], unsigned int count)
+ {
+-    return true;
++    std::set<std::string> s;
++    for (unsigned int i = 0; i < count; i++) {
++        if (akms[i][0] != '\0') s.insert(akms[i]);
++    }
++
++    bool has_wpa_psk  = s.count("wpa-psk");
++    bool has_wpa2_psk = s.count("wpa2-psk");
++    bool has_sae      = s.count("sae");
++    bool has_rsno     = s.count("rsno");
++    bool has_wpa_eap  = s.count("wpa-eap");
++    bool has_wpa2_eap = s.count("wpa2-eap");
++    bool has_enhanced = s.count("enhanced-open");
++
++    if (has_wpa2_psk && has_sae && has_rsno) return wifi_security_mode_wpa3_compatibility;
++    if (has_wpa2_psk && has_sae)             return wifi_security_mode_wpa3_transition;
++    if (has_wpa_psk  && has_wpa2_psk)        return wifi_security_mode_wpa_wpa2_personal;
++    if (has_wpa_eap  && has_wpa2_eap)        return wifi_security_mode_wpa_wpa2_enterprise;
++
++    if (has_sae)       return wifi_security_mode_wpa3_personal;
++    if (has_wpa2_psk)  return wifi_security_mode_wpa2_personal;
++    if (has_wpa_psk)   return wifi_security_mode_wpa_personal;
++    if (has_wpa2_eap)  return wifi_security_mode_wpa2_enterprise;
++    if (has_wpa_eap)   return wifi_security_mode_wpa_enterprise;
++    if (has_enhanced)  return wifi_security_mode_enhanced_open;
++
++    return wifi_security_mode_wpa3_transition;
+ }
+ 
+-bool sta_wlan_hal_onewifi::get_4addr_mode()
++bool sta_wlan_hal_onewifi::apply_bsta_config(const em_bss_info_t &bss_dm, bool enable)
+ {
++    if (m_data_model == nullptr) {
++        ONEWIFI_LOG_ERROR("STA: apply_bsta_config: data model not ready");
++        return false;
++    }
++    unsigned int sec_mode = akm_strings_to_wifi_security_mode(bss_dm.fronthaul_akm,
++                                                               bss_dm.num_fronthaul_akms);
++    ONEWIFI_LOG_INFO("STA: apply_bsta_config: ssid='%s' enable=%d num_fronthaul_akms=%u sec_mode=%u",
++                     bss_dm.ssid, enable ? 1 : 0, bss_dm.num_fronthaul_akms, sec_mode);
++
++    m2ctrl_radioconfig radio_cfg;
++    memset(&radio_cfg, 0, sizeof(radio_cfg));
++    radio_cfg.noofbssconfig = 1;
++    radio_cfg.haultype[0]   = em_haul_type_backhaul;
++    radio_cfg.authtype[0]   = sec_mode;
++    radio_cfg.enable[0]     = enable;
++    beerocks::string_utils::copy_string(radio_cfg.ssid[0],     bss_dm.ssid,                    sizeof(radio_cfg.ssid[0]));
++    beerocks::string_utils::copy_string(radio_cfg.password[0], bss_dm.mesh_sta_passphrase,      sizeof(radio_cfg.password[0]));
++
++    wifi_bus_desc_t *desc = get_bus_descriptor();
++    if (!desc || !desc->bus_set_string_fn) {
++        ONEWIFI_LOG_ERROR("STA: apply_bsta_config: bus descriptor invalid");
++        return false;
++    }
++
++    webconfig_external_easymesh_t ext_data;
++    webconfig_t config;
++    memset(&ext_data, 0, sizeof(ext_data));
++    memset(&config,   0, sizeof(config));
++
++    webconfig_proto_easymesh_init(&ext_data,
++                                  m_data_model.get(),
++                                  &radio_cfg,
++                                  nullptr,
++                                  onewifi_data_model_t::get_num_radios,
++                                  onewifi_data_model_t::set_num_radios,
++                                  onewifi_data_model_t::get_num_op_class,
++                                  onewifi_data_model_t::set_num_op_class,
++                                  onewifi_data_model_t::get_num_bss,
++                                  onewifi_data_model_t::set_num_bss,
++                                  onewifi_data_model_t::get_device_info,
++                                  onewifi_data_model_t::get_network_info,
++                                  onewifi_data_model_t::get_radio_info,
++                                  onewifi_data_model_t::get_ieee_1905_security_info,
++                                  onewifi_data_model_t::get_bss_info,
++                                  onewifi_data_model_t::get_op_class_info,
++                                  onewifi_data_model_t::get_first_sta_info,
++                                  onewifi_data_model_t::get_next_sta_info,
++                                  onewifi_data_model_t::get_sta_info,
++                                  onewifi_data_model_t::put_sta_info,
++                                  onewifi_data_model_t::get_bss_info_with_mac,
++                                  onewifi_data_model_t::put_scan_results,
++                                  onewifi_data_model_t::update_ap_mld_info,
++                                  onewifi_data_model_t::update_bsta_mld_info,
++                                  onewifi_data_model_t::update_assoc_sta_mld_info,
++                                  onewifi_data_model_t::get_ap_mld_frm_haul_type,
++                                  onewifi_data_model_t::get_radio_cap_info);
++
++    config.initializer = webconfig_initializer_onewifi;
++    config.apply_data  = webconfig_dummy_apply;
++
++    if (webconfig_init(&config) != webconfig_error_none) {
++        ONEWIFI_LOG_ERROR("STA: apply_bsta_config: webconfig_init failed");
++        return false;
++    }
++
++    std::string json_owned;
++    if (!safe_webconfig_encode(&config, &ext_data, webconfig_subdoc_type_mesh_backhaul_sta,
++                               json_owned)) {
++        ONEWIFI_LOG_ERROR("STA: apply_bsta_config: encode failed");
++        return false;
++    }
++    ONEWIFI_LOG_DEBUG("STA: apply_bsta_config: JSON=%s", json_owned.c_str());
++
++    int res = desc->bus_set_string_fn(m_bus_hdl_ptr, WIFI_WEBCONFIG_DOC_DATA_SOUTH, json_owned.c_str());
++    if (res != 0) {
++        ONEWIFI_LOG_ERROR("STA: apply_bsta_config: bus_set_string_fn failed (%d)", res);
++        return false;
++    }
++
++    ONEWIFI_LOG_INFO("STA: apply_bsta_config: sent mesh_backhaul_sta subdoc to OneWifi");
+     return true;
+ }
+ 
+-bool sta_wlan_hal_onewifi::set_4addr_mode(bool enable)
++bool sta_wlan_hal_onewifi::disable_bsta()
+ {
+-    return true;
++    if (!m_wired_backhaul) {
++        ONEWIFI_LOG_INFO("STA: disable_bsta: skipped — not in wired backhaul mode");
++        return true;
++    }
++    ONEWIFI_LOG_INFO("STA: disable_bsta: iface=%s", get_iface_name().c_str());
++    em_bss_info_t bss_dm = {};
++    if (!find_bsta_bss(&bss_dm)) {
++        ONEWIFI_LOG_INFO("STA: disable_bsta: DM BSS not found, nothing to disable");
++        return true;
++    }
++    return apply_bsta_config(bss_dm, false);
+ }
+ 
+-bool sta_wlan_hal_onewifi::set_3addr_mcast(bool enable)
++bool sta_wlan_hal_onewifi::add_new_network(son::wireless_utils::sBssInfoConf bSta_conf)
+ {
++    (void)bSta_conf;
++    // OneWifi has no "add network" concept — credentials are provisioned via DM (northbound
++    // mesh_backhaul_sta subdoc) and connection is initiated by reconnect_backhaul_sta().
+     return true;
+ }
+ 
+-bool sta_wlan_hal_onewifi::unassoc_rssi_measurement(const std::string &mac, int chan,
+-                                                    beerocks::eWiFiBandwidth bw,
+-                                                    int vht_center_frequency, int delay,
+-                                                    int window_size)
++bool sta_wlan_hal_onewifi::disconnect_backhaul_sta()
+ {
++    if (!m_wired_backhaul) {
++        ONEWIFI_LOG_INFO("STA: disconnect_backhaul_sta: skipped — not in wired backhaul mode");
++        return true;
++    }
++
++    disable_bsta();
++
++    std::lock_guard<std::mutex> lock(m_state_mutex);
++    ONEWIFI_LOG_INFO("STA: disconnect_backhaul_sta: iface=%s connected=%d connecting=%d",
++                     get_iface_name().c_str(), m_connected ? 1 : 0, m_connecting ? 1 : 0);
++    m_connected      = false;
++    m_connecting     = false;
++    m_active_bssid   = "";
++    m_active_channel = 0;
++    m_fired_affiliated_macs.clear();
+     return true;
+ }
+ 
++void sta_wlan_hal_onewifi::set_wired_backhaul(bool wired)
++{
++    ONEWIFI_LOG_INFO("STA: set_wired_backhaul: iface=%s wired=%d",
++                     get_iface_name().c_str(), wired ? 1 : 0);
++    {
++        std::lock_guard<std::mutex> lock(m_state_mutex);
++        if (m_wired_backhaul == wired) {
++            return;
++        }
++        m_wired_backhaul = wired;
++    }
++}
++
++bool sta_wlan_hal_onewifi::reconnect_backhaul_sta()
++{
++    {
++        std::lock_guard<std::mutex> lock(m_state_mutex);
++        if (m_wired_backhaul) {
++            ONEWIFI_LOG_INFO("STA: reconnect_backhaul_sta: iface=%s wired backhaul active, skipping",
++                             get_iface_name().c_str());
++            return true;
++        }
++        m_connecting           = true;
++        m_connecting_timestamp = std::chrono::steady_clock::now();
++    }
++
++    em_bss_info_t bss_snap = {};
++    bool found = find_bsta_bss(&bss_snap);
++
++    if (!found || bss_snap.ssid[0] == '\0') {
++        ONEWIFI_LOG_WARN("STA: reconnect_backhaul_sta: no credentials in DM");
++        return false;
++    }
++
++    if (m_data_model->all_bsta_bss_enabled_safe()) {
++        ONEWIFI_LOG_INFO("STA: reconnect_backhaul_sta: iface=%s all bSTA BSS already enabled, skipping",
++                         get_iface_name().c_str());
++        return true;
++    }
++
++    ONEWIFI_LOG_INFO("STA: reconnect_backhaul_sta: iface=%s dm_ssid='%s' pass_len=%zu",
++                     get_iface_name().c_str(), bss_snap.ssid,
++                     strlen(bss_snap.mesh_sta_passphrase));
++
++    return apply_bsta_config(bss_snap, true);
++}
++
++bool sta_wlan_hal_onewifi::enable_disable_ep(bool enable)
++{
++    em_bss_info_t bss_snap = {};
++    bool found = find_bsta_bss(&bss_snap);
++    // For MLO there is one bSTA BSS per affiliated band; all_bsta_bss_enabled_safe() returns
++    // true only when every entry is enabled — a partial enable is treated as not-enabled so
++    // we still send the config to bring remaining bands up.
++    bool currently_enabled = found && m_data_model->all_bsta_bss_enabled_safe();
++    if (enable == currently_enabled) {
++        ONEWIFI_LOG_INFO("STA: enable_disable_ep: iface=%s already %s in DM, skipping",
++                         get_iface_name().c_str(), enable ? "enabled" : "disabled");
++        return true;
++    }
++
++    ONEWIFI_LOG_INFO("STA: enable_disable_ep: iface=%s enable=%d",
++                     get_iface_name().c_str(), enable ? 1 : 0);
++
++    if (enable) {
++        if (!found || bss_snap.ssid[0] == '\0') {
++            ONEWIFI_LOG_WARN("STA: enable_disable_ep: no credentials in DM");
++            return true;
++        }
++        ONEWIFI_LOG_INFO("STA: enable_disable_ep: iface=%s dm_ssid='%s' pass_len=%zu",
++                         get_iface_name().c_str(), bss_snap.ssid,
++                         strlen(bss_snap.mesh_sta_passphrase));
++        return apply_bsta_config(bss_snap, true);
++    } else {
++        disable_bsta();
++        return true;
++    }
++}
++
+ bool sta_wlan_hal_onewifi::is_connected()
++{
++    std::lock_guard<std::mutex> lock(m_state_mutex);
++    return m_connected;
++}
++bool sta_wlan_hal_onewifi::is_disconnected()
++{
++    std::lock_guard<std::mutex> lock(m_state_mutex);
++    if (m_connecting) {
++        auto elapsed_s = std::chrono::duration_cast<std::chrono::seconds>(
++            std::chrono::steady_clock::now() - m_connecting_timestamp).count();
++        if (elapsed_s >= CONNECT_TIMEOUT_SECONDS) {
++            ONEWIFI_LOG_WARN("STA: connect timed out on %s after %lds, retrying",
++                             get_iface_name().c_str(), (long)elapsed_s);
++            m_connecting = false;
++        }
++    }
++    return !m_connected && !m_connecting;
++}
++bool sta_wlan_hal_onewifi::is_connecting()
++{
++    std::lock_guard<std::mutex> lock(m_state_mutex);
++    return m_connecting;
++}
++
++bool sta_wlan_hal_onewifi::pin_bssid(const sMacAddr &bssid)
+ {
+     return true;
+ }
+ 
+-int sta_wlan_hal_onewifi::get_channel()
++bool sta_wlan_hal_onewifi::unpin_bssid()
+ {
+-    return 0;
++    return true;
+ }
+ 
+ bool sta_wlan_hal_onewifi::update_status()
+ {
++    if (!m_data_model) return true;
++
++    em_bss_info_t bss_snap = {};
++    bool found = find_bsta_bss(&bss_snap);
++    mac_address_t ruid_filter = {};
++    if (!m_is_mld_shared_iface) {
++        std::string rm = get_radio_mac();
++        if (!rm.empty()) tlvf::mac_from_string(ruid_filter, rm);
++    }
++    bool connected = found && m_data_model->any_bsta_bss_connected(ruid_filter);
++
++    std::lock_guard<std::mutex> lock(m_state_mutex);
++    m_connected = connected;
++    if (connected) {
++        char bssid_buf[20] = {};
++        snprintf(bssid_buf, sizeof(bssid_buf), "%02x:%02x:%02x:%02x:%02x:%02x",
++                 bss_snap.sta_mac[0], bss_snap.sta_mac[1], bss_snap.sta_mac[2],
++                 bss_snap.sta_mac[3], bss_snap.sta_mac[4], bss_snap.sta_mac[5]);
++        m_active_bssid = bssid_buf;
++    }
+     return true;
+ }
+ 
++int sta_wlan_hal_onewifi::get_channel()
++{
++    std::lock_guard<std::mutex> lock(m_state_mutex);
++    return int(m_active_channel);
++}
+ std::string sta_wlan_hal_onewifi::get_ssid()
+ {
+-    return "";
++    em_bss_info_t bss_snap = {};
++    return find_bsta_bss(&bss_snap) ? std::string(bss_snap.ssid) : std::string();
+ }
+-
+ std::string sta_wlan_hal_onewifi::get_bssid()
+ {
+-    return "";
++    std::lock_guard<std::mutex> lock(m_state_mutex);
++    return m_active_bssid;
+ }
+ 
+-bool sta_wlan_hal_onewifi::clear_non_associated_devices()
++std::string sta_wlan_hal_onewifi::get_wireless_backhaul_mac()
+ {
+-    return true;
++    std::string mac_str;
++    if (!beerocks::net::network_utils::linux_iface_get_mac(get_iface_name(), mac_str)) {
++        ONEWIFI_LOG_ERROR("STA: get_wireless_backhaul_mac: failed for iface %s",
++                          get_iface_name().c_str());
++    }
++    return mac_str;
+ }
+ 
+-std::string sta_wlan_hal_onewifi::get_wireless_backhaul_mac()
++uint16_t sta_wlan_hal_onewifi::get_multi_ap_primary_vlan_id()
+ {
+-    return "";
++    if (!m_data_model) return 0;
++    em_bss_info_t bss_snap = {};
++    if (find_bsta_bss(&bss_snap))
++        return static_cast<uint16_t>(bss_snap.vlan_id);
++    return 0;
+ }
+ 
+-bool sta_wlan_hal_onewifi::enable_disable_ep(bool enable)
++sMacAddr sta_wlan_hal_onewifi::get_bsta_mld_mac()
+ {
++    if (m_data_model == nullptr) {
++        ONEWIFI_LOG_ERROR("STA: get_bsta_mld_mac: data model not ready");
++        return beerocks::net::network_utils::ZERO_MAC;
++    }
++    mac_address_t mld_mac = {};
++    m_data_model->get_bsta_mld_mac_safe(mld_mac);
++    mac_address_t zero_mac = {};
++    if (memcmp(mld_mac, zero_mac, sizeof(mld_mac)) != 0) {
++        sMacAddr result = {};
++        memcpy(result.oct, mld_mac, sizeof(result.oct));
++        return result;
++    }
++    std::string mac_str;
++    if (!beerocks::net::network_utils::linux_iface_get_mac(m_radio_info.iface_name, mac_str)) {
++        ONEWIFI_LOG_ERROR("STA: get_bsta_mld_mac: failed to get MAC for %s",
++                          m_radio_info.iface_name.c_str());
++        return beerocks::net::network_utils::ZERO_MAC;
++    }
++    return tlvf::mac_from_string(mac_str);
++}
++
++sMacAddr sta_wlan_hal_onewifi::get_ap_mld_mac()
++{
++    if (m_data_model == nullptr) {
++        ONEWIFI_LOG_ERROR("STA: get_ap_mld_mac: data model not ready");
++        return beerocks::net::network_utils::ZERO_MAC;
++    }
++    mac_address_t mld_mac = {};
++    m_data_model->get_ap_mld_mac_safe(mld_mac);
++    mac_address_t zero_mac = {};
++    if (memcmp(mld_mac, zero_mac, sizeof(mld_mac)) == 0)
++        return beerocks::net::network_utils::ZERO_MAC;
++    sMacAddr result = {};
++    memcpy(result.oct, mld_mac, sizeof(result.oct));
++    return result;
++}
++
++bool sta_wlan_hal_onewifi::connect(const std::string &ssid, const std::string &pass, WiFiSec sec,
++                                   bool mem_only_psk, const std::string &bssid,
++                                   ChannelFreqPair channel, bool hidden_ssid)
++{
++    (void)ssid;
++    (void)pass;
++    (void)sec;
++    (void)mem_only_psk;
++    (void)hidden_ssid;
++    (void)bssid;
++
++    em_bss_info_t bss_dm = {};
++    if (!find_bsta_bss(&bss_dm)) {
++        ONEWIFI_LOG_ERROR("STA: connect: iface=%s DM BSS not found", get_iface_name().c_str());
++        return false;
++    }
++
++    char bssid_buf[20] = {};
++    snprintf(bssid_buf, sizeof(bssid_buf), "%02x:%02x:%02x:%02x:%02x:%02x",
++             bss_dm.bssid.mac[0], bss_dm.bssid.mac[1], bss_dm.bssid.mac[2],
++             bss_dm.bssid.mac[3], bss_dm.bssid.mac[4], bss_dm.bssid.mac[5]);
++
++    ONEWIFI_LOG_INFO("STA: connect: iface=%s dm_ssid='%s' dm_bssid=%s channel=%d dm_num_akms=%u",
++                     get_iface_name().c_str(), bss_dm.ssid, bssid_buf,
++                     int(channel.first), bss_dm.num_fronthaul_akms);
++
++    {
++        std::lock_guard<std::mutex> lock(m_state_mutex);
++        m_active_bssid         = bssid_buf;
++        m_active_channel       = channel.first;
++        m_connecting           = true;
++        m_connecting_timestamp = std::chrono::steady_clock::now();
++    }
++
++    if (m_data_model->all_bsta_bss_enabled_safe()) {
++        ONEWIFI_LOG_INFO("STA: connect: iface=%s bSTA BSS already enabled in DM, skipping subdoc",
++                         get_iface_name().c_str());
++        return true;
++    }
++
++    return apply_bsta_config(bss_dm, true);
++}
++
++bool sta_wlan_hal_onewifi::disconnect()
++{
++    disable_bsta();
++
++    std::lock_guard<std::mutex> lock(m_state_mutex);
++    ONEWIFI_LOG_INFO("STA: disconnect: iface=%s connected=%d", get_iface_name().c_str(),
++                     m_connected ? 1 : 0);
++    m_connected      = false;
++    m_active_bssid   = "";
++    m_active_channel = 0;
++    m_fired_affiliated_macs.clear();
+     return true;
+ }
++bool sta_wlan_hal_onewifi::reassociate()
++{
++    bool connected;
++    std::string active_bssid;
++    {
++        std::lock_guard<std::mutex> lock(m_state_mutex);
++        connected    = m_connected;
++        active_bssid = m_active_bssid;
++    }
++    if (connected && !active_bssid.empty()) {
++        ONEWIFI_LOG_INFO("STA: reassociate: already connected, re-firing Connected event");
++        auto msg_buff = ALLOC_SMART_BUFFER(sizeof(sACTION_BACKHAUL_CONNECTED_NOTIFICATION));
++        auto msg = reinterpret_cast<sACTION_BACKHAUL_CONNECTED_NOTIFICATION *>(msg_buff.get());
++        LOG_IF(!msg, FATAL) << "Memory allocation failed!";
++        memset(msg_buff.get(), 0, sizeof(sACTION_BACKHAUL_CONNECTED_NOTIFICATION));
++        msg->multi_ap_profile         = static_cast<uint8_t>(get_hal_conf().multi_ap_profile);
++        msg->multi_ap_primary_vlan_id = get_multi_ap_primary_vlan_id();
++        msg->ap_mld_mac_addr          = get_ap_mld_mac();
++        msg->bsta_mld_mac_addr        = get_bsta_mld_mac();
++        event_queue_push(Event::Connected, msg_buff);
++        return true;
++    }
++    return reconnect_backhaul_sta();
++}
+ 
+-bool sta_wlan_hal_onewifi::disconnect_backhaul_sta()
++bool sta_wlan_hal_onewifi::roam(const sMacAddr &bssid, ChannelFreqPair channel)
+ {
++    ONEWIFI_LOG_INFO("STA: roam: bssid=%s channel=%d",
++                     tlvf::mac_to_string(bssid).c_str(), int(channel.first));
++
++    {
++        std::lock_guard<std::mutex> lock(m_state_mutex);
++        if (m_connected == false) {
++            ONEWIFI_LOG_ERROR("STA: roam: not connected");
++            return false;
++        }
++        m_active_bssid   = tlvf::mac_to_string(bssid);
++        m_active_channel = channel.first;
++    }
++
++    em_bss_info_t bss_snap = {};
++    if (find_bsta_bss(&bss_snap) && bss_snap.ssid[0]) {
++        ONEWIFI_LOG_INFO("STA: roam: iface=%s target_bssid=%s channel=%d dm_ssid='%s' pass_len=%zu",
++                         get_iface_name().c_str(), tlvf::mac_to_string(bssid).c_str(),
++                         int(channel.first), bss_snap.ssid,
++                         strlen(bss_snap.mesh_sta_passphrase));
++        return apply_bsta_config(bss_snap, true);
++    }
++    ONEWIFI_LOG_ERROR("STA: roam: no credentials in DM");
++    return false;
++}
++
++bool sta_wlan_hal_onewifi::start_wps_pbc()
++{
++    ONEWIFI_LOG_INFO("STA: start_wps_pbc: not implemented for OneWifi platform");
+     return true;
+ }
+ 
+-bool sta_wlan_hal_onewifi::reconnect_backhaul_sta()
++bool sta_wlan_hal_onewifi::initiate_scan()
+ {
++    ONEWIFI_LOG_INFO("STA: initiate_scan: iface=%s", get_iface_name().c_str());
++
++    if (!m_data_model) {
++        ONEWIFI_LOG_ERROR("STA: initiate_scan: data model not ready");
++        return false;
++    }
++
++    // Trigger a bSTA-specific scan via WIFI_EC_SEND_TRIG_STA_SCAN (OneWifi STA scan path).
++    // Falls back to cached results on bus failure.
++    std::string radio_mac_str = get_radio_mac();
++    mac_address_t ruid = {};
++    if (!radio_mac_str.empty()) {
++        tlvf::mac_from_string(ruid, radio_mac_str);
++    }
++
++    channel_scan_request_t scan_req;
++    memset(&scan_req, 0, sizeof(channel_scan_request_t));
++    scan_req.perform_fresh_scan   = true;
++    scan_req.num_radios           = 1;
++    memcpy(scan_req.ruid, ruid, sizeof(mac_address_t));
++    scan_req.num_operating_classes = 0; // full scan on all channels
++
++    raw_data_t scan_data = {};
++    scan_data.data_type      = bus_data_type_bytes;
++    scan_data.raw_data.bytes = &scan_req;
++    scan_data.raw_data_len   = sizeof(channel_scan_request_t);
++
++    wifi_bus_desc_t *scan_desc = get_bus_descriptor();
++    if (!scan_desc || !scan_desc->bus_set_fn) {
++        ONEWIFI_LOG_ERROR("STA: initiate_scan: bus descriptor invalid");
++        return false;
++    }
++    bus_error_t scan_rc = scan_desc->bus_set_fn(m_bus_hdl_ptr, WIFI_EC_SEND_TRIG_STA_SCAN, &scan_data);
++    if (scan_rc == bus_error_success) {
++        ONEWIFI_LOG_INFO("STA: initiate_scan: sent STA scan request for ruid=%s",
++                         radio_mac_str.c_str());
++        {
++            std::lock_guard<std::mutex> lock(m_state_mutex);
++            m_scan_pending = true;
++        }
++        return true;
++    }
++    ONEWIFI_LOG_WARN("STA: initiate_scan: STA scan request failed (rc=%d), using cached results",
++                     static_cast<int>(scan_rc));
++
++    std::vector<sScanResult> cached_results;
++    em_bss_info_t bss_snap = {};
++    std::string dm_ssid = find_bsta_bss(&bss_snap) ? std::string(bss_snap.ssid) : std::string();
++    get_scan_results(dm_ssid, cached_results);
++    {
++        std::lock_guard<std::mutex> lock(m_state_mutex);
++        m_scan_pending = false;
++    }
++    if (cached_results.empty()) {
++        ONEWIFI_LOG_WARN("STA: initiate_scan: bus failed and no cached results, not pushing event");
++        return false;
++    }
++    event_queue_push(Event::ScanResults);
++    ONEWIFI_LOG_INFO("STA: initiate_scan: %zu cached scan results (db_ssid='%s'), pushed ScanResults",
++                     cached_results.size(), dm_ssid.c_str());
+     return true;
+ }
+ 
+-bool sta_wlan_hal_onewifi::pin_bssid(const sMacAddr &bssid)
++bool sta_wlan_hal_onewifi::scan_bss(const sMacAddr &bssid, uint8_t channel,
++                                    beerocks::eFreqType freq_type)
+ {
++    ONEWIFI_LOG_DEBUG("STA: scan_bss: bssid=%s channel=%d",
++                      tlvf::mac_to_string(bssid).c_str(), int(channel));
+     return true;
+ }
+ 
+-bool sta_wlan_hal_onewifi::unpin_bssid()
++int sta_wlan_hal_onewifi::get_scan_results(const std::string &ssid,
++                                           std::vector<sScanResult> &list, bool parse_vsie)
++{
++    list.clear();
++    if (!m_data_model) return 0;
++
++    // Use the SSID stored in the DM for all filtering — the caller may pass a stale or
++    // generic SSID ('MultiAp_Backhaul') while the DM holds the actual credential.
++    em_bss_info_t bss_snap = {};
++    std::string dm_ssid = find_bsta_bss(&bss_snap) ? std::string(bss_snap.ssid) : std::string();
++    const std::string &filter_ssid = dm_ssid.empty() ? ssid : dm_ssid;
++
++    size_t num = m_data_model->get_num_scan_results();
++    for (size_t i = 0; i < num; i++) {
++        em_scan_result_t res = {};
++        if (!m_data_model->get_scan_result(i, &res)) continue;
++
++        uint8_t ch       = res.id.channel;
++        uint8_t op_class = res.id.op_class;
++        // Derive band from global operating class using codebase-defined ranges
++        // (em_base.h: EM_MIN/MAX_OP_CLASS_24/5).
++        // 6GHz starts at class 131 (131-137 per IEEE 802.11ax), but EM_MIN_OP_CLASS_6
++        // is defined as 136 in em_base.h — use > EM_MAX_OP_CLASS_5 to cover 131-135 too.
++        // Channel number alone is insufficient — same channel numbers appear in
++        // multiple bands.
++        beerocks::eFreqType ft;
++        if (op_class >= EM_MIN_OP_CLASS_24 && op_class <= EM_MAX_OP_CLASS_24)
++            ft = beerocks::eFreqType::FREQ_24G;
++        else if (op_class >= EM_MIN_OP_CLASS_5 && op_class <= EM_MAX_OP_CLASS_5)
++            ft = beerocks::eFreqType::FREQ_5G;
++        else if (op_class > EM_MAX_OP_CLASS_5)
++            ft = beerocks::eFreqType::FREQ_6G;
++        else {
++            ONEWIFI_LOG_WARN("STA: get_scan_results: unknown op_class=%u ch=%u, skipping", op_class, ch);
++            continue;
++        }
++
++        for (unsigned short n = 0; n < res.num_neighbors; n++) {
++            const em_neighbor_t &nbr = res.neighbor[n];
++            if (!filter_ssid.empty() && strcmp(nbr.ssid, filter_ssid.c_str()) != 0) continue;
++            // Skip unpopulated entries: bssid all-zeros means no data
++            bool bssid_empty = true;
++            for (size_t b = 0; b < sizeof(nbr.bssid); b++)
++                if (reinterpret_cast<const uint8_t *>(nbr.bssid)[b]) { bssid_empty = false; break; }
++            if (bssid_empty) continue;
++            sScanResult sr = {};
++            memcpy(sr.bssid.oct, nbr.bssid, sizeof(sr.bssid.oct));
++            sr.channel   = ch;
++            sr.freq_type = ft;
++            sr.rssi      = nbr.signal_strength;
++            list.push_back(sr);
++        }
++    }
++
++    // No real scan data from OneWifi yet — synthesize a result from DM credentials so
++    // select_bssid() can proceed. OneWifi owns AP selection; we just need a non-empty list.
++    if (list.empty() && !dm_ssid.empty()) {
++        sScanResult sr = {};
++        {
++            std::lock_guard<std::mutex> lock(m_state_mutex);
++            if (!m_active_bssid.empty())
++                sr.bssid = tlvf::mac_from_string(m_active_bssid);
++            sr.channel = m_active_channel ? m_active_channel
++                                          : static_cast<uint8_t>(get_radio_info().channel);
++        }
++        sr.freq_type = get_radio_info().frequency_band;
++        sr.rssi      = static_cast<int8_t>(-60); // nominal RSSI to pass RSSI_INVALID check
++        list.push_back(sr);
++        ONEWIFI_LOG_INFO("STA: get_scan_results: no EM scan data, synthesized result for ssid='%s'",
++                         dm_ssid.c_str());
++    }
++
++    ONEWIFI_LOG_INFO("STA: get_scan_results: ssid='%s' (db='%s') returned %zu results",
++                     ssid.c_str(), dm_ssid.c_str(), list.size());
++    return static_cast<int>(list.size());
++}
++
++bool sta_wlan_hal_onewifi::get_4addr_mode()               { return true; }
++bool sta_wlan_hal_onewifi::set_4addr_mode(bool enable)    { return true; }
++bool sta_wlan_hal_onewifi::set_3addr_mcast(bool enable)   { return true; }
++
++bool sta_wlan_hal_onewifi::unassoc_rssi_measurement(const std::string &mac, int chan,
++                                                    beerocks::eWiFiBandwidth bw,
++                                                    int vht_center_frequency, int delay,
++                                                    int window_size)
+ {
+     return true;
+ }
+ 
+-bool sta_wlan_hal_onewifi::is_disconnected()
++bool sta_wlan_hal_onewifi::clear_non_associated_devices()
+ {
+-    return false;
++    return true;
+ }
+ 
+ } // namespace onewifi
+@@ -154,9 +1369,9 @@ std::shared_ptr<sta_wlan_hal>
+ sta_wlan_hal_create(const std::string &iface_name, base_wlan_hal::hal_event_cb_t callback,
+                     const bwl::hal_conf_t &hal_conf)
+ {
+-    // Need a dummy config for now
+     beerocks::bpl::BPL_WLAN_IFACE iface_config = {};
+-    return std::make_shared<onewifi::sta_wlan_hal_onewifi>(iface_name, callback, iface_config, hal_conf);
++    return std::make_shared<onewifi::sta_wlan_hal_onewifi>(iface_name, callback, iface_config,
++                                                           hal_conf);
+ }
+ 
+ } // namespace bwl
+-- 
+2.34.1
+

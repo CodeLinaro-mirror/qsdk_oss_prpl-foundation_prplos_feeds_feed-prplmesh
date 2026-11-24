@@ -1,0 +1,4204 @@
+From a69b08a8b5cc87cc77a75c8459f90e7472b16b8d Mon Sep 17 00:00:00 2001
+From: Arockiasathish S <arocs@qti.qualcomm.com>
+Date: Mon, 23 Nov 2026 10:22:01 +0530
+Subject: [PATCH] QMESH: use vap_index scan for AP/STA link metrics BSS lookup
+
+Signed-off-by: Arockiasathish S <arocs@qti.qualcomm.com>
+---
+ .../bwl/onewifi/ap_wlan_hal_onewifi.cpp       | 4078 ++++++++++++++++-
+ 1 file changed, 4007 insertions(+), 71 deletions(-)
+
+diff --git a/common/beerocks/bwl/onewifi/ap_wlan_hal_onewifi.cpp b/common/beerocks/bwl/onewifi/ap_wlan_hal_onewifi.cpp
+index 31ef31bc8..31b93fee7 100644
+--- a/common/beerocks/bwl/onewifi/ap_wlan_hal_onewifi.cpp
++++ b/common/beerocks/bwl/onewifi/ap_wlan_hal_onewifi.cpp
+@@ -2,94 +2,3169 @@
+  * SPDX-License-Identifier: ISC
+  */
+ 
++// EM_APP MUST be defined FIRST before any includes that pull in wifi_webconfig.h
++// This enables EM-specific subdoc types: webconfig_subdoc_type_beacon_report,
++// webconfig_subdoc_type_em_sta_link_metrics, etc. (inside #ifdef EM_APP in wifi_webconfig.h)
++// Also enables EM-specific fields in webconfig_subdoc_decoded_data_t and wifi_base.h types.
++#ifndef EM_APP
++#define EM_APP
++#endif
++
++#include "onewifi_log.h"
+ #include "ap_wlan_hal_onewifi.h"
++#include "em_base.h"
++#include "wifi_base.h"   /* wifi_frame_t and other vendor types */
++#include <bwl/onewifi_hal_map.h>
++#include "onewifi_data_model.h"
++
++#include <bcl/beerocks_string_utils.h>
++#if defined(BEEROCKS_RDKB)
++#include <bcl/beerocks_backport.h>
++#endif
++#include <bpl/bpl_cfg.h>
++#include <bcl/network/network_utils.h>
++#include <bcl/son/son_assoc_frame_utils.h>
++#include <bcl/son/son_wireless_utils.h>
++#include <bcl/beerocks_utils.h>
++
++#include <easylogging++.h>
++
++#include <sys/eventfd.h>
++#include <unistd.h>
++#include <cmath>
++
++#include <tlvf/AssociationRequestFrame/AssocReqFrame.h>
++#include <tlvf/wfa_map/tlvApCapability.h>
++#include <tlvf/airties/ACSChannelList.h>
++
++// OneWifi webconfig includes
++extern "C" {
++#include "wifi_webconfig.h"
++#ifndef EASY_MESH_NODE
++#define EASY_MESH_NODE
++#endif
++
++#include <wifi_base.h>
++#include "webconfig_external_proto_easymesh.h"
++#include "webconfig_external_proto.h"
++#include <cjson/cJSON.h>
++
++// Declaration for webconfig_easymesh_encode since it's not in the public headers
++webconfig_error_t webconfig_easymesh_encode(webconfig_t *config,
++                                            const webconfig_external_easymesh_t *data,
++                                            webconfig_subdoc_type_t type, char **str);
++
++// Declaration for webconfig_easymesh_decode since it's not in the public headers
++webconfig_error_t webconfig_easymesh_decode(webconfig_t *config, const char *str,
++                                            webconfig_external_easymesh_t *data,
++                                            webconfig_subdoc_type_t *type);
++}
++
++#include <bwl/mon_wlan_hal.h>
++
++#include <cerrno>
++#include <cstdio>
++#include <cstring>
++#include <cstdlib>
++#include <algorithm>
++#include <map>
++#include <sstream>
++#include <thread>
++#include <unordered_set>
++#include <vector>
++
++#include <ccsp/ieee80211.h> /* ieee80211_mgmt, WLAN_WNM_BTM_RESPONSE */
++
++// OneWifi bus constants
++#ifndef WIFI_WEBCONFIG_DOC_DATA_SOUTH
++#define WIFI_WEBCONFIG_DOC_DATA_SOUTH "Device.WiFi.WebConfig.Data.Subdoc.South"
++#endif
++
++#ifndef ONEWIFI_EM_ACS_KEEP_OUT_REQUEST
++#define ONEWIFI_EM_ACS_KEEP_OUT_REQUEST "Device.WiFi.EM.ACSKeepOutRequest"
++#endif
++
++/*
++ * This is the binary payload consumed by OneWifi's
++ * em_acs_keepout_from_bytes(). Keep the field order and types identical to
++ * em_acs_keep_out_request_t in wifi_em.c. The method is a raw-bytes bus
++ * method, so the payload must be ABI-compatible with that structure.
++ */
++struct onewifi_acs_keep_out_request {
++    BOOL enable;
++    UINT validity_period_sec;
++    UINT num_radios;
++    mac_address_t ruid;
++    UINT num_operating_classes;
++    operating_class_t operating_classes[EM_MAX_OPERATING_CLASS];
++};
++
++static webconfig_error_t webconfig_dummy_apply(webconfig_subdoc_t *doc,
++                                                                 webconfig_subdoc_data_t *data)
++{
++    (void)doc;
++    (void)data;
++    return webconfig_error_none;
++}
++
++// ============================================================================
++// Bus event callbacks - defined here in AP HAL (AP thread has large stack)
++// These are static free functions that cast ctx to base_wlan_hal_onewifi*
++// and dispatch to the appropriate virtual handler.
++// ============================================================================
++
++static bus_error_t onewifi_north_cb(char *event_name, bus_data_prop_t *prop, void *ctx)
++{
++    (void)event_name;
++    auto self = static_cast<bwl::onewifi::base_wlan_hal_onewifi *>(ctx);
++    if (!self || !prop || !prop->value.raw_data.bytes) {
++        ONEWIFI_LOG_WARN("onewifi_north_cb: null or empty data");
++        return bus_error_invalid_input;
++    }
++    const char *json_str = static_cast<const char *>(prop->value.raw_data.bytes);
++    self->on_onewifi_north_data(json_str, strlen(json_str));
++    return bus_error_success;
++}
++
++static bus_error_t sta_assoc_cb(char *event_name, bus_data_prop_t *prop, void *ctx)
++{
++    (void)event_name;
++    auto self = static_cast<bwl::onewifi::base_wlan_hal_onewifi *>(ctx);
++    if (!self || !prop || !prop->value.raw_data.bytes || prop->value.raw_data_len == 0) {
++        ONEWIFI_LOG_WARN("sta_assoc_cb: null or empty data");
++        return bus_error_invalid_input;
++    }
++    self->on_sta_assoc_data(static_cast<const char *>(prop->value.raw_data.bytes),
++                            prop->value.raw_data_len);
++    return bus_error_success;
++}
++
++
++static bus_error_t ap_metrics_cb(char *event_name, bus_data_prop_t *prop, void *ctx)
++{
++    (void)event_name;
++    auto self = static_cast<bwl::onewifi::base_wlan_hal_onewifi *>(ctx);
++    if (!self || !prop || !prop->value.raw_data.bytes || prop->value.raw_data_len == 0) {
++        ONEWIFI_LOG_WARN("ap_metrics_cb: null or empty data");
++        return bus_error_invalid_input;
++    }
++    self->on_ap_metrics_data(static_cast<const char *>(prop->value.raw_data.bytes),
++                             prop->value.raw_data_len);
++    return bus_error_success;
++}
++
++static bus_error_t channel_scan_cb(char *event_name, bus_data_prop_t *prop, void *ctx)
++{
++    (void)event_name;
++    auto self = static_cast<bwl::onewifi::base_wlan_hal_onewifi *>(ctx);
++    if (!self || !prop || !prop->value.raw_data.bytes || prop->value.raw_data_len == 0) {
++        ONEWIFI_LOG_WARN("channel_scan_cb: null or empty data");
++        return bus_error_invalid_input;
++    }
++    self->on_channel_scan_data(static_cast<const char *>(prop->value.raw_data.bytes),
++                               prop->value.raw_data_len);
++    return bus_error_success;
++}
++
++static bus_error_t beacon_report_cb(char *event_name, bus_data_prop_t *prop, void *ctx)
++{
++    (void)event_name;
++    auto self = static_cast<bwl::onewifi::base_wlan_hal_onewifi *>(ctx);
++    if (!self || !prop || !prop->value.raw_data.bytes || prop->value.raw_data_len == 0) {
++        ONEWIFI_LOG_WARN("beacon_report_cb: null or empty data");
++        return bus_error_invalid_input;
++    }
++    self->on_beacon_report_data(static_cast<const char *>(prop->value.raw_data.bytes),
++                                prop->value.raw_data_len);
++    return bus_error_success;
++}
++
++static bus_error_t sta_link_metrics_cb(char *event_name, bus_data_prop_t *prop, void *ctx)
++{
++    (void)event_name;
++    auto self = static_cast<bwl::onewifi::base_wlan_hal_onewifi *>(ctx);
++    if (!self || !prop || !prop->value.raw_data.bytes || prop->value.raw_data_len == 0) {
++        ONEWIFI_LOG_WARN("sta_link_metrics_cb: null or empty data");
++        return bus_error_invalid_input;
++    }
++    self->on_sta_link_metrics_data(static_cast<const char *>(prop->value.raw_data.bytes),
++                                   prop->value.raw_data_len);
++    return bus_error_success;
++}
++
++static bus_error_t bss_info_cb(char *event_name, bus_data_prop_t *prop, void *ctx)
++{
++    (void)event_name;
++    if (!ctx || !prop || !prop->value.raw_data.bytes) return bus_error_invalid_input;
++    ONEWIFI_LOG_DEBUG("bss_info_cb: received %u bytes", prop->value.raw_data_len);
++    return bus_error_success;
++}
++
++static bus_error_t link_report_cb(char *event_name, bus_data_prop_t *prop, void *ctx)
++{
++    (void)event_name;
++    if (!ctx || !prop || !prop->value.raw_data.bytes) return bus_error_invalid_input;
++    ONEWIFI_LOG_DEBUG("link_report_cb: received %u bytes", prop->value.raw_data_len);
++    return bus_error_success;
++}
++
++static bus_error_t csa_beacon_cb(char *event_name, bus_data_prop_t *prop, void *ctx)
++{
++    (void)event_name;
++    auto self = static_cast<bwl::onewifi::base_wlan_hal_onewifi *>(ctx);
++    if (!self || !prop || !prop->value.raw_data.bytes || prop->value.raw_data_len == 0) {
++        ONEWIFI_LOG_WARN("csa_beacon_cb: null or empty data");
++        return bus_error_invalid_input;
++    }
++    ONEWIFI_LOG_DEBUG("csa_beacon_cb: received %u bytes", prop->value.raw_data_len);
++    self->on_csa_beacon_data(static_cast<const char *>(prop->value.raw_data.bytes),
++                             prop->value.raw_data_len);
++    return bus_error_success;
++}
++
++static bus_error_t unassoc_sta_link_metrics_cb(char *event_name, bus_data_prop_t *prop,
++                                               void *ctx)
++{
++    (void)event_name;
++
++    auto self = static_cast<bwl::onewifi::ap_wlan_hal_onewifi *>(ctx);
++    if (!self || !prop || !prop->value.raw_data.bytes || prop->value.raw_data_len == 0) {
++        ONEWIFI_LOG_WARN("MON_UNASSOC: invalid NaSta response callback data");
++        return bus_error_invalid_input;
++    }
++
++    self->on_unassoc_sta_link_metrics_response(
++        static_cast<const char *>(prop->value.raw_data.bytes), prop->value.raw_data_len);
++
++    return bus_error_success;
++}
++
++namespace bwl {
++namespace onewifi {
++
++static beerocks::eFreqType em_band_to_freq_type(int band)
++{
++    switch (band) {
++    case em_freq_band_24:
++        return beerocks::eFreqType::FREQ_24G;
++    case em_freq_band_5:
++        return beerocks::eFreqType::FREQ_5G;
++    case em_freq_band_60:
++    case em_freq_band_6:
++        return beerocks::eFreqType::FREQ_6G;
++    default:
++        return beerocks::eFreqType::FREQ_UNKNOWN;
++    }
++}
++
++static bool unassoc_bands_match(beerocks::eFreqType radio_band, beerocks::eFreqType query_band)
++{
++    if (radio_band == query_band) {
++        return true;
++    }
++
++    if (query_band == beerocks::eFreqType::FREQ_5G) {
++        return radio_band == beerocks::eFreqType::FREQ_5GL ||
++               radio_band == beerocks::eFreqType::FREQ_5GH ||
++               radio_band == beerocks::eFreqType::FREQ_58G ||
++               radio_band == beerocks::eFreqType::FREQ_24G_5G;
++    }
++
++    if (query_band == beerocks::eFreqType::FREQ_24G) {
++        return radio_band == beerocks::eFreqType::FREQ_24G_5G;
++    }
++
++    if (query_band == beerocks::eFreqType::FREQ_6G) {
++        return radio_band == beerocks::eFreqType::FREQ_6G;
++    }
++
++    return false;
++}
++
++static bool parse_nasta_mac(const char *mac_str, mac_address_t mac)
++{
++    unsigned int octets[6] = {};
++
++    if (!mac_str ||
++        sscanf(mac_str, "%02x:%02x:%02x:%02x:%02x:%02x", &octets[0], &octets[1],
++               &octets[2], &octets[3], &octets[4], &octets[5]) != 6) {
++        return false;
++    }
++
++    for (size_t i = 0; i < sizeof(mac_address_t); i++) {
++        mac[i] = static_cast<unsigned char>(octets[i]);
++    }
++
++    return true;
++}
++
++static char *agent_encode_nasta_query_subdoc(
++    const std::vector<sOneWifiNastaQueryEntry> &radio_list)
++{
++    cJSON *root = cJSON_CreateObject();
++    if (!root) {
++        ONEWIFI_LOG_ERROR("MON_UNASSOC: failed to create JSON root");
++        return nullptr;
++    }
++
++    cJSON_AddStringToObject(root, "Version", "1.0");
++    cJSON_AddStringToObject(root, "SubDocName", "UnassocStaQuery");
++
++    cJSON *query_list = cJSON_AddArrayToObject(root, "UnassocStaQueryList");
++    if (!query_list) {
++        ONEWIFI_LOG_ERROR("MON_UNASSOC: failed to create UnassocStaQueryList");
++        cJSON_Delete(root);
++        return nullptr;
++    }
++
++    std::map<uint8_t, std::map<uint8_t, std::vector<std::string>>> grouped;
++
++    for (const auto &entry : radio_list) {
++        grouped[entry.operating_class][entry.channel].push_back(entry.sta_mac);
++
++        ONEWIFI_LOG_INFO("MON_UNASSOC: query STA=%s opclass=%u channel=%u",
++                         entry.sta_mac.c_str(), entry.operating_class, entry.channel);
++    }
++
++    for (const auto &op_entry : grouped) {
++        cJSON *op_obj = cJSON_CreateObject();
++        if (!op_obj) {
++            continue;
++        }
++
++        cJSON_AddNumberToObject(op_obj, "opclass", op_entry.first);
++        cJSON_AddNumberToObject(op_obj, "channels_length", op_entry.second.size());
++
++        cJSON *channels = cJSON_AddArrayToObject(op_obj, "channels");
++        if (!channels) {
++            cJSON_Delete(op_obj);
++            continue;
++        }
++
++        for (const auto &ch_entry : op_entry.second) {
++            cJSON *ch_obj = cJSON_CreateObject();
++            if (!ch_obj) {
++                continue;
++            }
++
++            cJSON_AddNumberToObject(ch_obj, "channel", ch_entry.first);
++            cJSON_AddNumberToObject(ch_obj, "sta_list_length", ch_entry.second.size());
++
++            cJSON *sta_arr = cJSON_AddArrayToObject(ch_obj, "sta_macs");
++            if (!sta_arr) {
++                cJSON_Delete(ch_obj);
++                continue;
++            }
++
++            for (const auto &sta_mac : ch_entry.second) {
++                cJSON_AddItemToArray(sta_arr, cJSON_CreateString(sta_mac.c_str()));
++            }
++
++            cJSON_AddItemToArray(channels, ch_obj);
++        }
++
++        cJSON_AddItemToArray(query_list, op_obj);
++    }
++
++    char *encoded_str = cJSON_PrintUnformatted(root);
++    cJSON_Delete(root);
++
++    if (!encoded_str) {
++        ONEWIFI_LOG_ERROR("MON_UNASSOC: failed to serialize query JSON");
++    }
++
++    return encoded_str;
++}
++
++static bool agent_decode_nasta_response_subdoc(const char *json_str, unsigned int len,
++                                               nasta_response_t &response)
++{
++    memset(&response, 0, sizeof(nasta_response_t));
++
++    cJSON *json = cJSON_ParseWithLength(json_str, len);
++    if (!json) {
++        ONEWIFI_LOG_ERROR("MON_UNASSOC: failed to parse NaSta response JSON");
++        return false;
++    }
++
++    cJSON *subdoc_name = cJSON_GetObjectItemCaseSensitive(json, "SubDocName");
++    if (!cJSON_IsString(subdoc_name) ||
++        strcmp(subdoc_name->valuestring, "UnassocStaQuery") != 0) {
++        ONEWIFI_LOG_WARN("MON_UNASSOC: unexpected NaSta response SubDocName");
++        cJSON_Delete(json);
++        return false;
++    }
++
++    cJSON *resp_obj = cJSON_GetObjectItemCaseSensitive(json, "UnassociatedSTALinkMetricsResponse");
++    if (!cJSON_IsObject(resp_obj)) {
++        ONEWIFI_LOG_ERROR("MON_UNASSOC: UnassociatedSTALinkMetricsResponse object missing");
++        cJSON_Delete(json);
++        return false;
++    }
++
++    cJSON *sta_list = cJSON_GetObjectItemCaseSensitive(resp_obj, "sta_list");
++    if (!cJSON_IsArray(sta_list)) {
++        ONEWIFI_LOG_ERROR("MON_UNASSOC: response sta_list array missing");
++        cJSON_Delete(json);
++        return false;
++    }
++
++    cJSON *num_sta_json = cJSON_GetObjectItemCaseSensitive(resp_obj, "num_sta");
++    const int reported_num_sta =
++        cJSON_IsNumber(num_sta_json) ? num_sta_json->valueint : -1;
++    const int sta_list_size = cJSON_GetArraySize(sta_list);
++    ONEWIFI_LOG_INFO("MON_UNASSOC: decoded NaSta response header num_sta=%d sta_list_entries=%d",
++                     reported_num_sta, sta_list_size);
++
++    if (sta_list_size == 0) {
++        ONEWIFI_LOG_INFO("MON_UNASSOC: NaSta response sta_list is empty");
++    }
++
++    cJSON *sta_obj = nullptr;
++    cJSON_ArrayForEach(sta_obj, sta_list) {
++        if (response.num_sta >= MAX_NASTA_RESPONSE_STAS) {
++            ONEWIFI_LOG_WARN("MON_UNASSOC: response STA list exceeds max=%d",
++                             MAX_NASTA_RESPONSE_STAS);
++            break;
++        }
++
++        cJSON *mac_json     = cJSON_GetObjectItemCaseSensitive(sta_obj, "sta_mac");
++        cJSON *channel_json = cJSON_GetObjectItemCaseSensitive(sta_obj, "channel");
++        cJSON *opclass_json = cJSON_GetObjectItemCaseSensitive(sta_obj, "op_class");
++        cJSON *rcpi_json    = cJSON_GetObjectItemCaseSensitive(sta_obj, "rcpi");
++
++        if (!cJSON_IsString(mac_json) || !cJSON_IsNumber(channel_json) ||
++            !cJSON_IsNumber(opclass_json) || !cJSON_IsNumber(rcpi_json)) {
++            ONEWIFI_LOG_WARN("MON_UNASSOC: skipping invalid NaSta response STA entry");
++            continue;
++        }
++
++        wifi_na_sta_info_t &sta_info = response.sta_list[response.num_sta];
++        if (!parse_nasta_mac(mac_json->valuestring, sta_info.sta_mac)) {
++            ONEWIFI_LOG_WARN("MON_UNASSOC: skipping invalid NaSta response MAC=%s",
++                             mac_json->valuestring);
++            continue;
++        }
++
++        sta_info.channel  = static_cast<unsigned int>(channel_json->valueint);
++        sta_info.op_class = static_cast<unsigned int>(opclass_json->valueint);
++        sta_info.rcpi     = static_cast<unsigned int>(rcpi_json->valueint);
++        response.num_sta++;
++    }
++
++    cJSON_Delete(json);
++    ONEWIFI_LOG_INFO("MON_UNASSOC: decoded NaSta response accepted_stas=%u", response.num_sta);
++    return true;
++}
++
++bus_error_t ap_wlan_hal_onewifi::btm_response_rx_cb(char *event_name, bus_data_prop_t *prop, void *ctx)
++{
++    (void)event_name;
++    auto self = static_cast<ap_wlan_hal_onewifi *>(ctx);
++    if (!self || !prop || !prop->value.raw_data.bytes ||
++        prop->value.raw_data_len <= sizeof(wifi_frame_t)) {
++        ONEWIFI_LOG_WARN("btm_response_rx_cb: null or undersized data");
++        return bus_error_invalid_input;
++    }
++
++    /* Skip wifi_frame_t metadata prefix prepended by OneWifi */
++    const uint8_t *frame_data = static_cast<const uint8_t *>(prop->value.raw_data.bytes)
++                                + sizeof(wifi_frame_t);
++    unsigned int   frame_len  = prop->value.raw_data_len
++                                - static_cast<unsigned int>(sizeof(wifi_frame_t));
++
++    /*
++     * Minimum: 24-byte 802.11 MAC header + 1-byte WNM category +
++     *          4-byte bss_tm_resp fixed fields (action + dialog_token + status_code + bss_termination_delay)
++     */
++    static constexpr unsigned int BTM_RESP_MIN_LEN = 24 + 1 + 4;
++    if (frame_len < BTM_RESP_MIN_LEN) {
++        ONEWIFI_LOG_WARN("btm_response_rx_cb: frame too short: %u", frame_len);
++        return bus_error_invalid_input;
++    }
++
++    const auto *mgmt = reinterpret_cast<const struct ieee80211_mgmt *>(frame_data);
++
++    /* Verify WNM category then BTM Response action code */
++    if (mgmt->u.action.category != WLAN_ACTION_WNM ||
++        mgmt->u.action.u.bss_tm_resp.action != WLAN_WNM_BTM_RESPONSE) {
++        return bus_error_success;   /* not our frame, ignore silently */
++    }
++
++    sACTION_APMANAGER_CLIENT_BSS_STEER_RESPONSE resp = {};
++
++    /* STA MAC is the transmitter address (sa = addr2 in 802.11 mgmt frame) */
++    memcpy(resp.params.mac.oct,          mgmt->sa,    sizeof(resp.params.mac.oct));
++    /* Source BSSID is addr3 */
++    memcpy(resp.params.source_bssid.oct, mgmt->bssid, sizeof(resp.params.source_bssid.oct));
++    resp.params.status_code = mgmt->u.action.u.bss_tm_resp.status_code;
++
++    /* Target BSSID optionally follows in the variable field when status_code == 0 (accept) */
++    if (mgmt->u.action.u.bss_tm_resp.status_code == 0 &&
++        frame_len >= BTM_RESP_MIN_LEN + 6) {
++        memcpy(resp.params.target_bssid.oct,
++               mgmt->u.action.u.bss_tm_resp.variable, 6);
++    }
++
++    ONEWIFI_LOG_INFO("btm_response_rx_cb: sta=%02x:%02x:%02x:%02x:%02x:%02x "
++                     "status=%u src=%02x:%02x:%02x:%02x:%02x:%02x "
++                     "target=%02x:%02x:%02x:%02x:%02x:%02x",
++                     resp.params.mac.oct[0], resp.params.mac.oct[1],
++                     resp.params.mac.oct[2], resp.params.mac.oct[3],
++                     resp.params.mac.oct[4], resp.params.mac.oct[5],
++                     resp.params.status_code,
++                     resp.params.source_bssid.oct[0], resp.params.source_bssid.oct[1],
++                     resp.params.source_bssid.oct[2], resp.params.source_bssid.oct[3],
++                     resp.params.source_bssid.oct[4], resp.params.source_bssid.oct[5],
++                     resp.params.target_bssid.oct[0], resp.params.target_bssid.oct[1],
++                     resp.params.target_bssid.oct[2], resp.params.target_bssid.oct[3],
++                     resp.params.target_bssid.oct[4], resp.params.target_bssid.oct[5]);
++
++    auto msg_buff = ALLOC_SMART_BUFFER(sizeof(sACTION_APMANAGER_CLIENT_BSS_STEER_RESPONSE));
++    memcpy(msg_buff.get(), &resp, sizeof(resp));
++    self->event_queue_push(static_cast<int>(ap_wlan_hal::Event::BSS_TM_Response), msg_buff);
++    return bus_error_success;
++}
++
++ap_wlan_hal_onewifi::ap_wlan_hal_onewifi(std::string iface_name, hal_event_cb_t callback,
++                                         const beerocks::bpl::BPL_WLAN_IFACE &iface_config,
++                                         hal_conf_t hal_conf)
++    : base_wlan_hal(HALType::AccessPoint, iface_name, IfaceType::Intel, callback, hal_conf),
++      base_wlan_hal_onewifi(HALType::AccessPoint, iface_name, callback, iface_config, hal_conf)
++{
++    // AP HAL creates the eventfd for AP event queue in shared resources
++    // This is separate from the mon_hal_event_fd used for inter-HAL notifications
++    if (m_shared_resources && m_shared_resources->ap_hal_event_fd < 0) {
++        m_shared_resources->ap_hal_event_fd = eventfd(0, EFD_NONBLOCK);
++        if (m_shared_resources->ap_hal_event_fd < 0) {
++            ONEWIFI_LOG_ERROR("AP: Failed to create ap_hal_event_fd: %s", strerror(errno));
++        } else {
++            ONEWIFI_LOG_INFO("AP: Created ap_hal_event_fd=%d for interface %s",
++                             m_shared_resources->ap_hal_event_fd, iface_name.c_str());
++
++            // Add ap_hal_event_fd to external events list so event loop monitors it
++            m_fds_ext_events.push_back(m_shared_resources->ap_hal_event_fd);
++            ONEWIFI_LOG_INFO("AP: Added ap_hal_event_fd=%d to m_fds_ext_events (size=%zu)",
++                             m_shared_resources->ap_hal_event_fd, m_fds_ext_events.size());
++        }
++    }
++    load_denied_stas();
++}
++
++ap_wlan_hal_onewifi::~ap_wlan_hal_onewifi()
++{
++    detach();
++}
++
++bool ap_wlan_hal_onewifi::detach()
++{
++    if (m_hal_state == HALState::Uninitialized) return true;
++
++    ONEWIFI_LOG_DEBUG("Detaching OneWifi HAL for interface: %s", get_iface_name().c_str());
++    
++    wifi_bus_desc_t *bus_desc = get_bus_descriptor();
++    if (bus_desc && bus_desc->bus_event_unsubs_fn) {
++        bus_desc->bus_event_unsubs_fn(m_bus_hdl_ptr, ONEWIFI_WEBCONFIG_DOC_DATA_NORTH);
++        bus_desc->bus_event_unsubs_fn(m_bus_hdl_ptr, ONEWIFI_WEBCONFIG_GET_ASSOC);
++        bus_desc->bus_event_unsubs_fn(m_bus_hdl_ptr, ONEWIFI_EM_AP_METRICS_REPORT);
++        bus_desc->bus_event_unsubs_fn(m_bus_hdl_ptr, ONEWIFI_EM_CHANNEL_SCAN_REPORT);
++        bus_desc->bus_event_unsubs_fn(m_bus_hdl_ptr, ONEWIFI_EM_BEACON_REPORT);
++        bus_desc->bus_event_unsubs_fn(m_bus_hdl_ptr, ONEWIFI_EM_STA_LINK_METRICS_REPORT);
++        bus_desc->bus_event_unsubs_fn(m_bus_hdl_ptr, WIFI_NASTA_RESPONSE_EVENT);
++        bus_desc->bus_event_unsubs_fn(m_bus_hdl_ptr, ONEWIFI_EC_BSS_INFO);
++        bus_desc->bus_event_unsubs_fn(m_bus_hdl_ptr, ONEWIFI_LINK_REPORT);
++        bus_desc->bus_event_unsubs_fn(m_bus_hdl_ptr, ONEWIFI_CSA_BEACON_EVENT);
++
++        /* Unsubscribe per-VAP BTM Response Rx paths */
++        for (const auto &path : m_btm_rx_paths) {
++            bus_desc->bus_event_unsubs_fn(m_bus_hdl_ptr, path.c_str());
++        }
++        m_btm_rx_paths.clear();
++
++        ONEWIFI_LOG_DEBUG("Unsubscribed from all OneWifi events");
++    }
++
++    if (bus_desc && bus_desc->bus_close_fn) {
++        bus_desc->bus_close_fn(m_bus_hdl_ptr);
++        ONEWIFI_LOG_DEBUG("Closed OneWifi bus connection");
++    }
++    if (m_bus_hdl_ptr) memset(m_bus_hdl_ptr, 0, sizeof(bus_handle_t));
++
++    ONEWIFI_LOG_INFO("OneWifi HAL detached for interface: %s", get_iface_name().c_str());
++    return base_wlan_hal_onewifi::detach();
++}
++
++void ap_wlan_hal_onewifi::load_interface_map()
++{
++    int count = bwl::load_interface_map([this](const std::string &vap_name,
++                                               const std::string &ifname,
++                                               const std::string &mld_ifname) {
++        m_data_model->set_vap_name_mapping(vap_name, ifname, mld_ifname);
++        ONEWIFI_LOG_INFO("AP: InterfaceMap '%s' -> ifname='%s' mld_ifname='%s'",
++                         vap_name.c_str(), ifname.c_str(), mld_ifname.c_str());
++    });
++    if (count < 0) {
++        ONEWIFI_LOG_WARN("AP: " INTERFACE_MAP_JSON " present but unreadable or malformed");
++    } else if (count == 0) {
++        ONEWIFI_LOG_WARN("AP: " INTERFACE_MAP_JSON " not found, interface map will be empty");
++    } else {
++        ONEWIFI_LOG_INFO("AP: Loaded %d entries from " INTERFACE_MAP_JSON, count);
++    }
++}
++
++void ap_wlan_hal_onewifi::subscribe_btm_rx_for_new_bss(const std::string &radio_mac_str_in)
++{
++    wifi_bus_desc_t *bus_desc = get_bus_descriptor();
++    if (!bus_desc || !bus_desc->bus_event_subs_fn) return;
++
++    const std::string radio_mac_str = radio_mac_str_in.empty() ? get_radio_mac() : radio_mac_str_in;
++    mac_address_t radio_mac = {};
++    if (!radio_mac_str.empty())
++        tlvf::mac_from_string(radio_mac, radio_mac_str);
++
++    for (unsigned int i = 0; i < m_data_model->get_num_bss(); i++) {
++        const em_bss_info_t *bss = m_data_model->get_bss_info(i);
++        if (!bss || bss->vap_mode != em_vap_mode_ap) continue;
++        if (is_bss_zero_mac(bss)) continue;
++        if (!radio_mac_str.empty() && !bss_belongs_to_radio(bss, radio_mac)) continue;
++        std::string path = "Device.WiFi.AccessPoint." +
++                           std::to_string(bss->vap_index + 1) +
++                           ".RawFrame.Mgmt.Action.Rx";
++        auto result = m_btm_rx_paths.insert(path);
++        if (!result.second) continue;
++        if (bus_desc->bus_event_subs_fn(m_bus_hdl_ptr, path.c_str(),
++                                        reinterpret_cast<void *>(btm_response_rx_cb),
++                                        this, 0) == bus_error_success) {
++            ONEWIFI_LOG_INFO("AP: Subscribed to BTM Rx: %s", path.c_str());
++        } else {
++            m_btm_rx_paths.erase(result.first);
++            ONEWIFI_LOG_WARN("AP: Failed to subscribe to BTM Rx: %s", path.c_str());
++        }
++    }
++}
++
++void ap_wlan_hal_onewifi::on_bus_connected()
++{
++    if (m_btm_rx_paths.empty()) return;
++
++    wifi_bus_desc_t *bus_desc = get_bus_descriptor();
++    if (!bus_desc || !bus_desc->bus_event_subs_fn) return;
++
++    ONEWIFI_LOG_INFO("AP: Bus connected — subscribing %zu BTM Rx path(s)", m_btm_rx_paths.size());
++    for (const std::string &path : m_btm_rx_paths) {
++        bus_error_t rc = bus_desc->bus_event_subs_fn(m_bus_hdl_ptr, path.c_str(),
++                                                     reinterpret_cast<void *>(btm_response_rx_cb),
++                                                     this, 0);
++        if (rc != bus_error_success) {
++            ONEWIFI_LOG_ERROR("AP: Re-subscribe to %s failed (rc=%d)", path.c_str(), rc);
++        }
++    }
++}
++
++HALState ap_wlan_hal_onewifi::attach(bool block)
++{
++    // Call base class to set up eventfd and mark operational
++    HALState state = base_wlan_hal_onewifi::attach(block);
++    if (state != HALState::Operational) return state;
++
++    ONEWIFI_LOG_INFO("AP: Attaching OneWifi HAL for interface: %s", get_iface_name().c_str());
++
++    load_interface_map();
++
++    auto fail_attach = [this]() {
++        detach();
++        return (m_hal_state = HALState::Failed);
++    };
++
++    if (!check_and_open_bus()) {
++        ONEWIFI_LOG_ERROR("AP: Failed to open OneWifi bus connection");
++        return fail_attach();
++    }
++    ONEWIFI_LOG_INFO("AP: Successfully opened OneWifi bus connection");
++
++    // Get bus descriptor for event subscriptions
++    wifi_bus_desc_t *bus_desc = get_bus_descriptor();
++    if (!bus_desc || !bus_desc->bus_event_subs_fn) {
++        ONEWIFI_LOG_ERROR("AP: Failed to get valid OneWifi bus descriptor");
++        return fail_attach();
++    }
++
++    // Use the correct function pointer type to avoid casting function pointers to void*,
++    // which is undefined behavior in C++. The reinterpret_cast to void* is deferred to
++    // the C API call site, which is the standard C/C++ interop pattern.
++    using bus_event_cb_fn_t = bus_error_t (*)(char *, bus_data_prop_t *, void *);
++
++    struct EventSubscription {
++        const char*       event_name;
++        bus_event_cb_fn_t callback;
++        bool              is_critical;
++        const char*       description;
++    };
++
++    EventSubscription subscriptions[] = {
++        {ONEWIFI_WEBCONFIG_DOC_DATA_NORTH, onewifi_north_cb, true, "VAP/radio/mesh_sta config updates"},
++        /* Association/disassociation events come via WEBCONFIG_GET_ASSOC assoc-list diffs;
++         * the separate ONEWIFI_ASSOC_STATUS_EVENT binary path was removed because it carried
++         * no assoc frame body and required a separate interface-name-to-BSSID mapping step. */
++        {ONEWIFI_WEBCONFIG_GET_ASSOC, sta_assoc_cb, true, "STA association list updates"},
++        {ONEWIFI_EM_AP_METRICS_REPORT, ap_metrics_cb, false, "AP metrics reports"},
++        {ONEWIFI_EM_CHANNEL_SCAN_REPORT, channel_scan_cb, false, "Channel scan results"},
++        {ONEWIFI_EM_BEACON_REPORT, beacon_report_cb, false, "11k beacon measurement reports"},
++        {ONEWIFI_EM_STA_LINK_METRICS_REPORT, sta_link_metrics_cb, false, "STA link quality metrics"},
++        {WIFI_NASTA_RESPONSE_EVENT, unassoc_sta_link_metrics_cb, false,
++         "Unassociated STA link metrics response"},
++        {ONEWIFI_EC_BSS_INFO, bss_info_cb, false, "EasyConnect BSS info"},
++        {ONEWIFI_LINK_REPORT, link_report_cb, false, "Link quality reports"},
++        {ONEWIFI_CSA_BEACON_EVENT, csa_beacon_cb, false, "CSA beacon frames"}
++    };
++
++    for (const auto& sub : subscriptions) {
++        if (bus_desc->bus_event_subs_fn(m_bus_hdl_ptr, sub.event_name,
++                                        reinterpret_cast<void*>(sub.callback), this, 0) != bus_error_success) {
++            if (sub.is_critical) {
++                ONEWIFI_LOG_ERROR("AP: Failed to subscribe to CRITICAL event: %s", sub.event_name);
++                return fail_attach();
++            } else {
++                ONEWIFI_LOG_WARN("AP: Failed to subscribe to optional event: %s", sub.event_name);
++            }
++        } else {
++            ONEWIFI_LOG_DEBUG("AP: Subscribed to %s (%s)", sub.event_name, sub.description);
++        }
++    }
++
++    // Fetch initial DML data
++    raw_data_t init_data = {};
++    int num_retry = 0;
++    static constexpr int MAX_INIT_RETRIES = 10;
++    static constexpr int RETRY_SLEEP_MS = 500;
++
++    if (bus_desc->bus_data_get_fn) {
++        while (bus_desc->bus_data_get_fn(m_bus_hdl_ptr, ONEWIFI_WEBCONFIG_INIT_DML_DATA, &init_data) != bus_error_success) {
++            ONEWIFI_LOG_WARN("AP: Failed to get initial DML data, retry %d", num_retry + 1);
++            if (++num_retry >= MAX_INIT_RETRIES) {
++                ONEWIFI_LOG_ERROR("AP: Exceeded max retries for DML data. OneWifi may not be running.");
++                break;
++            }
++            usleep(RETRY_SLEEP_MS * 1000);
++        }
++    }
++
++    if (init_data.raw_data.bytes && init_data.raw_data_len > 0) {
++        std::unique_ptr<void, decltype(&free)> bytes_guard(init_data.raw_data.bytes, free);
++        init_data.raw_data.bytes = nullptr;
++        ONEWIFI_LOG_INFO("AP: Received initial DML data from OneWifi");
++        on_onewifi_north_data(reinterpret_cast<const char *>(bytes_guard.get()),
++                              init_data.raw_data_len);
++    } else if (num_retry >= MAX_INIT_RETRIES) {
++        ONEWIFI_LOG_ERROR("AP: Failed to get DML data after %d retries, HAL Failed", MAX_INIT_RETRIES);
++        return fail_attach();
++    }
++
++    refresh_radio_info();
++
++    /* Subscribe to BTM Response Rx for AP-mode VAPs known at attach time.
++     * VAPs that appear after M2 (data model empty at attach) are covered by
++     * subscribe_btm_rx_for_new_bss() called from the northbound VAP subdoc handler. */
++    subscribe_btm_rx_for_new_bss();
++
++    event_queue_push(static_cast<int>(bwl::ap_wlan_hal::Event::AP_Attached));
++
++    ONEWIFI_LOG_INFO("AP: OneWifi HAL attached successfully for interface: %s", get_iface_name().c_str());
++    return m_hal_state;
++}
++
++bool ap_wlan_hal_onewifi::process_ext_events(int fd)
++{
++    if (m_shared_resources && fd == m_shared_resources->ap_hal_event_fd && fd >= 0) {
++        uint64_t event_type = 0;
++        ssize_t ret         = 0;
++
++        while ((ret = read(fd, &event_type, sizeof(event_type))) > 0) {
++            if (event_type ==
++                static_cast<uint64_t>(HalEventType::UNASSOC_STA_LINK_METRICS_QUERY)) {
++                process_unassoc_sta_link_metrics_query();
++            } else {
++                ONEWIFI_LOG_DEBUG("AP: ignoring internal HAL event type=%lu", event_type);
++            }
++        }
++
++        if (ret < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
++            ONEWIFI_LOG_ERROR("AP: failed to read internal HAL event: %s", strerror(errno));
++        }
++        return true;
++    }
++
++    return base_wlan_hal_onewifi::process_ext_events(fd);
++}
++
++beerocks::eFreqType ap_wlan_hal_onewifi::resolve_unassoc_radio_band()
++{
++    if (m_radio_info.frequency_band != beerocks::eFreqType::FREQ_UNKNOWN) {
++        return m_radio_info.frequency_band;
++    }
++
++    if (!m_data_model || m_data_model->get_num_radios() == 0) {
++        return m_radio_info.frequency_band;
++    }
++
++    em_radio_info_t *radio_info = nullptr;
++    std::string radio_mac_str   = get_radio_mac();
++    if (!radio_mac_str.empty()) {
++        mac_address_t radio_mac;
++        tlvf::mac_from_string(radio_mac, radio_mac_str);
++        radio_info = find_radio_by_mac(m_data_model.get(), radio_mac);
++    }
++
++    if (!radio_info && m_radio_id < m_data_model->get_num_radios()) {
++        radio_info = m_data_model->get_radio_info(m_radio_id);
++        if (radio_info) {
++            ONEWIFI_LOG_WARN("MON_UNASSOC: using radio_id=%u fallback to resolve band for iface=%s",
++                             m_radio_id, m_radio_info.iface_name.c_str());
++        }
++    }
++
++    if (!radio_info) {
++        return m_radio_info.frequency_band;
++    }
++
++    beerocks::eFreqType radio_band = em_band_to_freq_type(radio_info->band);
++    if (radio_band != beerocks::eFreqType::FREQ_UNKNOWN) {
++        m_radio_info.frequency_band = radio_band;
++        ONEWIFI_LOG_INFO("MON_UNASSOC: resolved iface=%s band=%d from data model",
++                         m_radio_info.iface_name.c_str(), static_cast<int>(radio_band));
++    }
++
++    return m_radio_info.frequency_band;
++}
++
++bool ap_wlan_hal_onewifi::unassoc_query_matches_this_radio(
++    const sOneWifiNastaQueryEntry &entry)
++{
++    if (!son::wireless_utils::is_channel_in_operating_class(entry.operating_class,
++                                                            entry.channel)) {
++        ONEWIFI_LOG_WARN("MON_UNASSOC: invalid query opclass=%u channel=%u for iface=%s",
++                         entry.operating_class, entry.channel,
++                         m_radio_info.iface_name.c_str());
++        return false;
++    }
++
++    const beerocks::eFreqType query_band =
++        son::wireless_utils::which_freq_op_cls(entry.operating_class);
++    beerocks::eFreqType radio_band = resolve_unassoc_radio_band();
++    const bool channel_found =
++        m_radio_info.channels_list.find(entry.channel) != m_radio_info.channels_list.end();
++
++    if (query_band == beerocks::eFreqType::FREQ_UNKNOWN) {
++        ONEWIFI_LOG_WARN("MON_UNASSOC: query opclass=%u resolved to unknown band for iface=%s",
++                         entry.operating_class, m_radio_info.iface_name.c_str());
++        return false;
++    }
++
++    if (radio_band != beerocks::eFreqType::FREQ_UNKNOWN) {
++        if (!unassoc_bands_match(radio_band, query_band)) {
++            ONEWIFI_LOG_INFO("MON_UNASSOC: query does not match iface=%s radio_band=%d "
++                             "query_band=%d opclass=%u channel=%u channel_list_size=%zu",
++                             m_radio_info.iface_name.c_str(), static_cast<int>(radio_band),
++                             static_cast<int>(query_band), entry.operating_class,
++                             entry.channel, m_radio_info.channels_list.size());
++            return false;
++        }
++
++        if (!m_radio_info.channels_list.empty() && !channel_found) {
++            ONEWIFI_LOG_WARN("MON_UNASSOC: iface=%s band=%d matched opclass=%u channel=%u, "
++                             "but channel list size=%zu does not contain channel; accepting",
++                             m_radio_info.iface_name.c_str(), static_cast<int>(radio_band),
++                             entry.operating_class, entry.channel,
++                             m_radio_info.channels_list.size());
++        }
++
++        return true;
++    }
++
++    if (!m_radio_info.channels_list.empty()) {
++        if (!channel_found) {
++            ONEWIFI_LOG_INFO("MON_UNASSOC: query does not match iface=%s unknown band "
++                             "opclass=%u channel=%u channel_list_size=%zu",
++                             m_radio_info.iface_name.c_str(), entry.operating_class,
++                             entry.channel, m_radio_info.channels_list.size());
++        }
++        return channel_found;
++    }
++
++    ONEWIFI_LOG_WARN("MON_UNASSOC: iface=%s has no band/channel metadata, accepting valid "
++                     "query opclass=%u channel=%u",
++                     m_radio_info.iface_name.c_str(), entry.operating_class, entry.channel);
++    return true;
++}
++
++bool ap_wlan_hal_onewifi::resolve_nasta_ap_instance(uint32_t &ap_instance)
++{
++    if (!m_data_model) {
++        ONEWIFI_LOG_ERROR("MON_UNASSOC: data model unavailable");
++        return false;
++    }
++
++    std::string radio_mac_str = get_radio_mac();
++    if (radio_mac_str.empty()) {
++        ONEWIFI_LOG_ERROR("MON_UNASSOC: failed to resolve radio MAC for iface=%s",
++                          m_radio_info.iface_name.c_str());
++        return false;
++    }
++
++    mac_address_t radio_mac;
++    tlvf::mac_from_string(radio_mac, radio_mac_str);
++
++    em_bss_info_t *fallback_bss = nullptr;
++
++    for (unsigned int i = 0; i < m_data_model->get_num_bss(); i++) {
++        em_bss_info_t *bss = m_data_model->get_bss_info(i);
++        if (!bss || bss->vap_mode != em_vap_mode_ap || !is_bss_valid(bss, radio_mac)) {
++            continue;
++        }
++
++        if (!fallback_bss) {
++            fallback_bss = bss;
++        }
++
++        if (bss->fronthaul_use) {
++            ap_instance = static_cast<uint32_t>(bss->vap_index) + 1;
++            ONEWIFI_LOG_INFO("MON_UNASSOC: resolved fronthaul AP instance=%u vap_index=%u iface=%s",
++                             ap_instance, bss->vap_index, bss->bssid.name);
++            return true;
++        }
++    }
++
++    if (fallback_bss) {
++        ap_instance = static_cast<uint32_t>(fallback_bss->vap_index) + 1;
++        ONEWIFI_LOG_INFO("MON_UNASSOC: resolved fallback AP instance=%u vap_index=%u iface=%s",
++                         ap_instance, fallback_bss->vap_index, fallback_bss->bssid.name);
++        return true;
++    }
++
++    ONEWIFI_LOG_ERROR("MON_UNASSOC: no valid AP BSS found for radio=%s",
++                      radio_mac_str.c_str());
++    return false;
++}
++
++void ap_wlan_hal_onewifi::arm_nasta_response_timeout(uint64_t query_id)
++{
++    std::weak_ptr<SharedResources> weak_resources = m_shared_resources;
++    const auto timeout = std::chrono::seconds(NASTA_RESPONSE_TIMEOUT_SEC);
++    const uint64_t response_event =
++        static_cast<uint64_t>(HalEventType::UNASSOC_STA_LINK_METRICS_RESPONSE);
++
++    std::thread([weak_resources, query_id, timeout, response_event]() {
++        std::this_thread::sleep_for(timeout);
++
++        auto shared_resources = weak_resources.lock();
++        if (!shared_resources) {
++            return;
++        }
++
++        int mon_hal_event_fd = -1;
++        {
++            std::lock_guard<std::mutex> lock(shared_resources->nasta_mutex);
++            if (!shared_resources->nasta_query_pending ||
++                shared_resources->nasta_query_id != query_id ||
++                std::chrono::steady_clock::now() < shared_resources->nasta_query_deadline) {
++                return;
++            }
++
++            ONEWIFI_LOG_WARN("MON_UNASSOC: NaSta response timed out query_id=%lu",
++                             static_cast<unsigned long>(query_id));
++            shared_resources->nasta_query_pending = false;
++            shared_resources->nasta_query_list.clear();
++            shared_resources->nasta_response_stats.clear();
++            shared_resources->nasta_query_deadline = {};
++            mon_hal_event_fd = shared_resources->mon_hal_event_fd;
++        }
++
++        if (mon_hal_event_fd >= 0) {
++            ssize_t ret = write(mon_hal_event_fd, &response_event, sizeof(response_event));
++            if (ret <= 0) {
++                ONEWIFI_LOG_WARN("MON_UNASSOC: failed to notify monitor after timeout: %s",
++                                 strerror(errno));
++            }
++        }
++    }).detach();
++}
++
++bool ap_wlan_hal_onewifi::process_unassoc_sta_link_metrics_query()
++{
++    if (!m_shared_resources) {
++        ONEWIFI_LOG_ERROR("MON_UNASSOC: shared resources unavailable");
++        return false;
++    }
++
++    auto complete_empty_nasta_query = [this](uint64_t token) {
++        if (complete_nasta_query_if_current(m_shared_resources, token)) {
++            notify_monitor_hal(HalEventType::UNASSOC_STA_LINK_METRICS_RESPONSE);
++        }
++    };
++
++    std::vector<sOneWifiNastaQueryEntry> query_list;
++    uint64_t query_id = 0;
++    {
++        std::lock_guard<std::mutex> lock(m_shared_resources->nasta_mutex);
++        if (!m_shared_resources->nasta_query_pending) {
++            ONEWIFI_LOG_INFO("MON_UNASSOC: ignoring internal query with no pending request");
++            return true;
++        }
++        query_list = m_shared_resources->nasta_query_list;
++        query_id   = m_shared_resources->nasta_query_id;
++    }
++
++    if (query_list.empty()) {
++        ONEWIFI_LOG_INFO("MON_UNASSOC: empty internal query, skipping OneWifi NaSta call");
++        complete_empty_nasta_query(query_id);
++        return true;
++    }
++
++    if (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_UNKNOWN ||
++        m_radio_info.channels_list.empty()) {
++        update_radio_info_from_data_model();
++    }
++
++    std::vector<sOneWifiNastaQueryEntry> radio_list;
++    for (const auto &entry : query_list) {
++        if (unassoc_query_matches_this_radio(entry)) {
++            radio_list.emplace_back(entry);
++        }
++    }
++
++    if (radio_list.empty()) {
++        ONEWIFI_LOG_INFO("MON_UNASSOC: query does not match radio iface=%s band=%d, skipping",
++                         m_radio_info.iface_name.c_str(),
++                         static_cast<int>(m_radio_info.frequency_band));
++        complete_empty_nasta_query(query_id);
++        return true;
++    }
++
++    wifi_bus_desc_t *desc = get_bus_descriptor();
++    if (!desc || !desc->bus_method_invoke_fn) {
++        ONEWIFI_LOG_ERROR("MON_UNASSOC: invalid OneWiFi bus descriptor");
++        complete_empty_nasta_query(query_id);
++        return false;
++    }
++
++    uint32_t ap_instance = 0;
++    if (!resolve_nasta_ap_instance(ap_instance)) {
++        complete_empty_nasta_query(query_id);
++        return false;
++    }
++
++    char *json_str = agent_encode_nasta_query_subdoc(radio_list);
++    if (!json_str) {
++        complete_empty_nasta_query(query_id);
++        return false;
++    }
++
++    raw_data_t bus_data = {};
++    bus_data.data_type      = bus_data_type_string;
++    bus_data.raw_data.bytes = json_str;
++    bus_data.raw_data_len   = strlen(json_str) + 1;
++
++    ONEWIFI_LOG_INFO("MON_UNASSOC: sending query to Device.WiFi.UnAssoc.STA: %s", json_str);
++
++    char bus_path[128] = {0};
++    snprintf(bus_path, sizeof(bus_path),
++             "Device.WiFi.AccessPoint.%u.X_RDKCENTRAL-COM_GetNaSta", ap_instance);
++
++    raw_data_t out_data = {};
++    int rc = desc->bus_method_invoke_fn(m_bus_hdl_ptr, NULL, bus_path, &bus_data, &out_data, 1);
++
++    free(json_str);
++    if (out_data.raw_data.bytes) {
++        if (desc->bus_data_free_fn) {
++            desc->bus_data_free_fn(&out_data);
++        } else {
++            free(out_data.raw_data.bytes);
++            out_data.raw_data.bytes = nullptr;
++        }
++    }
++
++    if (rc != bus_error_success) {
++        ONEWIFI_LOG_ERROR("MON_UNASSOC: NaSta method invoke failed path=%s rc=%d", bus_path, rc);
++        complete_empty_nasta_query(query_id);
++        return false;
++    }
++
++    ONEWIFI_LOG_INFO("MON_UNASSOC: NaSta method accepted path=%s", bus_path);
++    arm_nasta_response_timeout(query_id);
++    return true;
++}
++
++void ap_wlan_hal_onewifi::on_unassoc_sta_link_metrics_response(const char *json_str,
++                                                               unsigned int len)
++{
++    ONEWIFI_LOG_INFO("MON_UNASSOC: received NaSta response from OneWifi iface=%s len=%u json=%.*s",
++                     m_radio_info.iface_name.c_str(), len, static_cast<int>(len), json_str);
++
++    uint64_t query_id = 0;
++    {
++        std::lock_guard<std::mutex> lock(m_shared_resources->nasta_mutex);
++        if (!m_shared_resources->nasta_query_pending) {
++            ONEWIFI_LOG_INFO("MON_UNASSOC: ignoring NaSta response with no pending query iface=%s",
++                             m_radio_info.iface_name.c_str());
++            return;
++        }
++        query_id = m_shared_resources->nasta_query_id;
++    }
++
++    nasta_response_t response = {};
++    if (!agent_decode_nasta_response_subdoc(json_str, len, response)) {
++        if (complete_nasta_query_if_current(m_shared_resources, query_id)) {
++            notify_monitor_hal(HalEventType::UNASSOC_STA_LINK_METRICS_RESPONSE);
++        } else {
++            ONEWIFI_LOG_WARN("MON_UNASSOC: discarding stale NaSta decode failure iface=%s",
++                             m_radio_info.iface_name.c_str());
++        }
++        return;
++    }
++
++    std::vector<sUnassociatedStationStats> stats;
++    if (response.num_sta == 0) {
++        ONEWIFI_LOG_INFO("MON_UNASSOC: OneWifi returned empty sta_list for iface=%s; "
++                         "notifying monitor with empty stats",
++                         m_radio_info.iface_name.c_str());
++    }
++
++    const auto now = std::chrono::system_clock::now();
++    const uint64_t timestamp = static_cast<uint64_t>(
++        std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
++
++    for (unsigned int i = 0; i < response.num_sta && i < MAX_NASTA_RESPONSE_STAS; i++) {
++        const wifi_na_sta_info_t &sta_info = response.sta_list[i];
++        const uint8_t channel              = static_cast<uint8_t>(sta_info.channel);
++        const uint8_t op_class             = static_cast<uint8_t>(sta_info.op_class);
++        const uint8_t rcpi                 = static_cast<uint8_t>(sta_info.rcpi);
++
++        sOneWifiNastaQueryEntry entry = {};
++        entry.operating_class         = op_class;
++        entry.channel                 = channel;
++
++        if (!unassoc_query_matches_this_radio(entry)) {
++            continue;
++        }
++
++        sUnassociatedStationStats stat = {};
++        memcpy(stat.mac_adress.oct, sta_info.sta_mac, sizeof(stat.mac_adress.oct));
++        stat.signal_strength = son::wireless_utils::convert_rssi_from_rcpi(rcpi);
++        stat.channel         = channel;
++        stat.operating_class = op_class;
++        stat.time_stamp      = timestamp;
++
++        stats.push_back(stat);
++
++        ONEWIFI_LOG_INFO("MON_UNASSOC: response STA=%s opclass=%u channel=%u "
++                         "rcpi=%u rssi=%d",
++                         tlvf::mac_to_string(stat.mac_adress).c_str(), op_class, channel,
++                         rcpi, stat.signal_strength);
++    }
++
++    if (stats.empty() && response.num_sta != 0) {
++        ONEWIFI_LOG_INFO("MON_UNASSOC: no NaSta response entries matched iface=%s; "
++                         "notifying monitor with empty stats",
++                         m_radio_info.iface_name.c_str());
++    }
++
++    if (complete_nasta_query_if_current(m_shared_resources, query_id, std::move(stats))) {
++        notify_monitor_hal(HalEventType::UNASSOC_STA_LINK_METRICS_RESPONSE);
++    } else {
++        ONEWIFI_LOG_WARN("MON_UNASSOC: discarding stale NaSta response iface=%s query_id=%lu",
++                         m_radio_info.iface_name.c_str(), static_cast<unsigned long>(query_id));
++    }
++}
++
++void ap_wlan_hal_onewifi::on_onewifi_init_data(const char *json_str)
++{
++    if (!json_str) return;
++    ONEWIFI_LOG_DEBUG("AP: on_onewifi_init_data: decoding initial DML data");
++    on_onewifi_north_data(json_str, strlen(json_str));
++}
++
++void ap_wlan_hal_onewifi::on_onewifi_north_data(const char *json_str, unsigned int len)
++{
++    if (!json_str || len == 0) return;
++    ONEWIFI_LOG_INFO("AP: on_onewifi_north_data: len=%u", len);
++    ONEWIFI_LOG_DEBUG("AP: on_onewifi_north_data: JSON (first 500 chars): %.500s", json_str);
++
++    // Parse subdoc type and extract WiFiVapCap for VapName to InterfaceName mapping
++    webconfig_subdoc_type_t type = webconfig_subdoc_type_private;
++    bool should_decode = false;  // Declare outside the block so it's accessible later
++    std::string channel_availability;
++    std::string radar_detected;
++    
++    {
++        cJSON *json = cJSON_Parse(json_str);
++        if (!json) { ONEWIFI_LOG_ERROR("AP: failed to parse JSON"); return; }
++
++        cJSON *name_item = cJSON_GetObjectItemCaseSensitive(json, "SubDocName");
++        if (!cJSON_IsString(name_item) || !name_item->valuestring) {
++            cJSON_Delete(json); return;
++        }
++        const char *name = name_item->valuestring;
++        
++        // Filter subdoc types based on current HAL's frequency band
++        // Only decode subdocs that match this radio's band
++
++        if (strcmp(name, "private") == 0) {
++            type = webconfig_subdoc_type_private;
++            should_decode = true; // private is for all bands
++        }
++        else if (strcmp(name, "Vap_6G") == 0) {
++            type = webconfig_subdoc_type_vap_6G;
++            should_decode = (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_6G);
++        }
++        else if (strcmp(name, "Vap_5G") == 0) {
++            type = webconfig_subdoc_type_vap_5G;
++            should_decode = (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_5G);
++        }
++        else if (strcmp(name, "Vap_2.4G") == 0) {
++            type = webconfig_subdoc_type_vap_24G;
++            should_decode = (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_24G);
++        }
++        else if (strcmp(name, "radio") == 0) {
++            type = webconfig_subdoc_type_radio;
++            should_decode = true; // generic radio is for all bands
++        }
++        else if (strcmp(name, "radio_6G") == 0) {
++            type = webconfig_subdoc_type_radio_6G;
++            should_decode = (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_6G);
++        }
++        else if (strcmp(name, "radio_5G") == 0) {
++            type = webconfig_subdoc_type_radio_5G;
++            should_decode = (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_5G);
++        }
++        else if (strcmp(name, "radio_2.4G") == 0) {
++            type = webconfig_subdoc_type_radio_24G;
++            should_decode = (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_24G);
++        }
++        else if (strcmp(name, "mesh sta") == 0 || strcmp(name, "mesh_sta") == 0) {
++            type = webconfig_subdoc_type_mesh_sta;
++            should_decode = true;
++        }
++        else if (strcmp(name, "mesh backhaul sta") == 0 || strcmp(name, "mesh_backhaul_sta") == 0) {
++            type = webconfig_subdoc_type_mesh_backhaul_sta;
++            should_decode = true;
++        }
++        else if (strcmp(name, "associated clients") == 0) {
++            type = webconfig_subdoc_type_associated_clients;
++            should_decode = true; // associated clients is for all bands
++        }
++        else if (strcmp(name, "dml") == 0) {
++            type = webconfig_subdoc_type_dml;
++            should_decode = true; // dml is for all bands
++        }
++        else {
++            ONEWIFI_LOG_DEBUG("AP: unhandled SubDocName=%s", name);
++            cJSON_Delete(json);
++            return;
++        }
++
++        if (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_5G &&
++            (type == webconfig_subdoc_type_radio_5G || type == webconfig_subdoc_type_radio)) {
++            // Radio fields are normally nested under WifiRadioConfig[]. Keep
++            // the root-object fallback for older OneWifi payloads.
++            cJSON *radio_config = cJSON_GetObjectItemCaseSensitive(json, "WifiRadioConfig");
++            cJSON *radio = nullptr;
++            if (cJSON_IsArray(radio_config) && cJSON_GetArraySize(radio_config) > 0) {
++                radio = cJSON_GetArrayItem(radio_config, 0);
++            } else {
++                radio = json;
++            }
++
++            cJSON *availability = cJSON_GetObjectItemCaseSensitive(radio, "ChannelAvailability");
++            cJSON *channel = cJSON_GetObjectItemCaseSensitive(radio, "Channel");
++            if (cJSON_IsString(availability) && availability->valuestring &&
++                cJSON_IsNumber(channel) && channel->valueint > 0 && channel->valueint <= UINT8_MAX) {
++                channel_availability = availability->valuestring;
++            }
++
++            cJSON *radar = cJSON_GetObjectItemCaseSensitive(radio, "RadarDetected");
++            if (cJSON_IsString(radar) && radar->valuestring && radar->valuestring[0] != '\0' &&
++                strcmp(radar->valuestring, " ") != 0) {
++                radar_detected = radar->valuestring;
++                ONEWIFI_LOG_INFO("AP: extracted RadarDetected=%s from WifiRadioConfig",
++                                 radar_detected.c_str());
++            }
++        }
++
++        // Skip decoding if this subdoc doesn't match current radio's band
++        if (!should_decode) {
++            ONEWIFI_LOG_DEBUG("AP: Skipping SubDocName=%s (doesn't match radio band %d)", 
++                             name, m_radio_info.frequency_band);
++            cJSON_Delete(json);
++            return;
++        }
++
++        // Extract WiFiVapCap array to populate VapName to InterfaceName mapping
++        // This is present in "dml" subdoc type under WiFiCap
++        if (type == webconfig_subdoc_type_dml) {
++            cJSON *wifi_cap = cJSON_GetObjectItemCaseSensitive(json, "WiFiCap");
++            if (wifi_cap) {
++                cJSON *vap_cap_array = cJSON_GetObjectItemCaseSensitive(wifi_cap, "WiFiVapCap");
++                if (cJSON_IsArray(vap_cap_array)) {
++                    int vap_count = cJSON_GetArraySize(vap_cap_array);
++                    ONEWIFI_LOG_INFO("AP: Found WiFiVapCap array with %d entries", vap_count);
++
++                    for (int i = 0; i < vap_count; i++) {
++                        cJSON *vap_item = cJSON_GetArrayItem(vap_cap_array, i);
++                        if (!vap_item) continue;
++
++                        cJSON *vap_name_item       = cJSON_GetObjectItemCaseSensitive(vap_item, "VapName");
++                        cJSON *iface_name_item     = cJSON_GetObjectItemCaseSensitive(vap_item, "InterfaceName");
++                        cJSON *mld_iface_name_item = cJSON_GetObjectItemCaseSensitive(vap_item, "mldInterfaceName");
++
++                        if (cJSON_IsString(vap_name_item) && vap_name_item->valuestring) {
++                            std::string vap_name = vap_name_item->valuestring;
++
++                            std::string ifname;
++                            if (cJSON_IsString(iface_name_item) && iface_name_item->valuestring &&
++                                strlen(iface_name_item->valuestring) > 0) {
++                                ifname = iface_name_item->valuestring;
++                            }
++
++                            std::string mld_iface_name;
++                            if (cJSON_IsString(mld_iface_name_item) && mld_iface_name_item->valuestring &&
++                                strlen(mld_iface_name_item->valuestring) > 0) {
++                                mld_iface_name = mld_iface_name_item->valuestring;
++                            }
++
++                            if (mld_iface_name.empty()) {
++                                m_data_model->get_mld_iface_name_mapping(vap_name, mld_iface_name);
++                            }
++
++                            if (!mld_iface_name.empty()) {
++                                m_data_model->set_vap_name_mapping(vap_name, ifname, mld_iface_name);
++                                ONEWIFI_LOG_INFO("AP: Mapped VapName '%s' -> ifname='%s' mld_ifname='%s'",
++                                               vap_name.c_str(), ifname.c_str(), mld_iface_name.c_str());
++                            }
++                        }
++                    }
++                    ONEWIFI_LOG_INFO("AP: Populated %zu VapName to InterfaceName mappings",
++                                   m_data_model->get_vap_name_mapping_count());
++                }
++            }
++        }
++
++        cJSON_Delete(json);
++    }
++
++    // Decode subdocs that passed should_decode filter (DML, radio, VAP, private)
++    if (should_decode && (type == webconfig_subdoc_type_dml || 
++                          type == webconfig_subdoc_type_radio ||
++                          type == webconfig_subdoc_type_radio_24G ||
++                          type == webconfig_subdoc_type_radio_5G ||
++                          type == webconfig_subdoc_type_radio_6G ||
++                          type == webconfig_subdoc_type_vap_24G ||
++                          type == webconfig_subdoc_type_vap_5G ||
++                          type == webconfig_subdoc_type_vap_6G ||
++                          type == webconfig_subdoc_type_private)) {
++        // Decode (large stack vars in this scope - freed when this function returns)
++        webconfig_external_easymesh_t ext_data = {};
++        webconfig_t config = {};
++
++        // Reset offset of opclass buffer to 0 before updating opclass info from dml, radio subdoc
++        // It is required to prevent stack smash
++        if (type == webconfig_subdoc_type_dml ||
++            type == webconfig_subdoc_type_radio ||
++            type == webconfig_subdoc_type_radio_24G ||
++            type == webconfig_subdoc_type_radio_5G ||
++            type == webconfig_subdoc_type_radio_6G) {
++            m_data_model->set_num_op_class(0);
++        }
++
++        if (!init_webconfig_for_decode(ext_data, config)) {
++            ONEWIFI_LOG_ERROR("AP: webconfig init failed"); return;
++        }
++
++        webconfig_error_t rc = safe_webconfig_decode(&config, json_str, &ext_data, &type);
++        if (rc != webconfig_error_none) {
++            ONEWIFI_LOG_ERROR("AP: decode failed type=%d error=%d", type, rc); return;
++        }
++
++        ONEWIFI_LOG_DEBUG("AP: decoded subdoc type=%d radios=%u bss=%u",
++                      type, m_data_model->get_num_radios(), m_data_model->get_num_bss());
++
++        if (m_data_model->get_num_radios() > 0) {
++            const bool is_vap_subdoc = (type == webconfig_subdoc_type_private  ||
++                                        type == webconfig_subdoc_type_vap_24G  ||
++                                        type == webconfig_subdoc_type_vap_5G   ||
++                                        type == webconfig_subdoc_type_vap_6G   ||
++                                        type == webconfig_subdoc_type_dml);
++            // Snapshot before update — only taken on the VAP subdoc path where it is used
++            auto prev_vaps = is_vap_subdoc ? m_radio_info.available_vaps
++                                           : decltype(m_radio_info.available_vaps){};
++            update_radio_info_from_data_model();
++            process_radar_detected(radar_detected.c_str());
++            if (!channel_availability.empty()) {
++                process_dfs_state_update(channel_availability.c_str());
++            }
++            apply_dfs_channel_states();
++            ONEWIFI_LOG_INFO("AP: radio info updated for subdoc type=%d", type);
++
++            // For VAP-related subdocs push AP_Enabled / AP_Disabled per BSS
++            if (is_vap_subdoc) {
++                // Get this radio's MAC to filter BSS entries that belong to it
++                std::string radio_mac_str = get_radio_mac();
++                mac_address_t radio_mac  = {};
++                if (!radio_mac_str.empty()) {
++                    tlvf::mac_from_string(radio_mac, radio_mac_str);
++                }
++
++                for (unsigned int i = 0; i < m_data_model->get_num_bss(); i++) {
++                    em_bss_info_t *bss = m_data_model->get_bss_info(i);
++                    if (!bss) continue;
++                    if (bss->vap_mode != em_vap_mode_ap) continue;
++
++                    // Skip BSS with zero BSSID MAC
++                    if (is_bss_zero_mac(bss)) continue;
++
++                    // Skip BSS that does not belong to this radio
++                    if (!radio_mac_str.empty() &&
++                        !bss_belongs_to_radio(bss, radio_mac)) continue;
++
++                    // bssid.name holds the VapName; map it to the physical interface.
++                    // MLO BSS (non-zero mld_mac) → phy00-mldN; SLO BSS → mldN.
++                    bool bss_is_mlo = m_data_model->is_bss_mlo(bss);
++                    mac_address_t ap_mld_mac = {};
++                    m_data_model->get_mld_mac(bss, ap_mld_mac);
++                    ONEWIFI_LOG_DEBUG("iface_lookup: vap=%s ap_mld_mac=%02x:%02x:%02x:%02x:%02x:%02x is_mlo=%d",
++                                      bss->bssid.name,
++                                      ap_mld_mac[0], ap_mld_mac[1], ap_mld_mac[2],
++                                      ap_mld_mac[3], ap_mld_mac[4], ap_mld_mac[5],
++                                      (int)bss_is_mlo);
++                    std::string physical_iface;
++                    if (!m_data_model->get_vap_name_mapping(bss->bssid.name, bss_is_mlo, physical_iface)) {
++                        physical_iface = bss->bssid.name;
++                    }
++
++                    int8_t vap_id = get_vap_id_with_bss(physical_iface);
++                    if (vap_id < 0) continue;
++
++                    if (bss->enabled) {
++                        auto msg_buff = ALLOC_SMART_BUFFER(sizeof(sHOSTAP_ENABLED_NOTIFICATION));
++                        auto msg = reinterpret_cast<sHOSTAP_ENABLED_NOTIFICATION *>(msg_buff.get());
++                        LOG_IF(!msg, FATAL) << "Memory allocation failed!";
++                        memset(msg_buff.get(), 0, sizeof(sHOSTAP_ENABLED_NOTIFICATION));
++                        msg->vap_id = vap_id;
++                        event_queue_push(static_cast<int>(Event::AP_Enabled), msg_buff);
++                        ONEWIFI_LOG_INFO("AP: Pushed AP_Enabled vap_id=%d iface=%s",
++                                         int(vap_id), physical_iface.c_str());
++                    } else {
++                        auto msg_buff = ALLOC_SMART_BUFFER(sizeof(sHOSTAP_DISABLED_NOTIFICATION));
++                        auto msg = reinterpret_cast<sHOSTAP_DISABLED_NOTIFICATION *>(msg_buff.get());
++                        LOG_IF(!msg, FATAL) << "Memory allocation failed!";
++                        memset(msg_buff.get(), 0, sizeof(sHOSTAP_DISABLED_NOTIFICATION));
++                        msg->vap_id = vap_id;
++                        event_queue_push(static_cast<int>(Event::AP_Disabled), msg_buff);
++                        ONEWIFI_LOG_INFO("AP: Pushed AP_Disabled vap_id=%d iface=%s",
++                                         int(vap_id), physical_iface.c_str());
++                    }
++                }
++
++                // Data model is now fully updated with vap_index from OneWifi's northbound
++                // VAP subdoc. Subscribe to BTM Rx for any AP-mode VAPs not yet covered.
++                subscribe_btm_rx_for_new_bss(radio_mac_str);
++
++                // Trigger a VAP list update to send MAP Topology Notification to the
++                // controller. Only push when the VAP list actually changed to avoid
++                // spurious notifications (e.g. 6GHz BSSes coming up late after CSA).
++                if (m_radio_info.available_vaps != prev_vaps) {
++                    event_queue_push(static_cast<int>(Event::APS_update_list));
++                    ONEWIFI_LOG_INFO("AP: Pushed APS_update_list subdoc type=%d (VAP list changed)",
++                                     type);
++                }
++            }
++        }
++    }
++}
++
++bool ap_wlan_hal_onewifi::enable()
++{
++    // TODO: Enable AP VAP via OneWifi Rbus
++    return true;
++}
++
++bool ap_wlan_hal_onewifi::disable()
++{
++    // TODO: Disable AP VAP via OneWifi Rbus
++    return true;
++}
++
++bool ap_wlan_hal_onewifi::set_channel(int chan, beerocks::eWiFiBandwidth bw, int center_channel)
++{
++    ONEWIFI_LOG_INFO("set_channel: chan=%d bw=%d center_freq=%d", chan, bw, center_channel);
++
++    if (chan == 0) {
++        // ap_manager sometimes writes 0 value as part of resetting the radio
++        // it expects a return true in this case, so give it that
++        ONEWIFI_LOG_ERROR("set_channel: Chan is zero for %d", m_radio_info.frequency_band);
++        return true;
++    }
++
++    // Update state using common helper
++    if (!set_channel_common(chan, bw, center_channel, "Radio")) {
++        return false;
++    }
++
++    // This is a fixed-channel move: ensure OneWifi disables ACS so it does
++    // not override our explicit channel after the apply.
++    m_auto_channel_enabled = false;
++
++    // Map frequency band to em_freq_band_t for subdoc type determination
++    em_freq_band_t freq_band;
++    if (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_24G) {
++        freq_band = em_freq_band_24;
++    } else if (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_5G) {
++        freq_band = em_freq_band_5;
++    } else if (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_6G) {
++        freq_band = em_freq_band_6;
++    } else {
++        ONEWIFI_LOG_ERROR("Unknown frequency band: %d", m_radio_info.frequency_band);
++        return false;
++    }
++
++    // Get subdoc type using helper function
++    webconfig_subdoc_type_t subdoc_type = get_subdoc_radio_type_for_freq(freq_band);
++
++    // Send radio configuration to OneWifi via webconfig encoding
++    bool result = refresh_onewifi_subdoc("Radio", subdoc_type, nullptr, nullptr);
++
++    if (result) {
++        ONEWIFI_LOG_INFO("Successfully set channel %d on radio %s", chan, get_iface_name().c_str());
++    } else {
++        ONEWIFI_LOG_ERROR("Failed to set channel %d on radio %s", chan, get_iface_name().c_str());
++    }
++
++    return result;
++}
++
++bool ap_wlan_hal_onewifi::sta_allow(const sMacAddr &mac, const sMacAddr &bssid)
++{
++    ONEWIFI_LOG_INFO("sta_allow: sta=%s bssid=%s",
++                     tlvf::mac_to_string(mac.oct).c_str(),
++                     tlvf::mac_to_string(bssid.oct).c_str());
++
++    wifi_bus_desc_t *bus_desc = get_bus_descriptor();
++    if (!bus_desc || !bus_desc->bus_set_fn) {
++        ONEWIFI_LOG_ERROR("sta_allow: bus_set_fn unavailable");
++        return false;
++    }
++
++#ifdef ONEWIFI_CACR_JSON
++    cJSON *root = cJSON_CreateObject();
++    if (root == nullptr) {
++        ONEWIFI_LOG_ERROR("sta_allow: cJSON_CreateObject failed");
++        return false;
++    }
++
++    cJSON_AddStringToObject(root, "Version",    "1.0");
++    cJSON_AddStringToObject(root, "SubDocName", "ClientAssocCtrlRequest");
++
++    cJSON *req = cJSON_AddObjectToObject(root, "ClientAssocCtrlRequest");
++    if (req == nullptr) {
++        cJSON_Delete(root);
++        return false;
++    }
++
++    cJSON_AddStringToObject(req, "Bssid",          tlvf::mac_to_string(bssid.oct).c_str());
++    cJSON_AddNumberToObject(req, "AssocControl",   1 /* unblock */);
++    cJSON_AddNumberToObject(req, "ValidityPeriod", 0);
++
++    cJSON *arr = cJSON_AddArrayToObject(req, "StaMacList");
++    if (arr == nullptr) {
++        cJSON_Delete(root);
++        return false;
++    }
++    cJSON *mac_item = cJSON_CreateString(tlvf::mac_to_string(mac.oct).c_str());
++    if (mac_item == nullptr) {
++        cJSON_Delete(root);
++        return false;
++    }
++    cJSON_AddItemToArray(arr, mac_item);
++
++    char *json_str = cJSON_PrintUnformatted(root);
++    if (json_str == nullptr) {
++        ONEWIFI_LOG_ERROR("sta_allow: cJSON_PrintUnformatted failed");
++        cJSON_Delete(root);
++        return false;
++    }
++
++    ONEWIFI_LOG_DEBUG("sta_allow: %s", json_str);
++
++    raw_data_t bus_data;
++    memset(&bus_data, 0, sizeof(bus_data));
++    bus_data.data_type      = bus_data_type_string;
++    bus_data.raw_data.bytes = json_str;
++    bus_data.raw_data_len   = strlen(json_str);
++    bus_error_t rc = bus_desc->bus_set_fn(m_bus_hdl_ptr, ONEWIFI_EM_CLIENT_ASSOC_CTRL_REQ, &bus_data);
++    if (rc != bus_error_success) {
++        ONEWIFI_LOG_WARN("sta_allow: bus_set_fn failed rc=%d", rc);
++    }
++    cJSON_free(json_str);
++    cJSON_Delete(root);
++
++#else /* binary struct via bus_set_fn (vendor ccsp-one-wifi-libwebconfig) */
++    /* Use __packed__ em_client_assoc_ctrl_req_t (em_base.h, sizeof=16).
++     * The vendor handler checks raw_data_len == sizeof packed struct (16). */
++    em_client_assoc_ctrl_req_t req = {};
++    memcpy(req.bssid,        bssid.oct, sizeof(req.bssid));
++    req.assoc_control   = 1; /* unblock */
++    req.validity_period = 0;
++    req.count           = 1;
++    memcpy(req.sta_mac, mac.oct, sizeof(req.sta_mac));
++
++    raw_data_t bus_data;
++    memset(&bus_data, 0, sizeof(bus_data));
++    bus_data.data_type      = bus_data_type_bytes;
++    bus_data.raw_data.bytes = &req;
++    bus_data.raw_data_len   = sizeof(req);
++
++    bus_error_t rc = bus_desc->bus_set_fn(m_bus_hdl_ptr, ONEWIFI_EM_CLIENT_ASSOC_CTRL_REQ, &bus_data);
++    if (rc != bus_error_success) {
++        ONEWIFI_LOG_WARN("sta_allow: bus_set_fn failed rc=%d", rc);
++    }
++#endif /* ONEWIFI_CACR_JSON */
++
++    if (rc == bus_error_success) {
++        auto it = m_denied_stas.find(tlvf::mac_to_string(bssid.oct));
++        if (it != m_denied_stas.end()) {
++            it->second.erase(tlvf::mac_to_string(mac.oct));
++            if (it->second.empty()) {
++                m_denied_stas.erase(it);
++            }
++            persist_denied_stas();
++        }
++    }
++    return (rc == bus_error_success);
++}
++
++bool ap_wlan_hal_onewifi::sta_deny(const sMacAddr &mac, const sMacAddr &bssid)
++{
++    ONEWIFI_LOG_INFO("sta_deny: sta=%s bssid=%s",
++                     tlvf::mac_to_string(mac.oct).c_str(),
++                     tlvf::mac_to_string(bssid.oct).c_str());
++
++    wifi_bus_desc_t *bus_desc = get_bus_descriptor();
++    if (!bus_desc || !bus_desc->bus_set_fn) {
++        ONEWIFI_LOG_ERROR("sta_deny: bus_set_fn unavailable");
++        return false;
++    }
++
++#ifdef ONEWIFI_CACR_JSON
++    cJSON *root = cJSON_CreateObject();
++    if (root == nullptr) {
++        ONEWIFI_LOG_ERROR("sta_deny: cJSON_CreateObject failed");
++        return false;
++    }
++
++    cJSON_AddStringToObject(root, "Version",    "1.0");
++    cJSON_AddStringToObject(root, "SubDocName", "ClientAssocCtrlRequest");
++
++    cJSON *req = cJSON_AddObjectToObject(root, "ClientAssocCtrlRequest");
++    if (req == nullptr) {
++        cJSON_Delete(root);
++        return false;
++    }
++
++    cJSON_AddStringToObject(req, "Bssid",          tlvf::mac_to_string(bssid.oct).c_str());
++    cJSON_AddNumberToObject(req, "AssocControl",   0 /* block */);
++    /* Use max validity so OneWifi never auto-expires the block before ap_manager calls sta_allow */
++    cJSON_AddNumberToObject(req, "ValidityPeriod", 65535);
++
++    cJSON *arr = cJSON_AddArrayToObject(req, "StaMacList");
++    if (arr == nullptr) {
++        cJSON_Delete(root);
++        return false;
++    }
++    cJSON *mac_item = cJSON_CreateString(tlvf::mac_to_string(mac.oct).c_str());
++    if (mac_item == nullptr) {
++        cJSON_Delete(root);
++        return false;
++    }
++    cJSON_AddItemToArray(arr, mac_item);
++
++    char *json_str = cJSON_PrintUnformatted(root);
++    if (json_str == nullptr) {
++        ONEWIFI_LOG_ERROR("sta_deny: cJSON_PrintUnformatted failed");
++        cJSON_Delete(root);
++        return false;
++    }
++
++    ONEWIFI_LOG_DEBUG("sta_deny: %s", json_str);
++
++    raw_data_t bus_data;
++    memset(&bus_data, 0, sizeof(bus_data));
++    bus_data.data_type      = bus_data_type_string;
++    bus_data.raw_data.bytes = json_str;
++    bus_data.raw_data_len   = strlen(json_str);
++    bus_error_t rc = bus_desc->bus_set_fn(m_bus_hdl_ptr, ONEWIFI_EM_CLIENT_ASSOC_CTRL_REQ, &bus_data);
++    if (rc != bus_error_success) {
++        ONEWIFI_LOG_WARN("sta_deny: bus_set_fn failed rc=%d", rc);
++    }
++    cJSON_free(json_str);
++    cJSON_Delete(root);
++
++#else /* binary struct via bus_set_fn (vendor ccsp-one-wifi-libwebconfig) */
++    /* Use __packed__ em_client_assoc_ctrl_req_t (em_base.h, sizeof=16).
++     * The vendor handler checks raw_data_len == sizeof packed struct (16). */
++    em_client_assoc_ctrl_req_t req = {};
++    memcpy(req.bssid,        bssid.oct, sizeof(req.bssid));
++    req.assoc_control   = 0; /* block */
++    /* Use max validity so OneWifi never auto-expires the block before ap_manager calls sta_allow */
++    req.validity_period = 65535;
++    req.count           = 1;
++    memcpy(req.sta_mac, mac.oct, sizeof(req.sta_mac));
++
++    raw_data_t bus_data;
++    memset(&bus_data, 0, sizeof(bus_data));
++    bus_data.data_type      = bus_data_type_bytes;
++    bus_data.raw_data.bytes = &req;
++    bus_data.raw_data_len   = sizeof(req);
++
++    bus_error_t rc = bus_desc->bus_set_fn(m_bus_hdl_ptr, ONEWIFI_EM_CLIENT_ASSOC_CTRL_REQ, &bus_data);
++    if (rc != bus_error_success) {
++        ONEWIFI_LOG_WARN("sta_deny: bus_set_fn failed rc=%d", rc);
++    }
++#endif /* ONEWIFI_CACR_JSON */
++
++    if (rc == bus_error_success) {
++        m_denied_stas[tlvf::mac_to_string(bssid.oct)].insert(tlvf::mac_to_string(mac.oct));
++        persist_denied_stas();
++    }
++    return (rc == bus_error_success);
++}
++
++static std::string denied_stas_path(const std::string &iface_name)
++{
++    return "/tmp/qmesh_denied_" + iface_name + ".txt";
++}
++
++void ap_wlan_hal_onewifi::persist_denied_stas()
++{
++    FILE *f = fopen(denied_stas_path(m_radio_info.iface_name).c_str(), "w");
++    if (f != nullptr) {
++        for (const auto &kv : m_denied_stas) {
++            for (const auto &mac_str : kv.second) {
++                fprintf(f, "%s %s\n", kv.first.c_str(), mac_str.c_str());
++            }
++        }
++        fclose(f);
++    } else {
++        ONEWIFI_LOG_WARN("persist_denied_stas: fopen failed for %s",
++                         denied_stas_path(m_radio_info.iface_name).c_str());
++    }
++}
++
++void ap_wlan_hal_onewifi::load_denied_stas()
++{
++    std::string path = denied_stas_path(m_radio_info.iface_name);
++    FILE *f = fopen(path.c_str(), "r");
++    if (f != nullptr) {
++        char bssid_buf[32], mac_buf[32];
++        while (fscanf(f, "%31s %31s", bssid_buf, mac_buf) == 2) {
++            m_denied_stas[bssid_buf].insert(mac_buf);
++        }
++        fclose(f);
++        ONEWIFI_LOG_INFO("load_denied_stas: restored %zu BSSID entries from %s",
++                         m_denied_stas.size(), path.c_str());
++    }
++}
++
++bool ap_wlan_hal_onewifi::clear_blacklist()
++{
++    ONEWIFI_LOG_INFO("clear_blacklist: clearing %zu BSSID entries", m_denied_stas.size());
++
++    /* Move out the map so m_denied_stas is empty (C++11 §23.2.1 guarantees moved-from is empty).
++     * sta_allow() calls persist_denied_stas(), which now iterates the empty m_denied_stas and
++     * overwrites the file with nothing — that is fine.  The final std::remove() deletes the file. */
++    auto snapshot = std::move(m_denied_stas);
++
++    bool all_ok = true;
++    for (auto &kv : snapshot) {
++        sMacAddr bssid = tlvf::mac_from_string(kv.first);
++        for (const auto &mac_str : kv.second) {
++            sMacAddr mac = tlvf::mac_from_string(mac_str);
++            if (!sta_allow(mac, bssid)) {
++                ONEWIFI_LOG_WARN("clear_blacklist: sta_allow failed for sta=%s bssid=%s",
++                                 mac_str.c_str(), kv.first.c_str());
++                all_ok = false;
++            }
++        }
++    }
++    std::remove(denied_stas_path(m_radio_info.iface_name).c_str());
++    return all_ok;
++}
++
++bool ap_wlan_hal_onewifi::sta_disassoc(int8_t vap_id, const std::string &mac, uint32_t reason)
++{
++    ONEWIFI_LOG_INFO("sta_disassoc: vap_id=%d mac=%s reason=%u", int(vap_id), mac.c_str(), reason);
++
++    wifi_bus_desc_t *bus_desc = get_bus_descriptor();
++    if (!bus_desc || !bus_desc->bus_set_fn) {
++        ONEWIFI_LOG_ERROR("sta_disassoc: bus_set_fn unavailable");
++        return false;
++    }
++
++    auto vap_it = m_radio_info.available_vaps.find(vap_id);
++    if (vap_it == m_radio_info.available_vaps.end()) {
++        ONEWIFI_LOG_ERROR("sta_disassoc: unknown vap_id=%d", int(vap_id));
++        return false;
++    }
++    const std::string &vap_mac = vap_it->second.mac;
++    unsigned int vap_index = UINT_MAX;
++    for (unsigned int i = 0; i < m_data_model->get_num_bss(); i++) {
++        const em_bss_info_t *bss = m_data_model->get_bss_info(i);
++        if (bss && tlvf::mac_to_string(bss->bssid.mac) == vap_mac) {
++            vap_index = bss->vap_index;
++            break;
++        }
++    }
++    if (vap_index == UINT_MAX) {
++        ONEWIFI_LOG_ERROR("sta_disassoc: vap_index not found for vap_id=%d", int(vap_id));
++        return false;
++    }
++
++    /* Format: "vap_index-mac-timeout_seconds" (timeout=0 → immediate kick) */
++    char kick_str[64];
++    snprintf(kick_str, sizeof(kick_str), "%u-%s-0", vap_index, mac.c_str());
++
++    ONEWIFI_LOG_DEBUG("sta_disassoc: kick_str=%s", kick_str);
++
++    raw_data_t bus_data;
++    memset(&bus_data, 0, sizeof(bus_data));
++    bus_data.data_type      = bus_data_type_string;
++    bus_data.raw_data.bytes = kick_str;
++    bus_data.raw_data_len   = strlen(kick_str);
++    bus_error_t rc = bus_desc->bus_set_fn(m_bus_hdl_ptr, ONEWIFI_WEBCONFIG_KICK_MAC, &bus_data);
++    if (rc != bus_error_success) {
++        ONEWIFI_LOG_WARN("sta_disassoc: bus_set_fn failed vap=%u mac=%s rc=%d",
++                         vap_index, mac.c_str(), rc);
++    }
++    return (rc == bus_error_success);
++}
++
++bool ap_wlan_hal_onewifi::sta_deauth(int8_t vap_id, const std::string &mac, uint32_t reason)
++{
++    ONEWIFI_LOG_INFO("sta_deauth: vap_id=%d mac=%s reason=%u", int(vap_id), mac.c_str(), reason);
++
++    wifi_bus_desc_t *bus_desc = get_bus_descriptor();
++    if (!bus_desc || !bus_desc->bus_set_fn) {
++        ONEWIFI_LOG_ERROR("sta_deauth: bus_set_fn unavailable");
++        return false;
++    }
++
++    auto vap_it = m_radio_info.available_vaps.find(vap_id);
++    if (vap_it == m_radio_info.available_vaps.end()) {
++        ONEWIFI_LOG_ERROR("sta_deauth: unknown vap_id=%d", int(vap_id));
++        return false;
++    }
++    const std::string &vap_mac = vap_it->second.mac;
++    unsigned int vap_index = UINT_MAX;
++    for (unsigned int i = 0; i < m_data_model->get_num_bss(); i++) {
++        const em_bss_info_t *bss = m_data_model->get_bss_info(i);
++        if (bss && tlvf::mac_to_string(bss->bssid.mac) == vap_mac) {
++            vap_index = bss->vap_index;
++            break;
++        }
++    }
++    if (vap_index == UINT_MAX) {
++        ONEWIFI_LOG_ERROR("sta_deauth: vap_index not found for vap_id=%d", int(vap_id));
++        return false;
++    }
++
++    char kick_str[64];
++    snprintf(kick_str, sizeof(kick_str), "%u-%s-0", vap_index, mac.c_str());
++
++    ONEWIFI_LOG_DEBUG("sta_deauth: kick_str=%s", kick_str);
++
++    raw_data_t bus_data;
++    memset(&bus_data, 0, sizeof(bus_data));
++    bus_data.data_type      = bus_data_type_string;
++    bus_data.raw_data.bytes = kick_str;
++    bus_data.raw_data_len   = strlen(kick_str);
++    bus_error_t rc = bus_desc->bus_set_fn(m_bus_hdl_ptr, ONEWIFI_WEBCONFIG_KICK_MAC, &bus_data);
++    if (rc != bus_error_success) {
++        ONEWIFI_LOG_WARN("sta_deauth: bus_set_fn failed vap=%u mac=%s rc=%d",
++                         vap_index, mac.c_str(), rc);
++    }
++    return (rc == bus_error_success);
++}
++
++bool ap_wlan_hal_onewifi::sta_bss_steer(const sBtmRequestParams &params)
++{
++    wifi_bus_desc_t *bus_desc = get_bus_descriptor();
++    if (!bus_desc || !bus_desc->bus_set_fn) {
++        ONEWIFI_LOG_ERROR("sta_bss_steer: bus descriptor unavailable");
++        return false;
++    }
++
++    auto vap_it = m_radio_info.available_vaps.find(params.vap_id);
++    if (vap_it == m_radio_info.available_vaps.end()) {
++        ONEWIFI_LOG_ERROR("sta_bss_steer: unknown vap_id=%d", int(params.vap_id));
++        return false;
++    }
++    const std::string &vap_mac_str = vap_it->second.mac;
++
++    /* Resolve OneWifi global vap_index by matching BSSID in data model */
++    unsigned int vap_index = UINT_MAX;
++    for (unsigned int i = 0; i < m_data_model->get_num_bss(); i++) {
++        const em_bss_info_t *bss = m_data_model->get_bss_info(i);
++        if (bss && tlvf::mac_to_string(bss->bssid.mac) == vap_mac_str) {
++            vap_index = bss->vap_index;
++            break;
++        }
++    }
++    if (vap_index == UINT_MAX) {
++        ONEWIFI_LOG_ERROR("sta_bss_steer: vap_index not found for mac=%s", vap_mac_str.c_str());
++        return false;
++    }
++
++    /* Build 802.11 WNM BTM Request action frame.
++     * Overlay ieee80211_mgmt on frame_data (following dm_easy_mesh_agent pattern) to write
++     * canonical fields, then memmove &u.action to frame_data[0] to strip the MAC header stub. */
++    const size_t nbr_len   = params.pref_list_included ? sizeof(em_80211_neighbor_report_t) : 0;
++    /* category(1) + bss_tm_req fixed fields: action(1)+dialog_token(1)+req_mode(1)+disassoc_timer(2)+validity_interval(1) = 6 bytes */
++    static constexpr size_t BTM_REQ_FIXED = 1 + 1 + 1 + 1 + 2 + 1;
++    const size_t frame_len = BTM_REQ_FIXED + nbr_len;
++    /* Over-allocate so ieee80211_mgmt overlay on frame_data doesn't go out of bounds */
++    std::vector<uint8_t> buf(sizeof(action_frame_params_t) + sizeof(struct ieee80211_mgmt) + nbr_len, 0);
++
++    auto *aframe         = reinterpret_cast<action_frame_params_t *>(buf.data());
++    aframe->ap_index     = vap_index;
++    memcpy(aframe->dest_addr, params.mac.oct, sizeof(aframe->dest_addr));
++    aframe->frequency    = 0;
++    aframe->wait_time_ms = 0;
++    aframe->frame_len    = static_cast<unsigned int>(frame_len);
++
++    static uint8_t s_dialog_token = 0;
++    if (++s_dialog_token == 0) s_dialog_token = 1;  /* skip 0 per 802.11 */
++
++    /* Overlay ieee80211_mgmt on frame_data to use canonical field names */
++    auto *mgmt = reinterpret_cast<struct ieee80211_mgmt *>(aframe->frame_data);
++    mgmt->u.action.category                      = WLAN_ACTION_WNM;
++    mgmt->u.action.u.bss_tm_req.action           = WLAN_WNM_BTM_REQUEST;
++    mgmt->u.action.u.bss_tm_req.dialog_token     = s_dialog_token;
++
++    em_80211_btm_req_reqmode_t req_mode = {};
++    req_mode.pref_candidate_list_inc = params.pref_list_included ? 1 : 0;
++    req_mode.btm_abridged            = params.abridged           ? 1 : 0;
++    req_mode.btm_disassoc_imminent   = params.disassoc_imminent  ? 1 : 0;
++    mgmt->u.action.u.bss_tm_req.req_mode         = *reinterpret_cast<uint8_t *>(&req_mode);
++
++    /* disassoc_timer is a byte array in ieee80211.h; copy the LE value into it. */
++    uint16_t dtimer = htole16(static_cast<uint16_t>(
++                          std::max(0.0f, roundf(params.disassoc_timer_btt))));
++    memcpy(&mgmt->u.action.u.bss_tm_req.disassoc_timer, &dtimer, sizeof(dtimer));
++    mgmt->u.action.u.bss_tm_req.validity_interval = static_cast<uint8_t>(params.valid_int_btt);
++
++    if (params.pref_list_included) {
++        auto *nbr = reinterpret_cast<em_80211_neighbor_report_t *>(
++                        mgmt->u.action.u.bss_tm_req.variable);
++        nbr->elem_id     = 52;
++        nbr->length      = 13;
++        memcpy(nbr->bssid, params.bssid.oct, sizeof(nbr->bssid));
++        nbr->bssid_info  = 0;
++        nbr->op_class    = static_cast<uint8_t>(params.oper_class);
++        nbr->channel_num = static_cast<uint8_t>(params.chan);
++        nbr->phy_type    = 0;
++    }
++
++    /* Shift action payload to start of frame_data, removing the 24-byte MAC header stub */
++    memmove(aframe->frame_data, &mgmt->u.action, frame_len);
++    buf.resize(sizeof(action_frame_params_t) + frame_len);
++
++    char path[100];
++    snprintf(path, sizeof(path), "Device.WiFi.AccessPoint.%u.RawFrame.Mgmt.Action.Tx",
++             vap_index + 1);
++
++    raw_data_t bus_data     = {};
++    bus_data.data_type      = bus_data_type_bytes;
++    bus_data.raw_data.bytes = buf.data();
++    bus_data.raw_data_len   = buf.size();
++
++    bus_error_t rc = bus_desc->bus_set_fn(m_bus_hdl_ptr, path, &bus_data);
++    if (rc != bus_error_success) {
++        ONEWIFI_LOG_ERROR("sta_bss_steer: bus_set_fn('%s') failed rc=%d",
++                          path, static_cast<int>(rc));
++        return false;
++    }
++
++    ONEWIFI_LOG_INFO("sta_bss_steer: BTMRequest sent sta=%s target=%s vap_index=%u",
++                     tlvf::mac_to_string(params.mac).c_str(),
++                     tlvf::mac_to_string(params.bssid).c_str(),
++                     vap_index);
++    return true;
++}
++
++bool ap_wlan_hal_onewifi::update_bss_hidden_ssid(const sMacAddr &bssid, bool ssid_advertisement)
++{
++    // Stub: UCI update only (no hostapd.conf access on this HAL)
++    LOG(DEBUG) << "update_bss_hidden_ssid: bssid=" << bssid
++               << " ssid_advertisement=" << ssid_advertisement;
++    return true;
++}
++
++bool ap_wlan_hal_onewifi::set_mapc_valid_coap_list(
++    const sMacAddr &local_bssid,
++    const std::vector<sMacAddr> &permitted_remote_bssids)
++{
++    // Stub: UCI update only (no hostapd.conf access on this HAL)
++    LOG(DEBUG) << "Not Implemented : set_mapc_valid_coap_list: bssid=" << local_bssid;
++    return true;
++}
++
++bool ap_wlan_hal_onewifi::set_mapc_sta(
++    const sMacAddr &sharing_bssid,
++    uint8_t cotdma_enabled,
++    const sMacAddr &shared_bssid)
++{
++    // Stub: UCI update only (no hostapd.conf access on this HAL)
++    LOG(DEBUG) << "Not Implemented : set_mapc_sta: bssid=" << sharing_bssid;
++    return true;
++}
++
++bool ap_wlan_hal_onewifi::send_cotdma_e2e_config(
++    const sMacAddr &cotdma_local_bssid, uint8_t config_mode, uint16_t qmid,
++    const sMacAddr &cotdma_peer_bssid, const sMacAddr &cotdma_peer_bsta)
++{
++    // Stub: UCI update only (no hostapd.conf access on this HAL)
++    LOG(DEBUG) << "Not Implemented : send_cotdma_e2e_config: bssid=" << cotdma_local_bssid;
++    return true;
++}
++
++bool ap_wlan_hal_onewifi::configure_sp_rule(const sSpRuleConfig &cfg)
++{
++    LOG(DEBUG) << "Not Implemented : configure_sp_rule: rule_id=" << cfg.rule_id;
++    return false;
++}
++
++bool ap_wlan_hal_onewifi::update_vap_credentials(
++    std::list<son::wireless_utils::sBssInfoConf> &bss_info_conf_list,
++    const std::string &backhaul_wps_ssid, const std::string &backhaul_wps_passphrase,
++    const std::string &bridge_ifname)
++{
++    ONEWIFI_LOG_INFO("update_vap_credentials: radio=%s num_bss=%zu",
++                     get_iface_name().c_str(), bss_info_conf_list.size());
++
++    // Hoisted once — constant for the lifetime of this function.
++    const std::string radio_mac_str = get_radio_mac();
++    if (radio_mac_str.empty()) {
++        ONEWIFI_LOG_ERROR("update_vap_credentials: failed to get radio MAC for %s",
++                          get_iface_name().c_str());
++        return false;
++    }
++
++    // Build M2 control radio config structure for OneWifi
++    m2ctrl_radioconfig m2_cfg = {};
++    unsigned int bss_idx = 0;
++
++    // Track haul types covered by the incoming config list so that remaining
++    // active VAPs can be disabled afterward.
++    std::unordered_set<int> configured_haul_types;
++
++    for (const auto &bss_info : bss_info_conf_list) {
++        if (bss_idx >= EM_MAX_BSS_PER_RADIO) {
++            ONEWIFI_LOG_ERROR("Exceeded maximum number of BSS per radio (%d)", EM_MAX_BSS_PER_RADIO);
++            break;
++        }
++
++        // Resolve haul type first — needed for both disable and configure paths.
++        // Only mark the type covered when the haul is definitively known; a failed label
++        // lookup does NOT cover em_haul_type_fronthaul so the DM disable pass handles it.
++        em_haul_type_t haul = em_haul_type_fronthaul;
++        bool haul_type_known = false;
++        if (!bss_info.vap_label.empty()) {
++            em_haul_type_t resolved = bwl::get_haul_type_from_label(bss_info.vap_label);
++            if (resolved != EM_HAUL_TYPE_INVALID) {
++                haul = resolved;
++                haul_type_known = true;
++            } else {
++                ONEWIFI_LOG_WARN("BSS[%u]: vap_label='%s' not in StaticVapMAP.json, haul type unknown",
++                                 bss_idx, bss_info.vap_label.c_str());
++            }
++        } else if (bss_info.backhaul) {
++            haul = em_haul_type_backhaul;
++            haul_type_known = true;
++        } else {
++            // No vap_label and not backhaul — treat as fronthaul and mark it covered.
++            haul_type_known = true;
++        }
++
++        if (bss_info.teardown) {
++            ONEWIFI_LOG_DEBUG("BSS[%u]: skipping teardown entry (haul=%u known=%d)",
++                              bss_idx, haul, haul_type_known);
++            continue;
++        }
++
++        // Use backhaul WPS SSID for backhaul VAPs
++        const std::string &ssid = bss_info.backhaul ? backhaul_wps_ssid : bss_info.ssid;
++        if (ssid.empty()) {
++            ONEWIFI_LOG_DEBUG("BSS[%u]: skipping entry with empty SSID", bss_idx);
++            continue;
++        }
++
++        beerocks::string_utils::copy_string(m2_cfg.ssid[bss_idx], ssid.c_str(),
++                                            sizeof(m2_cfg.ssid[bss_idx]));
++
++        // Copy password/network key - use backhaul WPS passphrase for backhaul VAPs
++        const std::string &password = bss_info.backhaul ? backhaul_wps_passphrase : bss_info.network_key;
++        beerocks::string_utils::copy_string(m2_cfg.password[bss_idx], password.c_str(),
++                                            sizeof(m2_cfg.password[bss_idx]));
++
++        // Set security mode based on authentication type from BSS info
++        // WSC authentication type is a bitmask, so check for combinations
++        uint16_t auth_type = static_cast<uint16_t>(bss_info.authentication_type);
++
++        // authtype[] must carry EM_AUTH_* bitmask values — translate_auth_type_from_easymesh()
++        // in the OneWifi easymesh translator switches on these defines, not wifi_security_modes_t.
++        if ((auth_type & WSC::eWscAuth::WSC_AUTH_WPA2PSK) &&
++            (auth_type & (WSC::eWscAuth::WSC_AUTH_SAE | WSC::eWscAuth::WSC_AUTH_SAE_AKM24))) {
++            m2_cfg.authtype[bss_idx] = EM_AUTH_WPA3_TRANSITION;
++            ONEWIFI_LOG_DEBUG("BSS[%u]: authtype=EM_AUTH_WPA3_TRANSITION (WPA2-PSK + SAE)", bss_idx);
++        }
++        else if ((auth_type & WSC::eWscAuth::WSC_AUTH_WPAPSK) &&
++                 (auth_type & WSC::eWscAuth::WSC_AUTH_WPA2PSK)) {
++            m2_cfg.authtype[bss_idx] = EM_AUTH_WPAPSK | EM_AUTH_WPA2PSK;
++            ONEWIFI_LOG_DEBUG("BSS[%u]: authtype=EM_AUTH_WPAPSK|EM_AUTH_WPA2PSK (WPA+WPA2)", bss_idx);
++        }
++        else if (auth_type & (WSC::eWscAuth::WSC_AUTH_SAE | WSC::eWscAuth::WSC_AUTH_SAE_AKM24)) {
++            m2_cfg.authtype[bss_idx] = EM_AUTH_WPA3_PERSONAL;
++            ONEWIFI_LOG_DEBUG("BSS[%u]: authtype=EM_AUTH_WPA3_PERSONAL (SAE only)", bss_idx);
++        }
++        else if (auth_type & WSC::eWscAuth::WSC_AUTH_WPA2PSK) {
++            m2_cfg.authtype[bss_idx] = EM_AUTH_WPA2PSK;
++            ONEWIFI_LOG_DEBUG("BSS[%u]: authtype=EM_AUTH_WPA2PSK", bss_idx);
++        }
++        else if (auth_type & WSC::eWscAuth::WSC_AUTH_WPAPSK) {
++            m2_cfg.authtype[bss_idx] = EM_AUTH_WPAPSK;
++            ONEWIFI_LOG_DEBUG("BSS[%u]: authtype=EM_AUTH_WPAPSK", bss_idx);
++        }
++        else {
++            m2_cfg.authtype[bss_idx] = EM_AUTH_WPA2PSK;
++            ONEWIFI_LOG_WARN("BSS[%u]: Unknown/invalid auth type 0x%x, defaulting to EM_AUTH_WPA2PSK",
++                             bss_idx, auth_type);
++        }
++
++        m2_cfg.enable[bss_idx]   = true;
++        m2_cfg.haultype[bss_idx] = haul;
++        tlvf::mac_from_string(m2_cfg.radio_mac[bss_idx], radio_mac_str);
+ 
+-#include <easylogging++.h>
++        // If M2 assigns an MLD group, write directly into the pre-allocated static slot
++        // so the translator sets mld_enable via get_ap_mld_frm_haul_type() when encoding.
++        // If no MLD ID or MLD is disabled, clear any stale entry for this haul_type.
++        // Skip if haul_type is unknown — haul would be the fronthaul default, not the real type.
++        if (haul_type_known) {
++            // mld_id is always "" or std::to_string(int8_t_value) — set by ap_manager before this call.
++            const char *freq_str =
++                (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_24G) ? "2.4G" :
++                (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_5G ||
++                 m_radio_info.frequency_band == beerocks::eFreqType::FREQ_5GL ||
++                 m_radio_info.frequency_band == beerocks::eFreqType::FREQ_5GH) ? "5G" :
++                (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_6G)  ? "6G" : "unknown";
++            ONEWIFI_LOG_INFO("M2 flow: ssid=%s mld_id=%s haul_type=%u freq=%s",
++                             ssid.c_str(), bss_info.mld_id.c_str(), static_cast<unsigned>(haul), freq_str);
++            // Only write the slot on the first BSS for this haul_type; duplicate haul entries
++            // in the same M2 (structurally invalid) must not overwrite the first one.
++            if (configured_haul_types.count(static_cast<int>(haul)) == 0) {
++                if (!bss_info.mld_id.empty() &&
++                    static_cast<int8_t>(std::stoi(bss_info.mld_id)) != beerocks::DISABLED_MLDUNIT) {
++                    em_ap_mld_info_t ap_mld = {};
++                    snprintf(ap_mld.ssid, sizeof(ap_mld.ssid), "%s", ssid.c_str());
++                    ap_mld.haul_type = haul;
++                    ap_mld.str = true;
++                    memcpy(ap_mld.affiliated_ap[0].ruid.mac, m2_cfg.radio_mac[bss_idx],
++                           sizeof(mac_address_t));
++                    ap_mld.num_affiliated_ap = 1;
++                    m_data_model->set_ap_mld_slot(haul, ap_mld);
++                    ONEWIFI_LOG_INFO("M2 flow: ssid=%s mld_id=%s GROUP haul_type=%u freq=%s",
++                                     ssid.c_str(), bss_info.mld_id.c_str(), static_cast<unsigned>(haul), freq_str);
++                } else {
++                    m_data_model->clear_ap_mld_slot(haul);
++                    ONEWIFI_LOG_INFO("M2 flow: ssid=%s mld_id=%s UNGROUP haul_type=%u freq=%s",
++                                     ssid.c_str(), bss_info.mld_id.c_str(), static_cast<unsigned>(haul), freq_str);
++                }
++            }
++            configured_haul_types.insert(static_cast<int>(haul));
++        }
+ 
+-namespace bwl {
+-namespace onewifi {
++        ONEWIFI_LOG_INFO("BSS[%u]: ssid='%s' auth=%u enable=%u haul=%u radio_mac=%s",
++                         bss_idx, m2_cfg.ssid[bss_idx], m2_cfg.authtype[bss_idx],
++                         m2_cfg.enable[bss_idx], m2_cfg.haultype[bss_idx],
++                         radio_mac_str.c_str());
+ 
+-ap_wlan_hal_onewifi::ap_wlan_hal_onewifi(std::string iface_name, hal_event_cb_t callback,
+-                                         const beerocks::bpl::BPL_WLAN_IFACE &iface_config,
+-                                         hal_conf_t hal_conf)
+-    : base_wlan_hal(HALType::AccessPoint, iface_name, IfaceType::Intel, callback, hal_conf),
+-      base_wlan_hal_onewifi(HALType::AccessPoint, iface_name, callback, iface_config, hal_conf)
+-{
+-}
++        bss_idx++;
++    }
+ 
+-ap_wlan_hal_onewifi::~ap_wlan_hal_onewifi()
+-{
+-}
++    // Disable active DM BSSes on this radio whose haul type was not covered by the incoming list.
++    // Use WPA3_PERSONAL for disable slots — valid on all bands and required on 6 GHz.
++    {
++        mac_address_t ruid_mac = {};
++        tlvf::mac_from_string(ruid_mac, radio_mac_str);
++        for (unsigned int i = 0; i < m_data_model->get_num_bss(); i++) {
++            em_bss_info_t *bss = m_data_model->get_bss_info(i);
++            if (!bss) continue;
++            if (bss->vap_mode != em_vap_mode_ap) continue;
++            if (!bss->enabled) continue;
++            if (!bss_belongs_to_radio(bss, ruid_mac)) continue;
++            if (configured_haul_types.count(static_cast<int>(bss->id.haul_type))) continue;
++            if (bss_idx >= EM_MAX_BSS_PER_RADIO) {
++                ONEWIFI_LOG_WARN("BSS slot limit reached while adding disable entries");
++                break;
++            }
++            m2_cfg.enable[bss_idx]   = false;
++            m2_cfg.haultype[bss_idx] = bss->id.haul_type;
++            tlvf::mac_from_string(m2_cfg.radio_mac[bss_idx], radio_mac_str);
++            // Use "teardown" SSID, WPA3_PERSONAL authtype (valid on all bands, required on 6 GHz),
++            // and a MIN_PWD_LEN-safe placeholder password so the webconfig encoder passes validation.
++            beerocks::string_utils::copy_string(m2_cfg.ssid[bss_idx], "teardown",
++                                                sizeof(m2_cfg.ssid[bss_idx]));
++            m2_cfg.authtype[bss_idx] = EM_AUTH_WPA3_PERSONAL;
++            beerocks::string_utils::copy_string(m2_cfg.password[bss_idx], "disabled1",
++                                                sizeof(m2_cfg.password[bss_idx]));
++            ONEWIFI_LOG_INFO("BSS[%u]: disabling vap='%s' haul=%u",
++                             bss_idx, bss->bssid.name, bss->id.haul_type);
++            bss_idx++;
++        }
++    }
+ 
+-bool ap_wlan_hal_onewifi::enable()
+-{
+-    // TODO: Enable AP VAP via OneWifi Rbus
+-    return true;
++    m2_cfg.noofbssconfig = bss_idx;
++
++    if (bss_idx == 0) {
++        ONEWIFI_LOG_WARN("No BSS configurations to apply");
++        return true;
++    }
++
++    ONEWIFI_LOG_INFO("Total BSS configurations prepared: %u", bss_idx);
++
++    // Use refresh_onewifi_subdoc to encode and send VAP configuration to OneWifi
++    // Determine subdoc type based on radio frequency band
++    webconfig_subdoc_type_t subdoc_type;
++    const char *subdoc_name;
++
++    if (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_24G) {
++        subdoc_type = webconfig_subdoc_type_vap_24G;
++        subdoc_name = "VAP_2.4G";
++    } else if (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_5G) {
++        subdoc_type = webconfig_subdoc_type_vap_5G;
++        subdoc_name = "VAP_5G";
++    } else if (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_6G) {
++        subdoc_type = webconfig_subdoc_type_vap_6G;
++        subdoc_name = "VAP_6G";
++    } else {
++        ONEWIFI_LOG_ERROR("Unknown frequency band: %d", m_radio_info.frequency_band);
++        return false;
++    }
++
++    ONEWIFI_LOG_INFO("Sending %s subdoc with %u BSS configurations to OneWifi",
++                     subdoc_name, bss_idx);
++
++    // Send configuration to OneWifi via webconfig encoding and bus
++    bool result = refresh_onewifi_subdoc(subdoc_name, subdoc_type, &m2_cfg, nullptr);
++
++    if (result) {
++        // Cache for reuse by handle_mld_reconfig (LINK_ADD/LINK_REMOVE without re-running M2).
++        m_data_model->set_cached_m2_cfg(m2_cfg);
++        ONEWIFI_LOG_INFO("Successfully updated VAP credentials for radio %s",
++                         get_iface_name().c_str());
++        for (const auto &bss_info : bss_info_conf_list) {
++            if (!bss_info.backhaul || bss_info.teardown)
++                continue;
++            son::wireless_utils::sBssInfoConf bh_cred = bss_info;
++            if (!backhaul_wps_ssid.empty())
++                bh_cred.ssid = backhaul_wps_ssid;
++            if (!backhaul_wps_passphrase.empty())
++                bh_cred.network_key = backhaul_wps_passphrase;
++            if (!beerocks::bpl::bpl_cfg_set_sta_vap_bh_credentials("", bh_cred, "")) {
++                ONEWIFI_LOG_WARN("Failed to persist backhaul credentials to qmesh.json");
++            } else {
++                ONEWIFI_LOG_INFO("Persisted backhaul credentials to qmesh.json ssid='%s'",
++                                 bh_cred.ssid.c_str());
++            }
++            break;
++        }
++
++        // In GW mode there is no wireless backhaul: send a mesh_backhaul_sta subdoc
++        // with enable=false to keep the mesh_sta VAPs disabled so they do not appear
++        // as STA-mode entries in the DataElements topology.
++        int mgmt_mode = beerocks::bpl::cfg_get_management_mode();
++        bool is_gw_mode = (mgmt_mode == BPL_MGMT_MODE_MULTIAP_CONTROLLER_AGENT ||
++                           mgmt_mode == BPL_MGMT_MODE_NONPRPL_CONTROLLER_AGENT);
++        if (is_gw_mode) {
++            ONEWIFI_LOG_INFO("GW mode: sending mesh_backhaul_sta disable subdoc after M2 VAP apply");
++            m2ctrl_radioconfig bsta_cfg = {};
++            bsta_cfg.noofbssconfig  = 1;
++            bsta_cfg.haultype[0]    = em_haul_type_backhaul;
++            bsta_cfg.enable[0]      = false;
++            bsta_cfg.authtype[0]    = wifi_security_mode_wpa3_personal;
++            /* SSID and password are placeholder values — OneWifi ignores them when enable=false.
++             * They must be non-empty strings to pass OneWifi's subdoc validation. */
++            beerocks::string_utils::copy_string(bsta_cfg.ssid[0], "teardown",
++                                                sizeof(bsta_cfg.ssid[0]));
++            beerocks::string_utils::copy_string(bsta_cfg.password[0], "disabled1",
++                                                sizeof(bsta_cfg.password[0]));
++            if (!refresh_onewifi_subdoc("bSTA_disable", webconfig_subdoc_type_mesh_backhaul_sta,
++                                        &bsta_cfg, nullptr)) {
++                ONEWIFI_LOG_WARN("GW mode: failed to send mesh_backhaul_sta disable subdoc");
++            }
++        }
++    } else {
++        ONEWIFI_LOG_ERROR("Failed to update VAP credentials for radio %s",
++                          get_iface_name().c_str());
++    }
++
++    return result;
+ }
+ 
+-bool ap_wlan_hal_onewifi::disable()
++bool ap_wlan_hal_onewifi::refresh_onewifi_subdoc(const char *logname, webconfig_subdoc_type_t type,
++                                                 m2ctrl_radioconfig *m2_cfg,
++                                                 void *policy_config)
+ {
+-    // TODO: Disable AP VAP via OneWifi Rbus
+-    return true;
++    ONEWIFI_LOG_INFO("refresh_onewifi_subdoc: %s type=%d", logname, type);
++
++    // Bus connection is already open from attach(); no re-open needed here.
++
++    // Get bus descriptor for sending data
++    wifi_bus_desc_t *desc = get_bus_descriptor();
++    if (!desc) {
++        ONEWIFI_LOG_ERROR("Bus descriptor is NULL, cannot send subdoc");
++        return false;
++    }
++    // Initialize webconfig for encoding
++    webconfig_external_easymesh_t ext_data;
++    webconfig_t config;
++    memset(&ext_data, 0, sizeof(webconfig_external_easymesh_t));
++    memset(&config, 0, sizeof(webconfig_t));
++    
++    // Note: For encoding (not decoding), we need to pass m2_cfg and policy_config
++    // So we can't use init_webconfig_for_decode() directly. Instead, we initialize
++    // the protocol with the encode-specific parameters, then init the config.
++    webconfig_proto_easymesh_init(&ext_data,
++                                  m_data_model.get(),
++                                  m2_cfg,
++                                  policy_config,
++                                  onewifi_data_model_t::get_num_radios,
++                                  onewifi_data_model_t::set_num_radios,
++                                  onewifi_data_model_t::get_num_op_class,
++                                  onewifi_data_model_t::set_num_op_class,
++                                  onewifi_data_model_t::get_num_bss,
++                                  onewifi_data_model_t::set_num_bss,
++                                  onewifi_data_model_t::get_device_info,
++                                  onewifi_data_model_t::get_network_info,
++                                  onewifi_data_model_t::get_radio_info,
++                                  onewifi_data_model_t::get_ieee_1905_security_info,
++                                  onewifi_data_model_t::get_bss_info,
++                                  onewifi_data_model_t::get_op_class_info,
++                                  onewifi_data_model_t::get_first_sta_info,
++                                  onewifi_data_model_t::get_next_sta_info,
++                                  onewifi_data_model_t::get_sta_info,
++                                  onewifi_data_model_t::put_sta_info,
++                                  onewifi_data_model_t::get_bss_info_with_mac,
++                                  onewifi_data_model_t::put_scan_results,
++                                  onewifi_data_model_t::update_ap_mld_info,
++                                  onewifi_data_model_t::update_bsta_mld_info,
++                                  onewifi_data_model_t::update_assoc_sta_mld_info,
++                                  onewifi_data_model_t::get_ap_mld_frm_haul_type,
++                                  onewifi_data_model_t::get_radio_cap_info);
++    
++    config.initializer = webconfig_initializer_onewifi;
++    config.apply_data  = webconfig_dummy_apply;
++
++    if (webconfig_init(&config) != webconfig_error_none) {
++        ONEWIFI_LOG_ERROR("Failed to initialize webconfig");
++        return false;
++    }
++
++    // Encode M2 configuration to OneWifi format
++    std::string encoded_owned;
++    ONEWIFI_LOG_INFO("Calling webconfig_easymesh_encode for type=%d", type);
++    if (!safe_webconfig_encode(&config, &ext_data, type, encoded_owned)) {
++        ONEWIFI_LOG_ERROR("Failed to encode webconfig subdoc: type=%d", type);
++        ONEWIFI_LOG_ERROR("Data model state: num_radios=%u num_bss=%u",
++                          m_data_model->get_num_radios(), m_data_model->get_num_bss());
++        return false;
++    }
++
++    ONEWIFI_LOG_INFO("Subdoc encode success, length=%zu", encoded_owned.size());
++
++    // The EasyMesh encoder reads AutoChannelEnabled from the decoded radio oper
++    // params, but the EasyMesh translator never sets that field from our data
++    // model — so it retains whatever OneWifi last pushed northbound (typically
++    // true at boot).  Patch it to the value we actually want before sending.
++    //
++    // The cJSON encoder emits a tab between the colon and the value, e.g.:
++    //   "AutoChannelEnabled":\ttrue
++    // so we locate the key, skip past ':' plus any whitespace, then replace
++    // the boolean literal in-place.
++    if (type == webconfig_subdoc_type_radio ||
++        type == webconfig_subdoc_type_radio_24G ||
++        type == webconfig_subdoc_type_radio_5G  ||
++        type == webconfig_subdoc_type_radio_6G) {
++        const std::string key     = "\"AutoChannelEnabled\":";
++        const std::string want    = m_auto_channel_enabled ? "true" : "false";
++        const std::string unwant  = m_auto_channel_enabled ? "false" : "true";
++        int patches = 0;
++        std::string::size_type pos = 0;
++        while ((pos = encoded_owned.find(key, pos)) != std::string::npos) {
++            // Advance past the key and any whitespace (tabs/spaces).
++            std::string::size_type val_start = pos + key.size();
++            while (val_start < encoded_owned.size() &&
++                   (encoded_owned[val_start] == ' ' || encoded_owned[val_start] == '\t')) {
++                ++val_start;
++            }
++            // Replace the unwanted literal if present; leave alone if already correct.
++            if (encoded_owned.compare(val_start, unwant.size(), unwant) == 0) {
++                encoded_owned.replace(val_start, unwant.size(), want);
++                ++patches;
++            }
++            pos = val_start + want.size();
++        }
++        ONEWIFI_LOG_INFO("refresh_onewifi_subdoc: AutoChannelEnabled patched to %s (%d occurrence(s)) for type=%d",
++                         want.c_str(), patches, type);
++    }
++
++    // Prepare bus data
++    raw_data_t l_bus_data = {};
++    memset(&l_bus_data, 0, sizeof(raw_data_t));
++    l_bus_data.data_type      = bus_data_type_string;
++    l_bus_data.raw_data.bytes = const_cast<char *>(encoded_owned.c_str());
++    l_bus_data.raw_data_len   = encoded_owned.size();
++
++    // Send to OneWifi via bus
++    ONEWIFI_LOG_INFO("Sending subdoc to OneWifi via %s", WIFI_WEBCONFIG_DOC_DATA_SOUTH);
++    ONEWIFI_LOG_DEBUG("Subdoc data: type=%d len=%u", l_bus_data.data_type, l_bus_data.raw_data_len);
++    ONEWIFI_LOG_DEBUG("Subdoc encoded content : %s", encoded_owned.c_str());
++
++    // Error 11 means invalid bus handle - verify and log bus handle state
++    ONEWIFI_LOG_DEBUG("About to call bus_set_fn with bus_hdl, state=%d", static_cast<int>(get_state()));
++
++    int bus_result = desc->bus_set_fn(m_bus_hdl_ptr, WIFI_WEBCONFIG_DOC_DATA_SOUTH, &l_bus_data);
++    bool success = (bus_result == 0);
++
++    if (success) {
++        ONEWIFI_LOG_INFO("Successfully sent %s subdoc to OneWifi", logname);
++    } else {
++        ONEWIFI_LOG_ERROR("Failed to send %s subdoc to OneWifi, bus_set_fn returned: %d", logname, bus_result);
++        ONEWIFI_LOG_ERROR("Bus state: %d, descriptor valid: %s", 
++                          static_cast<int>(get_state()),
++                          desc ? "yes" : "no");
++    }
++
++    return success;
+ }
+ 
+-bool ap_wlan_hal_onewifi::set_start_disabled(bool enable, int vap_id)
++bool ap_wlan_hal_onewifi::set_ap_metrics_reporting_interval(const uint8_t *policy_config,
++                                                             size_t policy_config_length)
+ {
+-    // TODO: Set start_disabled
+-    return true;
++    // Get current radio MAC
++    std::string radio_mac_str = get_radio_mac();
++    if (radio_mac_str.empty()) {
++        ONEWIFI_LOG_ERROR("send_ap_metrics_policy: Failed to get radio MAC for interface %s",
++                          get_iface_name().c_str());
++        return false;
++    }
++
++    mac_address_t radio_mac;
++    tlvf::mac_from_string(radio_mac, radio_mac_str);
++
++    if (!policy_config || policy_config_length != sizeof(em_policy_cfg_params_t)) {
++        ONEWIFI_LOG_ERROR("send_ap_metrics_policy: invalid policy config length=%zu",
++                          policy_config_length);
++        return false;
++    }
++
++    // The agent owns the policy state. Do not recreate it here, since doing so
++    // silently drops policy TLVs that are unrelated to AP metrics.
++    em_policy_cfg_params_t policy_cfg;
++    memcpy(&policy_cfg, policy_config, sizeof(policy_cfg));
++
++    // Keep the values in the action authoritative if the policy was built by
++    // an older caller, while preserving every other policy field.
++    // Each AP-manager instance owns one radio. Keep the matching per-radio
++    // metrics policy while leaving all global policy sections untouched.
++    const size_t radio_count = std::min<size_t>(policy_cfg.metrics_policy.radios_num,
++                                                 EM_MAX_RADIO_PER_AGENT);
++    bool matched_radio = false;
++    for (size_t index = 0; index < radio_count; ++index) {
++        if (memcmp(policy_cfg.metrics_policy.radios[index].ruid, radio_mac,
++                   sizeof(mac_address_t)) == 0) {
++            if (index != 0) {
++                policy_cfg.metrics_policy.radios[0] = policy_cfg.metrics_policy.radios[index];
++            }
++            matched_radio = true;
++            break;
++        }
++    }
++    if (!matched_radio) {
++        memset(&policy_cfg.metrics_policy.radios[0], 0,
++               sizeof(policy_cfg.metrics_policy.radios[0]));
++    }
++    policy_cfg.metrics_policy.radios_num = 1;
++    memcpy(policy_cfg.metrics_policy.radios[0].ruid, radio_mac, sizeof(mac_address_t));
++
++    ONEWIFI_LOG_INFO("send_ap_metrics_policy: Configured policy for current radio %s interval=%u",
++                     radio_mac_str.c_str(), policy_cfg.metrics_policy.interval);
++
++    // Use refresh_onewifi_subdoc which uses webconfig_proto_easymesh_init +
++    // webconfig_easymesh_encode internally. Pass em_policy_cfg_params_t as policy_config
++    // so the translation layer correctly populates the em_config JSON.
++    bool result = refresh_onewifi_subdoc("EMConfig",
++                                         webconfig_subdoc_type_em_config,
++                                         nullptr,
++                                         &policy_cfg);
++
++    if (result) {
++        ONEWIFI_LOG_INFO("send_ap_metrics_policy: Successfully sent AP metrics policy to OneWifi "
++                         "(radio=%s interval=%d sec)",
++                         radio_mac_str.c_str(), policy_cfg.metrics_policy.interval);
++    } else {
++        ONEWIFI_LOG_ERROR("send_ap_metrics_policy: Failed to send AP metrics policy to OneWifi");
++    }
++
++    return result;
+ }
+ 
+-bool ap_wlan_hal_onewifi::set_channel(int chan, beerocks::eWiFiBandwidth bw, int center_channel)
++void ap_wlan_hal_onewifi::on_sta_assoc_data(const char *json_str, unsigned int len, bool send_events)
+ {
+-    // TODO: Set channel via OneWifi Rbus
+-    return true;
++    if (!json_str || len == 0) return;
++
++    // Decode associated clients subdoc
++    unsigned int num_bss_before = m_data_model->get_num_bss();
++
++    webconfig_external_easymesh_t ext_data = {};
++    webconfig_t config = {};
++    if (!init_webconfig_for_decode(ext_data, config)) {
++        ONEWIFI_LOG_ERROR("on_sta_assoc_data: webconfig init failed");
++        return;
++    }
++
++    webconfig_subdoc_type_t type = webconfig_subdoc_type_associated_clients;
++    if (safe_webconfig_decode(&config, json_str, &ext_data, &type) != webconfig_error_none) {
++        ONEWIFI_LOG_ERROR("on_sta_assoc_data: safe_webconfig_decode failed");
++        return;
++    }
++
++    // WORKAROUND: Restore BSS count if changed during decode
++    unsigned int num_bss_after = m_data_model->get_num_bss();
++    if (num_bss_before != num_bss_after) {
++        ONEWIFI_LOG_WARN("on_sta_assoc_data: BSS count changed during decode (%u->%u), restoring", 
++                         num_bss_before, num_bss_after);
++        m_data_model->set_num_bss(num_bss_before);
++    }
++
++    // Get current radio MAC for filtering
++    std::string radio_mac_str = get_radio_mac();
++    if (radio_mac_str.empty()) {
++        ONEWIFI_LOG_ERROR("on_sta_assoc_data: Failed to get radio MAC");
++        return;
++    }
++    
++    mac_address_t current_radio_mac;
++    tlvf::mac_from_string(current_radio_mac, radio_mac_str);
++
++    // Process STAs from both assoc and disassoc maps
++    int processed_count = 0;
++    
++    // Process ASSOC map
++    em_sta_info_t *sta = m_data_model->get_first_sta_info(em_target_sta_map_assoc);
++    while (sta) {
++        if (process_sta_event(sta, current_radio_mac, sta->associated, send_events)) {
++            processed_count++;
++        }
++        sta = m_data_model->get_next_sta_info(sta, em_target_sta_map_assoc);
++    }
++    
++    // Process DISASSOC map
++    sta = m_data_model->get_first_sta_info(em_target_sta_map_disassoc);
++    while (sta) {
++        if (process_sta_event(sta, current_radio_mac, false, send_events)) {
++            processed_count++;
++        }
++        sta = m_data_model->get_next_sta_info(sta, em_target_sta_map_disassoc);
++    }
++    
++    ONEWIFI_LOG_INFO("on_sta_assoc_data: Processed %d STA %s for radio %s",
++                     processed_count, send_events ? "events" : "entries (no events)", get_iface_name().c_str());
++
++    // Notify Monitor HAL that STA data has been updated (after decoding is complete)
++    notify_monitor_hal(HalEventType::STA_DATA_UPDATED);
+ }
+ 
+-bool ap_wlan_hal_onewifi::sta_allow(const sMacAddr &mac, const sMacAddr &bssid)
++static uint8_t mld_modes_from_assoc_sta_info(const em_assoc_sta_mld_info_t &mld)
+ {
+-    // TODO: Add MAC to whitelist via OneWifi Rbus
+-    return true;
++    // Bit positions match AgentDB::sAssociatedStaMld::sMLDConfiguration::mode:
++    //   STR=0x80  NSTR=0x40  EMLSR=0x20  EMLMR=0x10
++    uint8_t modes = 0;
++    if (mld.str)   modes |= 0x80;
++    if (mld.nstr)  modes |= 0x40;
++    if (mld.emlsr) modes |= 0x20;
++    if (mld.emlmr) modes |= 0x10;
++    return modes;
+ }
+ 
+-bool ap_wlan_hal_onewifi::sta_deny(const sMacAddr &mac, const sMacAddr &bssid)
++static void fill_mld_assoc_params(sClientAssociationParams &params,
++                                  const em_assoc_sta_mld_info_t &mld)
+ {
+-    // TODO: Add MAC to blacklist via OneWifi Rbus
+-    return true;
++    params.is_mlo    = 1;
++    params.mlo_modes = mld_modes_from_assoc_sta_info(mld);
++    fill_mld_affiliated_links(params.num_affiliated_sta, params.affiliated_sta, mld);
+ }
+ 
+-bool ap_wlan_hal_onewifi::sta_disassoc(int8_t vap_id, const std::string &mac, uint32_t reason)
++bool ap_wlan_hal_onewifi::process_sta_event(em_sta_info_t *sta, const mac_address_t &current_radio_mac, bool is_connected, bool send_events)
+ {
+-    // TODO: Disassociate station via OneWifi Rbus
++    if (!sta) return false;
++
++    // Lookup BSS
++    em_bss_info_t *bss = m_data_model->get_bss_info_with_mac(sta->bssid);
++    if (!bss) {
++        ONEWIFI_LOG_DEBUG("process_sta_event: BSS not found for STA %02x:%02x:%02x:%02x:%02x:%02x",
++                          sta->id[0], sta->id[1], sta->id[2], sta->id[3], sta->id[4], sta->id[5]);
++        return false;
++    }
++
++    // Use helper for consistency with rest of codebase
++    if (!bss_belongs_to_radio(bss, current_radio_mac)) {
++        return false;
++    }
++
++    // Get physical interface name: MLO BSS → phy00-mldN; SLO BSS → mldN.
++    bool bss_is_mlo = m_data_model->is_bss_mlo(bss);
++    mac_address_t ap_mld_mac = {};
++    m_data_model->get_mld_mac(bss, ap_mld_mac);
++    ONEWIFI_LOG_DEBUG("iface_lookup: vap=%s ap_mld_mac=%02x:%02x:%02x:%02x:%02x:%02x is_mlo=%d",
++                      bss->bssid.name,
++                      ap_mld_mac[0], ap_mld_mac[1], ap_mld_mac[2],
++                      ap_mld_mac[3], ap_mld_mac[4], ap_mld_mac[5],
++                      (int)bss_is_mlo);
++    std::string physical_iface;
++    if (!m_data_model->get_vap_name_mapping(bss->bssid.name, bss_is_mlo, physical_iface)) {
++        physical_iface = bss->bssid.name;
++    }
++
++    // Get VAP ID
++    int8_t vap_id = get_vap_id_with_bss(physical_iface);
++    if (vap_id < 0) {
++        return false;
++    }
++
++    // Only push events if send_events is true
++    if (send_events) {
++        // Push appropriate AP event
++        if (is_connected) {
++            auto msg_buff = ALLOC_SMART_BUFFER(sizeof(sACTION_APMANAGER_CLIENT_ASSOCIATED_NOTIFICATION));
++            auto msg = reinterpret_cast<sACTION_APMANAGER_CLIENT_ASSOCIATED_NOTIFICATION *>(msg_buff.get());
++            LOG_IF(!msg, FATAL) << "Memory allocation failed!";
++            memset(msg_buff.get(), 0, sizeof(sACTION_APMANAGER_CLIENT_ASSOCIATED_NOTIFICATION));
++
++            memcpy(msg->params.mac.oct, sta->id, sizeof(mac_address_t));
++            memcpy(msg->params.bssid.oct, sta->bssid, sizeof(mac_address_t));
++            msg->params.vap_id = vap_id;
++
++            // Copy association frame if present; fall through to GetAssocRequest only
++            // when frame_body_len == 0 (no FrameData in JSON / zeroed placeholder from translator).
++            bool frame_ok = false;
++            if (sta->frame_body_len > 0 && sta->frame_body_len <= beerocks::message::ASSOCIATION_MAX_LENGTH) {
++                memcpy(msg->params.association_frame, sta->frame_body, sta->frame_body_len);
++                msg->params.association_frame_length = sta->frame_body_len;
++                frame_ok = true;
++                auto assoc_frame = assoc_frame::AssocReqFrame::parse(
++                    msg->params.association_frame, msg->params.association_frame_length,
++                    assoc_frame::AssocReqFrame::ASSOCIATION_REQUEST);
++                if (assoc_frame) {
++                    son::assoc_frame_utils::get_station_capabilities_from_assoc_frame(
++                        assoc_frame, msg->params.capabilities);
++                }
++            }
++
++            if (!frame_ok) {
++                // STA connected before the agent started; OneWifi already delivered
++                // the assoc event and it was missed.  Query the cached frame.
++                struct {
++                    char mac_addr[18];
++                    char if_name[8];
++                } assoc_req_in = {};
++
++                // Always use the per-link interface name (e.g. "mld0") for GetAssocRequest,
++                // not the logical VAP name ("private_ssid_mlo") or the MLD AP interface
++                // ("phy00-mld0", which overflows if_name[8]).
++                std::string link_iface;
++                m_data_model->get_vap_name_mapping(bss->bssid.name, false, link_iface);
++
++                wifi_bus_desc_t *bus_desc = get_bus_descriptor();
++                if (!bus_desc || !bus_desc->bus_method_invoke_fn || !m_bus_hdl_ptr) {
++                    ONEWIFI_LOG_WARN("process_sta_event: GetAssocRequest unavailable: no bus");
++                } else if (link_iface.empty() || link_iface.size() >= sizeof(assoc_req_in.if_name)) {
++                    ONEWIFI_LOG_WARN("process_sta_event: GetAssocRequest skipped: link_iface '%s' too long",
++                                     link_iface.c_str());
++                } else {
++                    // For MLO, resolve the per-link STA MAC by matching the serving BSS BSSID
++                    // in the affiliated-link list; fall back to sta->id for non-MLO.
++                    // sta->id may be a link MAC or MLD MAC — try both lookups.
++                    mac_address_t req_mac = {};
++                    memcpy(req_mac, sta->id, sizeof(mac_address_t));
++                    em_assoc_sta_mld_info_t *mld_info =
++                        m_data_model->get_assoc_sta_mld_frm_link_mac(sta->id);
++                    if (!mld_info) {
++                        mld_info = m_data_model->get_assoc_sta_mld_frm_mld_mac(sta->id);
++                    }
++                    if (mld_info) {
++                        for (int i = 0; i < mld_info->num_affiliated_sta; i++) {
++                            if (memcmp(mld_info->affiliated_sta[i].bssid, bss->bssid.mac,
++                                       sizeof(mac_address_t)) == 0) {
++                                memcpy(req_mac, mld_info->affiliated_sta[i].link_addr,
++                                       sizeof(mac_address_t));
++                                break;
++                            }
++                        }
++                    }
++                    snprintf(assoc_req_in.mac_addr, sizeof(assoc_req_in.mac_addr),
++                             "%02x:%02x:%02x:%02x:%02x:%02x",
++                             req_mac[0], req_mac[1], req_mac[2],
++                             req_mac[3], req_mac[4], req_mac[5]);
++                    snprintf(assoc_req_in.if_name, sizeof(assoc_req_in.if_name),
++                             "%s", link_iface.c_str());
++
++                    raw_data_t input_data  = {};
++                    input_data.data_type      = bus_data_type_bytes;
++                    input_data.raw_data.bytes = &assoc_req_in;
++                    input_data.raw_data_len   = static_cast<unsigned int>(sizeof(assoc_req_in));
++
++                    raw_data_t out_data    = {};
++                    out_data.data_type     = bus_data_type_bytes;
++
++                    static char k_get_assoc_method[] = "Device.WiFi.AP.STA.GetAssocRequest";
++                    bus_error_t bus_rc = bus_desc->bus_method_invoke_fn(
++                        m_bus_hdl_ptr, (void *)"value",
++                        k_get_assoc_method,
++                        &input_data, &out_data, BUS_METHOD_SET_GET);
++
++                    // Response layout: [wifi_frame_t header (43 B)] [802.11 MAC header (24 B)] [frame body]
++                    static constexpr size_t k802_11_mgmt_hdr = 24u; // FC+Dur+DA+SA+BSSID+SeqCtrl
++                    const size_t body_offset = sizeof(wifi_frame_t) + k802_11_mgmt_hdr;
++
++                    if (bus_rc == bus_error_success && out_data.raw_data.bytes &&
++                        out_data.raw_data_len > body_offset) {
++                        const size_t body_len = out_data.raw_data_len - body_offset;
++                        if (body_len <= beerocks::message::ASSOCIATION_MAX_LENGTH) {
++                            const auto *body =
++                                static_cast<const uint8_t *>(out_data.raw_data.bytes) +
++                                body_offset;
++                            memcpy(msg->params.association_frame, body, body_len);
++                            msg->params.association_frame_length =
++                                static_cast<uint32_t>(body_len);
++
++                            auto assoc_frame = assoc_frame::AssocReqFrame::parse(
++                                msg->params.association_frame,
++                                msg->params.association_frame_length,
++                                assoc_frame::AssocReqFrame::ASSOCIATION_REQUEST);
++                            if (assoc_frame) {
++                                son::assoc_frame_utils::get_station_capabilities_from_assoc_frame(
++                                    assoc_frame, msg->params.capabilities);
++                            }
++                            ONEWIFI_LOG_INFO(
++                                "process_sta_event: GetAssocRequest "
++                                "sta=%02x:%02x:%02x:%02x:%02x:%02x iface=%s body_len=%zu",
++                                sta->id[0], sta->id[1], sta->id[2],
++                                sta->id[3], sta->id[4], sta->id[5],
++                                assoc_req_in.if_name, body_len);
++                        }
++                    }
++
++                    if (out_data.raw_data.bytes) {
++                        if (bus_desc->bus_data_free_fn) {
++                            bus_desc->bus_data_free_fn(&out_data);
++                        } else {
++                            free(out_data.raw_data.bytes);
++                            out_data.raw_data.bytes = nullptr;
++                        }
++                    }
++                }
++            }
++
++            // Populate MLD fields if this is an MLD client.
++            // sta->id may be a link MAC or MLD MAC — try both lookups.
++            em_assoc_sta_mld_info_t *mld = m_data_model->get_assoc_sta_mld_frm_link_mac(sta->id);
++            if (!mld) {
++                mld = m_data_model->get_assoc_sta_mld_frm_mld_mac(sta->id);
++            }
++            if (mld) {
++                // The agent keys MLO state by the STA MLD MAC; keep the serving
++                // link identity in bssid and the affiliated-link list.
++                memcpy(msg->params.mac.oct, mld->mac_addr, sizeof(mac_address_t));
++                fill_mld_assoc_params(msg->params, *mld);
++                ONEWIFI_LOG_DEBUG("process_sta_event: MLD client %02x:%02x:%02x:%02x:%02x:%02x"
++                                  " mld_mac=%02x:%02x:%02x:%02x:%02x:%02x num_links=%d"
++                                  " mlo_modes=0x%02x (STR=%d NSTR=%d EMLSR=%d EMLMR=%d)",
++                                  sta->id[0], sta->id[1], sta->id[2],
++                                  sta->id[3], sta->id[4], sta->id[5],
++                                  mld->mac_addr[0], mld->mac_addr[1], mld->mac_addr[2],
++                                  mld->mac_addr[3], mld->mac_addr[4], mld->mac_addr[5],
++                                  mld->num_affiliated_sta,
++                                  msg->params.mlo_modes,
++                                  mld->str, mld->nstr, mld->emlsr, mld->emlmr);
++            }
++
++            event_queue_push(static_cast<int>(Event::STA_Connected), msg_buff);
++            ONEWIFI_LOG_DEBUG("process_sta_event: Pushed AP STA_Connected for %02x:%02x:%02x:%02x:%02x:%02x vap_id=%d",
++                              sta->id[0], sta->id[1], sta->id[2], sta->id[3], sta->id[4], sta->id[5], int(vap_id));
++        } else {
++            auto msg_buff = ALLOC_SMART_BUFFER(sizeof(sACTION_APMANAGER_CLIENT_DISCONNECTED_NOTIFICATION));
++            auto msg = reinterpret_cast<sACTION_APMANAGER_CLIENT_DISCONNECTED_NOTIFICATION *>(msg_buff.get());
++            LOG_IF(!msg, FATAL) << "Memory allocation failed!";
++            memset(msg_buff.get(), 0, sizeof(sACTION_APMANAGER_CLIENT_DISCONNECTED_NOTIFICATION));
++
++            memcpy(msg->params.mac.oct, sta->id, sizeof(mac_address_t));
++            memcpy(msg->params.bssid.oct, sta->bssid, sizeof(mac_address_t));
++            // Disconnect events are link-scoped in OneWifi, while the agent's
++            // associated-client and MLO registries use the STA MLD MAC.
++            em_assoc_sta_mld_info_t *mld = m_data_model->get_assoc_sta_mld_frm_link_mac(sta->id);
++            if (!mld) {
++                mld = m_data_model->get_assoc_sta_mld_frm_mld_mac(sta->id);
++            }
++            if (mld) {
++                memcpy(msg->params.mac.oct, mld->mac_addr, sizeof(mac_address_t));
++            }
++            msg->params.vap_id = vap_id;
++            msg->params.reason = 0;
++            msg->params.source = 0;
++            msg->params.type   = 0;
++            msg->params.byte_sent           = sta->bytes_tx;
++            msg->params.byte_received       = sta->bytes_rx;
++            msg->params.packets_sent        = sta->pkts_tx;
++            msg->params.packets_received    = sta->pkts_rx;
++            msg->params.tx_packets_error    = sta->errors_tx;
++            msg->params.rx_packets_error    = sta->errors_rx;
++            msg->params.retransmission_count = sta->retrans_count;
++
++            event_queue_push(static_cast<int>(Event::STA_Disconnected), msg_buff);
++            ONEWIFI_LOG_DEBUG("process_sta_event: Pushed AP STA_Disconnected for %02x:%02x:%02x:%02x:%02x:%02x vap_id=%d",
++                              sta->id[0], sta->id[1], sta->id[2], sta->id[3], sta->id[4], sta->id[5], int(vap_id));
++        }
++    } else {
++        ONEWIFI_LOG_DEBUG("process_sta_event: Loaded STA data (no event) for %02x:%02x:%02x:%02x:%02x:%02x vap_id=%d connected=%d",
++                          sta->id[0], sta->id[1], sta->id[2], sta->id[3], sta->id[4], sta->id[5], int(vap_id), is_connected);
++    }
++
+     return true;
+ }
+ 
+-bool ap_wlan_hal_onewifi::sta_deauth(int8_t vap_id, const std::string &mac, uint32_t reason)
++void ap_wlan_hal_onewifi::on_ap_metrics_data(const char *json_str, unsigned int len)
+ {
+-    // TODO: Deauthenticate station via OneWifi Rbus
+-    return true;
++    if (!json_str || len == 0) return;
++
++    ONEWIFI_LOG_DEBUG("on_ap_metrics_data: received AP metrics report from OneWifi (len=%u)", len);
++
++    // Parse JSON to check Radio Index before decoding
++    cJSON *json = cJSON_Parse(json_str);
++    if (!json) {
++        ONEWIFI_LOG_ERROR("on_ap_metrics_data: Failed to parse JSON");
++        return;
++    }
++
++    // EMAPMetricsReport is a JSON array; iterate to find the element for this radio
++    cJSON *metrics_report = cJSON_GetObjectItemCaseSensitive(json, "EMAPMetricsReport");
++    if (!cJSON_IsArray(metrics_report)) {
++        ONEWIFI_LOG_ERROR("on_ap_metrics_data: EMAPMetricsReport missing or not an array");
++        cJSON_Delete(json);
++        return;
++    }
++
++    bool radio_matches = false;
++    cJSON *entry = nullptr;
++    cJSON_ArrayForEach(entry, metrics_report) {
++        cJSON *idx = cJSON_GetObjectItemCaseSensitive(entry, "Radio Index");
++        if (cJSON_IsNumber(idx) && idx->valueint == m_radio_id) {
++            radio_matches = true;
++            break;
++        }
++    }
++
++    if (radio_matches == false) {
++        ONEWIFI_LOG_DEBUG("on_ap_metrics_data: no entry for radio %d, skipping", m_radio_id);
++        cJSON_Delete(json);
++        return;
++    }
++
++    ONEWIFI_LOG_DEBUG("on_ap_metrics_data: matched radio index %d, proceeding with decode", m_radio_id);
++
++    cJSON_Delete(json);
++
++    webconfig_external_easymesh_t ext_data = {};
++    webconfig_t config = {};
++    if (!init_webconfig_for_decode(ext_data, config, true)) {
++        ONEWIFI_LOG_ERROR("on_ap_metrics_data: webconfig init failed");
++        return;
++    }
++
++    // Use em_ap_metrics_report subdoc type to decode radio + BSS + STA stats
++    webconfig_subdoc_type_t type = webconfig_subdoc_type_em_ap_metrics_report;
++    if (safe_webconfig_decode(&config, json_str, &ext_data, &type) != webconfig_error_none) {
++        ONEWIFI_LOG_ERROR("on_ap_metrics_data: safe_webconfig_decode failed");
++        return;
++    }
++
++    // Extract decoded report and update m_radio_info so Monitor HAL can read:
++    //   - Radio stats via update_radio_stats()  → m_radio_info.noise/utilization/transmit/receive
++    //   - BSS stats via update_vap_stats()      → m_radio_info.available_vaps (tx/rx bytes)
++    //   - STA stats via update_stations_stats() → data model STA entries
++
++    ONEWIFI_LOG_INFO("on_ap_metrics_data: updated data model with AP metrics");
+ }
+ 
+-bool ap_wlan_hal_onewifi::sta_bss_steer(const sBtmRequestParams &params)
++void ap_wlan_hal_onewifi::on_channel_scan_data(const char *json_str, unsigned int len)
+ {
+-    // TODO: Trigger BTM request via OneWifi Rbus
+-    return true;
++    if (!json_str || len == 0) return;
++
++    ONEWIFI_LOG_DEBUG("on_channel_scan_data: received channel scan results from OneWifi (len=%u)", len);
++
++    webconfig_external_easymesh_t ext_data = {};
++    webconfig_t config = {};
++    if (!init_webconfig_for_decode(ext_data, config)) {
++        ONEWIFI_LOG_ERROR("on_channel_scan_data: webconfig init failed");
++        return;
++    }
++
++    webconfig_subdoc_type_t type = webconfig_subdoc_type_em_channel_stats;
++    if (safe_webconfig_decode(&config, json_str, &ext_data, &type) != webconfig_error_none) {
++        ONEWIFI_LOG_ERROR("on_channel_scan_data: safe_webconfig_decode failed");
++        return;
++    }
++
++    ONEWIFI_LOG_INFO("on_channel_scan_data: decoded channel scan results into data model (num_scan_results=%zu)",
++                     m_data_model->get_num_scan_results());
++
++    // Emit one Channel_Scan_New_Results_Ready per neighbor entry, then Channel_Scan_Finished
++    for (size_t r = 0; r < m_data_model->get_num_scan_results(); r++) {
++        em_scan_result_t scan_snap = {};
++        if (!m_data_model->get_scan_result(r, &scan_snap)) continue;
++        em_scan_result_t *scan = &scan_snap;
++
++        for (int n = 0; n < scan->num_neighbors && n < EM_MAX_NEIGHBORS; n++) {
++            auto msg_buff = ALLOC_SMART_BUFFER(sizeof(sCHANNEL_SCAN_RESULTS_NOTIFICATION));
++            auto msg = reinterpret_cast<sCHANNEL_SCAN_RESULTS_NOTIFICATION *>(msg_buff.get());
++            LOG_IF(!msg, FATAL) << "Memory allocation failed!";
++            new (msg) sCHANNEL_SCAN_RESULTS_NOTIFICATION();
++
++            auto &res = msg->channel_scan_results;
++
++            strlcpy(res.ssid, scan->neighbor[n].ssid, sizeof(res.ssid));
++            memcpy(res.bssid.oct, scan->neighbor[n].bssid, sizeof(mac_address_t));
++            res.channel             = scan->id.channel;
++            res.signal_strength_dBm = static_cast<int32_t>(scan->neighbor[n].signal_strength);
++            res.noise_dBm           = static_cast<int32_t>(scan->noise);
++            res.utilization         = scan->util;
++            res.channel_utilization = scan->neighbor[n].channel_util;
++            res.station_count       = scan->neighbor[n].sta_count;
++
++            switch (scan->neighbor[n].bandwidth) {
++            case WIFI_CHANNELBANDWIDTH_20MHZ:
++                res.operating_channel_bandwidth =
++                    eChannelScanResultChannelBandwidth::eChannel_Bandwidth_20MHz;
++                break;
++            case WIFI_CHANNELBANDWIDTH_40MHZ:
++                res.operating_channel_bandwidth =
++                    eChannelScanResultChannelBandwidth::eChannel_Bandwidth_40MHz;
++                break;
++            case WIFI_CHANNELBANDWIDTH_80MHZ:
++                res.operating_channel_bandwidth =
++                    eChannelScanResultChannelBandwidth::eChannel_Bandwidth_80MHz;
++                break;
++            case WIFI_CHANNELBANDWIDTH_160MHZ:
++                res.operating_channel_bandwidth =
++                    eChannelScanResultChannelBandwidth::eChannel_Bandwidth_160MHz;
++                break;
++            default:
++                res.operating_channel_bandwidth =
++                    eChannelScanResultChannelBandwidth::eChannel_Bandwidth_NA;
++                break;
++            }
++
++            event_queue_push(static_cast<int>(bwl::mon_wlan_hal::Event::Channel_Scan_New_Results_Ready), msg_buff);
++            ONEWIFI_LOG_DEBUG("on_channel_scan_data: Pushed Channel_Scan_New_Results_Ready ch=%u ssid=%s",
++                              res.channel, res.ssid);
++        }
++    }
++
++    event_queue_push(static_cast<int>(bwl::mon_wlan_hal::Event::Channel_Scan_Finished));
++    ONEWIFI_LOG_INFO("on_channel_scan_data: Pushed Channel_Scan_Finished");
+ }
+ 
+-bool ap_wlan_hal_onewifi::update_bss_hidden_ssid(const sMacAddr &bssid, bool ssid_advertisement)
++void ap_wlan_hal_onewifi::on_beacon_report_data(const char *json_str, unsigned int len)
+ {
+-    // Stub: UCI update only (no hostapd.conf access on this HAL)
+-    LOG(DEBUG) << "update_bss_hidden_ssid: bssid=" << bssid
+-               << " ssid_advertisement=" << ssid_advertisement;
+-    return true;
++    if (!json_str || len == 0) return;
++
++    ONEWIFI_LOG_DEBUG("on_beacon_report_data: received beacon report from OneWifi len=%u json=%s",
++                      len, json_str);
++
++    mac_address_t sta_mac  = {};
++    std::string   vap_name;
++    {
++        cJSON *root       = cJSON_ParseWithLength(json_str, len);
++        if (!root) {
++            ONEWIFI_LOG_ERROR("on_beacon_report_data: JSON parse failed");
++            return;
++        }
++        cJSON *report_obj = cJSON_GetObjectItemCaseSensitive(root, "WiFiBeaconReport");
++        cJSON *vap_item   = report_obj
++                            ? cJSON_GetObjectItemCaseSensitive(report_obj, "VapName")
++                            : nullptr;
++        cJSON *mac_item   = report_obj
++                            ? cJSON_GetObjectItemCaseSensitive(report_obj, "MacAddress")
++                            : nullptr;
++        bool ok = cJSON_IsString(vap_item) && cJSON_IsString(mac_item) &&
++                  tlvf::mac_from_string(sta_mac, mac_item->valuestring);
++        if (ok) vap_name = vap_item->valuestring;
++        cJSON_Delete(root);
++        if (!ok) {
++            ONEWIFI_LOG_ERROR("on_beacon_report_data: missing/invalid VapName or MacAddress in JSON");
++            return;
++        }
++    }
++
++    mac_address_t radio_mac = {};
++    tlvf::mac_from_string(radio_mac, get_radio_mac());
++
++    bool vap_matched = false;
++    for (unsigned int i = 0; i < m_data_model->get_num_bss(); i++) {
++        const em_bss_info_t *bss = m_data_model->get_bss_info(i);
++        if (!bss || vap_name != bss->bssid.name) continue;
++        if (!bss_belongs_to_radio(bss, radio_mac)) {
++            ONEWIFI_LOG_DEBUG("on_beacon_report_data: vap=%s not on our radio, skipping",
++                              vap_name.c_str());
++            return;
++        }
++        vap_matched = true;
++        break;
++    }
++    if (!vap_matched) {
++        ONEWIFI_LOG_WARN("on_beacon_report_data: vap=%s not found in DM BSS list",
++                         vap_name.c_str());
++        return;
++    }
++
++    webconfig_external_easymesh_t ext_data = {};
++    webconfig_t config = {};
++    if (!init_webconfig_for_decode(ext_data, config)) {
++        ONEWIFI_LOG_ERROR("on_beacon_report_data: webconfig init failed");
++        return;
++    }
++
++    webconfig_subdoc_type_t type = webconfig_subdoc_type_beacon_report;
++    if (safe_webconfig_decode(&config, json_str, &ext_data, &type) != webconfig_error_none) {
++        ONEWIFI_LOG_ERROR("on_beacon_report_data: safe_webconfig_decode failed");
++        return;
++    }
++
++    em_sta_info_t *sta = nullptr;
++    for (em_sta_info_t *s = m_data_model->get_first_sta_info(em_target_sta_map_consolidated);
++         s != nullptr;
++         s = m_data_model->get_next_sta_info(s, em_target_sta_map_consolidated)) {
++        if (s->num_beacon_meas_report == 0) continue;
++        if (memcmp(s->id, sta_mac, sizeof(mac_address_t)) == 0) {
++            sta = s;
++            break;
++        }
++    }
++
++    if (sta == nullptr) {
++        ONEWIFI_LOG_WARN("BeaconReport: Beacon STA/Beacon report not in DM for sta=%s",
++                         tlvf::mac_to_string(sta_mac).c_str());
++        return;
++    }
++
++    unsigned int num_br_data = sta->num_beacon_meas_report;
++    unsigned int data_len    = sta->beacon_report_len;
++    mac_address_t sta_bssid  = {};
++    memcpy(sta_bssid, sta->bssid, sizeof(mac_address_t));
++
++    // Resolve to MLD MAC for mgmt_frame->mac and derive the link MAC for mgmt_frame->link_mac.
++    // sta_mac from JSON may be either the link MAC or the MLD MAC depending on OneWifi version.
++    mac_address_t report_mac = {};
++    mac_address_t link_sta_mac = {};
++    {
++        em_assoc_sta_mld_info_t *mld_from_link = m_data_model->get_assoc_sta_mld_frm_link_mac(sta_mac);
++        if (mld_from_link) {
++            // sta_mac is a link MAC — resolve to MLD MAC for the frame
++            memcpy(report_mac, mld_from_link->mac_addr, sizeof(mac_address_t));
++            memcpy(link_sta_mac, sta_mac, sizeof(mac_address_t));
++        } else {
++            // sta_mac may already be the MLD MAC — look up by MLD MAC and find the
++            // affiliated STA whose AP BSSID matches sta_bssid to get the right link MAC.
++            memcpy(report_mac, sta_mac, sizeof(mac_address_t));
++            memcpy(link_sta_mac, sta_mac, sizeof(mac_address_t));
++            em_assoc_sta_mld_info_t *mld_info = m_data_model->get_assoc_sta_mld_frm_mld_mac(sta_mac);
++            if (mld_info) {
++                for (int i = 0; i < mld_info->num_affiliated_sta; i++) {
++                    if (memcmp(mld_info->affiliated_sta[i].bssid, sta_bssid,
++                               sizeof(mac_address_t)) == 0) {
++                        memcpy(link_sta_mac, mld_info->affiliated_sta[i].link_addr,
++                               sizeof(mac_address_t));
++                        break;
++                    }
++                }
++            }
++        }
++    }
++
++    ONEWIFI_LOG_DEBUG("BeaconReport: sta=%s link=%s reports=%u frame_len=%u",
++                      tlvf::mac_to_string(report_mac).c_str(),
++                      tlvf::mac_to_string(link_sta_mac).c_str(), num_br_data, data_len);
++
++    constexpr uint8_t radio_measurement_category      = 5;
++    constexpr uint8_t radio_measurement_report_action = 1;
++    constexpr unsigned int bssid_offset_in_ie         = 20;
++    constexpr unsigned int min_ie_len_for_bssid       = 24;
++
++    auto mgmt_frame = std::make_shared<sMGMT_FRAME_NOTIFICATION>();
++    mgmt_frame->type = eManagementFrameType::RADIO_MEASUREMENT_REPORT;
++    memcpy(mgmt_frame->mac.oct, report_mac, sizeof(mgmt_frame->mac.oct));
++    memcpy(mgmt_frame->link_mac.oct, link_sta_mac, sizeof(mgmt_frame->link_mac.oct));
++    mgmt_frame->data.push_back(radio_measurement_category);
++    mgmt_frame->data.push_back(radio_measurement_report_action);
++    mgmt_frame->data.push_back(0); // dialog_token: not encoded in OneWifi JSON subdoc
++
++    if (data_len > 0) {
++        if (data_len >= bssid_offset_in_ie + sizeof(mgmt_frame->bssid.oct) &&
++                sta->beacon_report_elem[1] >= min_ie_len_for_bssid) {
++            memcpy(mgmt_frame->bssid.oct, sta->beacon_report_elem + bssid_offset_in_ie,
++                   sizeof(mgmt_frame->bssid.oct));
++        }
++        mgmt_frame->data.insert(mgmt_frame->data.end(),
++                                sta->beacon_report_elem,
++                                sta->beacon_report_elem + data_len);
++    }
++
++    event_queue_push(static_cast<int>(Event::MGMT_Frame), mgmt_frame);
++    ONEWIFI_LOG_INFO("BeaconReport: injected RADIO_MEASUREMENT_REPORT sta=%s reports=%u frame_len=%u",
++                     tlvf::mac_to_string(sta_mac).c_str(), num_br_data, data_len);
++
++    m_data_model->remove_consolidated_if_not_assoc(sta_mac, sta_bssid);
+ }
+ 
+-bool ap_wlan_hal_onewifi::update_vap_credentials(
+-    std::list<son::wireless_utils::sBssInfoConf> &bss_info_conf_list,
+-    const std::string &backhaul_wps_ssid, const std::string &backhaul_wps_passphrase,
+-    const std::string &bridge_ifname)
++void ap_wlan_hal_onewifi::on_sta_link_metrics_data(const char *json_str, unsigned int len)
+ {
+-    // TODO: Update credentials via OneWifi Rbus
+-    return true;
++    if (!json_str || len == 0) return;
++
++    ONEWIFI_LOG_DEBUG("on_sta_link_metrics_data: received STA link metrics from OneWifi");
++
++    webconfig_external_easymesh_t ext_data = {};
++    webconfig_t config = {};
++    if (!init_webconfig_for_decode(ext_data, config, true)) {
++        ONEWIFI_LOG_ERROR("on_sta_link_metrics_data: webconfig init failed");
++        return;
++    }
++
++    webconfig_subdoc_type_t type = webconfig_subdoc_type_em_sta_link_metrics;
++    if (safe_webconfig_decode(&config, json_str, &ext_data, &type) != webconfig_error_none) {
++        ONEWIFI_LOG_ERROR("on_sta_link_metrics_data: safe_webconfig_decode failed");
++        return;
++    }
++
++    // STA link metrics are polled by the monitor via update_stations_stats().
++    // Decoding into m_data_model is sufficient — no event push needed.
++    ONEWIFI_LOG_DEBUG("on_sta_link_metrics_data: decoded STA link metrics into data model");
+ }
+ 
+ bool ap_wlan_hal_onewifi::sta_unassoc_rssi_measurement(const std::string &mac, int chan,
+@@ -102,16 +3177,534 @@ bool ap_wlan_hal_onewifi::sta_unassoc_rssi_measurement(const std::string &mac, i
+ }
+ 
+ bool ap_wlan_hal_onewifi::switch_channel(int chan, beerocks::eWiFiBandwidth bw,
+-                                         int vht_center_frequency, int csa_beacon_count)
++                                         int vht_center_frequency, int csa_beacon_count,
++                                         bool punct_bitmap_valid, uint16_t punct_bitmap)
++{
++    ONEWIFI_LOG_INFO("switch_channel: chan=%d bw=%d center_freq=%d csa_count=%d "
++                     "punct_bitmap_valid=%d punct_bitmap=0x%04x",
++                     chan, static_cast<int>(bw), vht_center_frequency, csa_beacon_count,
++                     (int)punct_bitmap_valid, (unsigned)punct_bitmap);
++
++    if (!chan || !bw || !vht_center_frequency) {
++        ONEWIFI_LOG_ERROR("switch_channel: chan/bw/vht_center_frequency is zero for %d", m_radio_info.frequency_band);
++        return false;
++    }
++
++    // Update state using common helper
++    if (!set_channel_common(chan, bw, vht_center_frequency, "CSA")) {
++        return false;
++    }
++
++    // This is a fixed-channel move: ensure OneWifi disables ACS so it does
++    // not override our explicit channel after the CSA completes.
++    m_auto_channel_enabled = false;
++    em_freq_band_t freq_band;
++    if (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_24G) {
++        freq_band = em_freq_band_24;
++    } else if (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_5G) {
++        freq_band = em_freq_band_5;
++    } else if (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_6G) {
++        freq_band = em_freq_band_6;
++    } else {
++        ONEWIFI_LOG_ERROR("Unknown frequency band: %d", m_radio_info.frequency_band);
++        return false;
++    }
++
++    // Get subdoc type using helper function
++    webconfig_subdoc_type_t subdoc_type = get_subdoc_radio_type_for_freq(freq_band);
++
++    ONEWIFI_LOG_INFO("Sending Radio subdoc (type=%d) for CSA: channel=%d bw=%d csa_count=%d", 
++                     subdoc_type, chan, static_cast<int>(bw), csa_beacon_count);
++
++    // Send radio configuration to OneWifi via webconfig encoding
++    bool result = refresh_onewifi_subdoc("Radio", subdoc_type, nullptr, nullptr);
++
++    if (result) {
++        ONEWIFI_LOG_INFO("Successfully initiated CSA to channel %d on radio %s - awaiting "
++                         "northbound confirmation before notifying ap_manager",
++                         chan, get_iface_name().c_str());
++
++        // Don't fire CSA_Finished yet - it would report the still-unconfirmed channel.
++        // Arm the pending state and start the poll timer; update_radio_info_from_data_model()
++        // will fire it once the real change is confirmed, or check_pending_csa_timeout() will
++        // fire it if no confirmation arrives - either way, exactly one notification.
++        m_pending_csa.active           = true;
++        m_pending_csa.expected_channel = chan;
++        m_pending_csa.expected_bandwidth = m_radio_info.bandwidth;
++        m_pending_csa.expected_center_frequency =
++            (vht_center_frequency != 0)
++                ? vht_center_frequency
++                : son::wireless_utils::get_vht_central_frequency(
++                      chan, m_radio_info.bandwidth, m_radio_info.frequency_band);
++        m_pending_csa.expected_operating_class =
++            son::wireless_utils::get_operating_class_by_channel(beerocks::WifiChannel(
++                static_cast<uint8_t>(chan), m_radio_info.frequency_band, m_radio_info.bandwidth));
++        m_pending_csa.requested_at     = std::chrono::steady_clock::now();
++        start_csa_timer();
++    } else {
++        ONEWIFI_LOG_ERROR("Failed to initiate CSA to channel %d on radio %s",
++                          chan, get_iface_name().c_str());
++    }
++
++    return result;
++}
++
++bool ap_wlan_hal_onewifi::start_platform_acs(
++    const std::shared_ptr<airties::cACSChannelList> &acs_list)
+ {
+-    // TODO: Switch channel with CSA
++    if (!acs_list) {
++        ONEWIFI_LOG_ERROR("start_platform_acs: ACS list is null");
++        return false;
++    }
++
++    auto *desc = get_bus_descriptor();
++    if (!desc || !desc->bus_method_invoke_fn || !m_bus_hdl_ptr) {
++        ONEWIFI_LOG_ERROR("start_platform_acs: OneWifi bus method API is unavailable");
++        return false;
++    }
++
++    // em_config_acs_keepout() in OneWifi matches the RUID in the payload against
++    // the MAC obtained from mac_address_from_name(radio_interface_name) — the
++    // Linux interface name from radio_interface_map (e.g. "mld6"), NOT the
++    // EasyMesh RUID stored in em_radio_info_t.intf.mac (the first VAP/BSS MAC).
++    // get_radio_mac() returns the data-model RUID (VAP MAC) which does not match,
++    // causing "ACS keepout RUID not found" and a silent no-op.
++    // Use the radio's Linux interface name from the HAL capability map to get
++    // the exact same MAC that OneWifi's handler looks up.
++    std::string radio_mac_str;
++    if (m_data_model && m_data_model->m_hal_cap_valid) {
++        const wifi_platform_property_t &wifi_prop = m_data_model->m_hal_cap.wifi_prop;
++        // m_radio_id is the HAL radio index (0/1/2) set from radio_num at attach.
++        // Find the radio_interface_map entry for this radio index and get its
++        // Linux interface MAC — that is what em_config_acs_keepout matches against.
++        unsigned int this_radio_idx = static_cast<unsigned int>(m_radio_id);
++        for (unsigned int k = 0;
++             k < sizeof(wifi_prop.radio_interface_map) / sizeof(radio_interface_mapping_t); k++) {
++            const radio_interface_mapping_t &rim = wifi_prop.radio_interface_map[k];
++            if (rim.radio_index != this_radio_idx) continue;
++            if (rim.interface_name[0] == '\0') continue;
++            mac_address_t iface_mac;
++            if (get_interface_mac(rim.interface_name, iface_mac)) {
++                radio_mac_str = tlvf::mac_to_string(iface_mac);
++                ONEWIFI_LOG_INFO("start_platform_acs: resolved radio MAC %s from interface %s (radio_index=%u)",
++                                 radio_mac_str.c_str(), rim.interface_name, rim.radio_index);
++            }
++            break;
++        }
++    }
++    if (radio_mac_str.empty()) {
++        // Fallback: use the data-model RUID (may not match OneWifi's interface MAC on all platforms)
++        radio_mac_str = get_radio_mac();
++        ONEWIFI_LOG_WARN("start_platform_acs: HAL cap map unavailable, falling back to data-model MAC %s",
++                         radio_mac_str.c_str());
++    }
++    if (radio_mac_str.empty()) {
++        ONEWIFI_LOG_ERROR("start_platform_acs: radio MAC is unavailable");
++        return false;
++    }
++
++    onewifi_acs_keep_out_request request = {};
++    request.enable               = TRUE;
++    request.validity_period_sec = 0;
++    request.num_radios           = 1;
++    tlvf::mac_from_string(request.ruid, radio_mac_str);
++
++    const size_t requested_entries = acs_list->acs_list_length();
++    if (requested_entries > EM_MAX_OPERATING_CLASS) {
++        ONEWIFI_LOG_ERROR("start_platform_acs: too many operating classes: %zu", requested_entries);
++        return false;
++    }
++
++    for (size_t i = 0; i < requested_entries; ++i) {
++        auto entry_tuple = acs_list->acs_list(i);
++        if (!std::get<0>(entry_tuple)) {
++            ONEWIFI_LOG_ERROR("start_platform_acs: invalid ACS entry at index %zu", i);
++            return false;
++        }
++
++        auto &entry = std::get<1>(entry_tuple);
++        const size_t channel_count = entry.exclude_channels_length();
++        if (channel_count > EM_MAX_CHANNELS) {
++            ONEWIFI_LOG_ERROR("start_platform_acs: too many channels for opclass=%u: %zu",
++                              entry.opclass(), channel_count);
++            return false;
++        }
++
++        auto &op_class = request.operating_classes[request.num_operating_classes++];
++        op_class.operating_class = entry.opclass();
++        op_class.num_channels    = channel_count;
++        for (size_t j = 0; j < channel_count; ++j) {
++            auto *channel = entry.exclude_channels(j);
++            if (!channel) {
++                ONEWIFI_LOG_ERROR("start_platform_acs: null channel at opclass=%u index=%zu",
++                                  entry.opclass(), j);
++                return false;
++            }
++            op_class.channels[j] = *channel;
++        }
++
++        ONEWIFI_LOG_DEBUG("start_platform_acs: opclass=%u keep-out channels=%zu",
++                          op_class.operating_class, channel_count);
++    }
++
++    raw_data_t input = {};
++    input.data_type        = bus_data_type_bytes;
++    input.raw_data.bytes   = reinterpret_cast<char *>(&request);
++    input.raw_data_len     = sizeof(request);
++    raw_data_t output = {};
++
++    ONEWIFI_LOG_INFO("start_platform_acs: invoking %s radio=%s opclasses=%u payload=%zu",
++                     ONEWIFI_EM_ACS_KEEP_OUT_REQUEST, radio_mac_str.c_str(),
++                     request.num_operating_classes, sizeof(request));
++
++    const bus_error_t rc = desc->bus_method_invoke_fn(
++        m_bus_hdl_ptr, const_cast<char *>("ACSKeepOutRequest"),
++        const_cast<char *>(ONEWIFI_EM_ACS_KEEP_OUT_REQUEST), &input, &output, BUS_METHOD_SET);
++    if (rc != bus_error_success) {
++        ONEWIFI_LOG_ERROR("start_platform_acs: %s failed rc=%d",
++                          ONEWIFI_EM_ACS_KEEP_OUT_REQUEST, rc);
++        return false;
++    }
++
++    // ACS selects the final channel asynchronously, so there is no single
++    // expected channel to put in the normal fixed-channel CSA tracker. Use
++    // zero-valued expectations as wildcards; the northbound radio update will
++    // complete the pending operation with the channel actually selected by
++    // OneWifi.  m_auto_channel_enabled was already set to true above.
++    m_pending_csa.active                    = true;
++    m_pending_csa.expected_channel          = 0;
++    m_pending_csa.expected_bandwidth        = beerocks::eWiFiBandwidth::BANDWIDTH_UNKNOWN;
++    m_pending_csa.expected_center_frequency = 0;
++    m_pending_csa.expected_operating_class  = 0;
++    m_pending_csa.requested_at               = std::chrono::steady_clock::now();
++    start_csa_timer();
++
++    ONEWIFI_LOG_INFO("start_platform_acs: OneWifi accepted ACS request for radio=%s",
++                     radio_mac_str.c_str());
+     return true;
+ }
+ 
+ bool ap_wlan_hal_onewifi::cancel_cac(int chan, beerocks::eWiFiBandwidth bw, int vht_center_frequency,
+                                      int secondary_channel_offset)
+ {
+-    return true;
++    (void)chan;
++    (void)bw;
++    (void)vht_center_frequency;
++    (void)secondary_channel_offset;
++    ONEWIFI_LOG_WARN("cancel_cac: unsupported by OneWifi");
++    return false;
++}
++
++void ap_wlan_hal_onewifi::apply_dfs_channel_states()
++{
++    for (const auto &state : m_dfs_channel_states) {
++        auto channel_info = m_radio_info.channels_list.find(state.first);
++        if (channel_info == m_radio_info.channels_list.end() ||
++            channel_info->second.dfs_state == beerocks::eDfsState::DFS_STATE_MAX ||
++            !son::wireless_utils::is_dfs_channel(state.first, m_radio_info.frequency_band)) {
++            continue;
++        }
++
++        switch (state.second) {
++        case 1:
++        case 5:
++            channel_info->second.dfs_state = beerocks::eDfsState::AVAILABLE;
++            break;
++        case 2:
++        case 4:
++            channel_info->second.dfs_state = beerocks::eDfsState::USABLE;
++            break;
++        case 3:
++            channel_info->second.dfs_state = beerocks::eDfsState::UNAVAILABLE;
++            break;
++        default:
++            break;
++        }
++    }
++}
++
++void ap_wlan_hal_onewifi::process_radar_detected(const char *radar_detected)
++{
++    if (!radar_detected || radar_detected[0] == '\0') {
++        return;
++    }
++
++    const std::string radar_value(radar_detected);
++    if (radar_value == m_last_radar_detected) {
++        return;
++    }
++
++    std::stringstream ss(radar_detected);
++    std::string token;
++    uint32_t values[3] = {};
++    size_t index = 0;
++    while (std::getline(ss, token, ',') && index < 3) {
++        char *end = nullptr;
++        unsigned long value = std::strtoul(token.c_str(), &end, 10);
++        if (end == token.c_str()) {
++            return;
++        }
++        values[index++] = static_cast<uint32_t>(value);
++    }
++    if (index < 1 || values[0] == 0 || values[0] > UINT8_MAX) {
++        return;
++    }
++
++    const uint8_t channel = static_cast<uint8_t>(values[0]);
++    if (!son::wireless_utils::is_dfs_channel(channel, m_radio_info.frequency_band)) {
++        return;
++    }
++
++    m_last_radar_detected = radar_value;
++    ONEWIFI_LOG_INFO("DFS radar channel=%u timestamp=%llu", channel,
++                     static_cast<unsigned long long>(index >= 3 ? values[2] : 0));
++
++    auto channel_info = m_radio_info.channels_list.find(channel);
++    if (channel_info == m_radio_info.channels_list.end() ||
++        channel_info->second.dfs_state == beerocks::eDfsState::DFS_STATE_MAX) {
++        ONEWIFI_LOG_WARN("DFS radar reported for unsupported channel %u", channel);
++        return;
++    }
++
++    channel_info->second.dfs_state = beerocks::eDfsState::UNAVAILABLE;
++    m_dfs_channel_states[channel] = 3;
++    m_dfs_states_initialized = true;
++    m_radio_info.last_csa_sw_reason = ChanSwReason::Radar;
++
++    auto msg_buff = ALLOC_SMART_BUFFER(sizeof(sDfsChannelAvailable));
++    auto msg = reinterpret_cast<sDfsChannelAvailable *>(msg_buff.get());
++    memset(msg_buff.get(), 0, sizeof(sDfsChannelAvailable));
++    msg->frequency = son::wireless_utils::channel_to_freq(channel, m_radio_info.frequency_band);
++    msg->channel = channel;
++    msg->bandwidth = static_cast<uint8_t>(m_radio_info.bandwidth);
++    msg->vht_center_frequency = static_cast<uint16_t>(m_radio_info.vht_center_freq);
++    event_queue_push(static_cast<int>(Event::DFS_RADAR_Detected), msg_buff);
++}
++
++void ap_wlan_hal_onewifi::process_dfs_state_update(const char *channel_availability)
++{
++    if (!channel_availability || channel_availability[0] == '\0') {
++        return;
++    }
++
++    std::map<uint8_t, uint8_t> current_states;
++    std::string availability(channel_availability);
++    size_t offset = 0;
++    while (offset < availability.size()) {
++        size_t comma = availability.find(',', offset);
++        std::string entry = availability.substr(offset, comma - offset);
++        size_t colon = entry.find(':');
++        if (colon != std::string::npos) {
++            int entry_channel = std::atoi(entry.substr(0, colon).c_str());
++            int entry_state = std::atoi(entry.substr(colon + 1).c_str());
++            if (entry_channel > 0 && entry_channel <= UINT8_MAX && entry_state >= 1 &&
++                entry_state <= 5) {
++                uint8_t channel = static_cast<uint8_t>(entry_channel);
++                auto channel_it = m_radio_info.channels_list.find(channel);
++                if (channel_it != m_radio_info.channels_list.end() &&
++                    channel_it->second.dfs_state != beerocks::eDfsState::DFS_STATE_MAX &&
++                    son::wireless_utils::is_dfs_channel(channel, m_radio_info.frequency_band)) {
++                    current_states[channel] = static_cast<uint8_t>(entry_state);
++                }
++            }
++        }
++        if (comma == std::string::npos) {
++            break;
++        }
++        offset = comma + 1;
++    }
++
++    if (current_states.empty()) {
++        return;
++    }
++
++    if (!m_dfs_states_initialized) {
++        m_dfs_channel_states = current_states;
++        m_dfs_states_initialized = true;
++        apply_dfs_channel_states();
++        return;
++    }
++
++    const auto previous_states = m_dfs_channel_states;
++    m_dfs_channel_states = current_states;
++    apply_dfs_channel_states();
++
++    for (const auto &state : current_states) {
++        auto previous_it = previous_states.find(state.first);
++        uint8_t previous_state = previous_it == previous_states.end() ? 0 : previous_it->second;
++        if (previous_state == state.second) {
++            continue;
++        }
++
++        if (state.second == 3 && previous_state != 3) {
++            m_radio_info.last_csa_sw_reason = ChanSwReason::Radar;
++            auto msg_buff = ALLOC_SMART_BUFFER(sizeof(sDfsChannelAvailable));
++            auto msg = reinterpret_cast<sDfsChannelAvailable *>(msg_buff.get());
++            memset(msg_buff.get(), 0, sizeof(sDfsChannelAvailable));
++            msg->frequency = son::wireless_utils::channel_to_freq(
++                state.first, m_radio_info.frequency_band);
++            msg->channel = state.first;
++            msg->bandwidth = static_cast<uint8_t>(m_radio_info.bandwidth);
++            msg->vht_center_frequency = static_cast<uint16_t>(m_radio_info.vht_center_freq);
++            event_queue_push(static_cast<int>(Event::DFS_RADAR_Detected), msg_buff);
++
++            // If radar interrupted an active CAC, synthesise a failed CAC_Completed so the
++            // sCacCompletionStatus TLV carries RADAR_DETECTED instead of NOT_PERFORMED.
++            if (previous_state == 4) {
++                auto cac_msg_buff = ALLOC_SMART_BUFFER(
++                    sizeof(sACTION_APMANAGER_HOSTAP_DFS_CAC_COMPLETED_NOTIFICATION));
++                auto cac_msg =
++                    reinterpret_cast<sACTION_APMANAGER_HOSTAP_DFS_CAC_COMPLETED_NOTIFICATION *>(
++                        cac_msg_buff.get());
++                memset(cac_msg_buff.get(), 0,
++                       sizeof(sACTION_APMANAGER_HOSTAP_DFS_CAC_COMPLETED_NOTIFICATION));
++                cac_msg->params.frequency = son::wireless_utils::channel_to_freq(
++                    state.first, m_radio_info.frequency_band);
++                cac_msg->params.center_frequency1 = m_cac_center_frequency;
++                cac_msg->params.channel   = state.first;
++                cac_msg->params.bandwidth = static_cast<uint8_t>(m_cac_bandwidth);
++                cac_msg->params.success   = 0;
++                // reserved1 maps to eCacCompletionStatus::RADAR_DETECTED (0x01)
++                cac_msg->params.reserved1 = 0x01;
++                event_queue_push(static_cast<int>(Event::DFS_CAC_Completed), cac_msg_buff);
++            }
++        } else if (state.second == 4 && previous_state != 4) {
++            auto msg_buff = ALLOC_SMART_BUFFER(
++                sizeof(sACTION_APMANAGER_HOSTAP_DFS_CAC_STARTED_NOTIFICATION));
++            auto msg = reinterpret_cast<sACTION_APMANAGER_HOSTAP_DFS_CAC_STARTED_NOTIFICATION *>(
++                msg_buff.get());
++            memset(msg_buff.get(), 0,
++                   sizeof(sACTION_APMANAGER_HOSTAP_DFS_CAC_STARTED_NOTIFICATION));
++            msg->params.channel = state.first;
++            msg->params.bandwidth = m_radio_info.bandwidth;
++            msg->params.cac_duration_sec = m_cac_duration_sec;
++            m_cac_channel = state.first;
++            m_cac_bandwidth = m_radio_info.bandwidth;
++            m_cac_center_frequency = static_cast<uint16_t>(
++                son::wireless_utils::get_vht_central_frequency(
++                    state.first, m_radio_info.bandwidth, m_radio_info.frequency_band));
++            event_queue_push(static_cast<int>(Event::DFS_CAC_Started), msg_buff);
++        } else if (state.second == 5 && previous_state == 4) {
++            auto msg_buff = ALLOC_SMART_BUFFER(
++                sizeof(sACTION_APMANAGER_HOSTAP_DFS_CAC_COMPLETED_NOTIFICATION));
++            auto msg = reinterpret_cast<sACTION_APMANAGER_HOSTAP_DFS_CAC_COMPLETED_NOTIFICATION *>(
++                msg_buff.get());
++            memset(msg_buff.get(), 0,
++                   sizeof(sACTION_APMANAGER_HOSTAP_DFS_CAC_COMPLETED_NOTIFICATION));
++            msg->params.frequency = son::wireless_utils::channel_to_freq(
++                state.first, m_radio_info.frequency_band);
++            msg->params.center_frequency1 = m_cac_center_frequency;
++            msg->params.success = (state.first == m_cac_channel);
++            msg->params.channel = state.first;
++            msg->params.bandwidth = static_cast<uint8_t>(m_cac_bandwidth);
++            event_queue_push(static_cast<int>(Event::DFS_CAC_Completed), msg_buff);
++        } else if (state.second == 2 && previous_state == 3) {
++            auto msg_buff = ALLOC_SMART_BUFFER(
++                sizeof(sACTION_APMANAGER_HOSTAP_DFS_CHANNEL_AVAILABLE_NOTIFICATION));
++            auto msg = reinterpret_cast<sACTION_APMANAGER_HOSTAP_DFS_CHANNEL_AVAILABLE_NOTIFICATION *>(
++                msg_buff.get());
++            memset(msg_buff.get(), 0,
++                   sizeof(sACTION_APMANAGER_HOSTAP_DFS_CHANNEL_AVAILABLE_NOTIFICATION));
++            msg->params.frequency = son::wireless_utils::channel_to_freq(
++                state.first, m_radio_info.frequency_band);
++            msg->params.channel = state.first;
++            msg->params.bandwidth = static_cast<uint8_t>(m_radio_info.bandwidth);
++            msg->params.vht_center_frequency = son::wireless_utils::get_vht_central_frequency(
++                state.first, m_radio_info.bandwidth, m_radio_info.frequency_band);
++            event_queue_push(static_cast<int>(Event::DFS_NOP_Finished), msg_buff);
++        }
++    }
++}
++
++bool ap_wlan_hal_onewifi::set_disabled_subchannels(uint16_t disabled_subchannel_bitmap)
++{
++    ONEWIFI_LOG_INFO("set_disabled_subchannels: bitmap=0x%04x", (unsigned)disabled_subchannel_bitmap);
++
++    // Propagate into every em_bss_info_t that belongs to this radio so the
++    // OneWifi encoder (translate_vap_object_to_easymesh_bss_info) picks it up
++    // via em_bss_info_t::eht_ops.
++    std::string radio_mac_str = get_radio_mac();
++    mac_address_t radio_mac = {};
++    tlvf::mac_from_string(radio_mac, radio_mac_str);
++    unsigned int num_bss = m_data_model->get_num_bss();
++    for (unsigned int i = 0; i < num_bss; i++) {
++        em_bss_info_t *bss = m_data_model->get_bss_info(i);
++        if (bss && bss->vap_mode == em_vap_mode_ap && !is_bss_zero_mac(bss) &&
++            memcmp(bss->ruid.mac, radio_mac, sizeof(mac_address_t)) == 0) {
++            bss->eht_ops.op_info_valid             = 1;
++            bss->eht_ops.disabled_subchannel_valid  = 1;
++            bss->eht_ops.disabled_subchannel_bitmap[0] =
++                (unsigned char)(disabled_subchannel_bitmap & 0xFF);
++            bss->eht_ops.disabled_subchannel_bitmap[1] =
++                (unsigned char)((disabled_subchannel_bitmap >> 8) & 0xFF);
++            ONEWIFI_LOG_DEBUG("set_disabled_subchannels: updated BSS[%u] eht_ops bitmap=0x%04x",
++                              i, (unsigned)disabled_subchannel_bitmap);
++        }
++    }
++
++    // Send a radio subdoc to OneWifi to apply the puncturing state to the driver.
++    em_freq_band_t freq_band = em_freq_band_24;
++    if (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_5G) {
++        freq_band = em_freq_band_5;
++    } else if (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_6G) {
++        freq_band = em_freq_band_6;
++    }
++    webconfig_subdoc_type_t subdoc_type = get_subdoc_radio_type_for_freq(freq_band);
++    return refresh_onewifi_subdoc("SetDisabledSubchannels", subdoc_type, nullptr, nullptr);
++}
++
++bool ap_wlan_hal_onewifi::set_eht_operation_params(
++    const son::wireless_utils::sEhtOperationParams &eo_params)
++{
++    ONEWIFI_LOG_INFO("set_eht_operation_params: mcs_nss=0x%08x ctrl=0x%02x ccfs0=%u ccfs1=%u "
++                     "punct=0x%04x op_valid=%u disab_valid=%u pe=%u ga_limit=%u ga_exp=%u",
++                     (unsigned)eo_params.basic_eht_mcs_and_nss_set,
++                     (unsigned)eo_params.control,
++                     (unsigned)eo_params.ccfs0,
++                     (unsigned)eo_params.ccfs1,
++                     (unsigned)eo_params.disabled_subchannel_bitmap,
++                     (unsigned)eo_params.eht_operation_information_valid,
++                     (unsigned)eo_params.disabled_subchannel_valid,
++                     (unsigned)eo_params.eht_default_pe_duration,
++                     (unsigned)eo_params.group_addressed_bu_indication_limit,
++                     (unsigned)eo_params.group_addressed_bu_indication_exponent);
++
++    std::string radio_mac_str = get_radio_mac();
++    mac_address_t radio_mac   = {};
++    tlvf::mac_from_string(radio_mac, radio_mac_str);
++
++    for (unsigned int i = 0; i < m_data_model->get_num_bss(); i++) {
++        em_bss_info_t *bss = m_data_model->get_bss_info(i);
++        if (bss && bss->vap_mode == em_vap_mode_ap && !is_bss_zero_mac(bss) &&
++            memcmp(bss->ruid.mac, radio_mac, sizeof(mac_address_t)) == 0) {
++            bss->eht_ops.op_info_valid           = eo_params.eht_operation_information_valid;
++            bss->eht_ops.disabled_subchannel_valid = eo_params.disabled_subchannel_valid;
++            bss->eht_ops.default_pe_duration     = eo_params.eht_default_pe_duration;
++            bss->eht_ops.group_addr_bu_ind_limit = eo_params.group_addressed_bu_indication_limit;
++            bss->eht_ops.group_addr_bu_ind_exp   = eo_params.group_addressed_bu_indication_exponent;
++            bss->eht_ops.eht_msc_nss_set[0]     = (unsigned char)(eo_params.basic_eht_mcs_and_nss_set & 0xFF);
++            bss->eht_ops.eht_msc_nss_set[1]     = (unsigned char)((eo_params.basic_eht_mcs_and_nss_set >> 8) & 0xFF);
++            bss->eht_ops.eht_msc_nss_set[2]     = (unsigned char)((eo_params.basic_eht_mcs_and_nss_set >> 16) & 0xFF);
++            bss->eht_ops.eht_msc_nss_set[3]     = (unsigned char)((eo_params.basic_eht_mcs_and_nss_set >> 24) & 0xFF);
++            bss->eht_ops.control                 = eo_params.control;
++            bss->eht_ops.ccfs0                   = eo_params.ccfs0;
++            bss->eht_ops.ccfs1                   = eo_params.ccfs1;
++            bss->eht_ops.disabled_subchannel_bitmap[0] =
++                (unsigned char)(eo_params.disabled_subchannel_bitmap & 0xFF);
++            bss->eht_ops.disabled_subchannel_bitmap[1] =
++                (unsigned char)((eo_params.disabled_subchannel_bitmap >> 8) & 0xFF);
++            ONEWIFI_LOG_DEBUG("set_eht_operation_params: updated BSS[%u]", i);
++        }
++    }
++
++    em_freq_band_t freq_band = em_freq_band_24;
++    if (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_5G) {
++        freq_band = em_freq_band_5;
++    } else if (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_6G) {
++        freq_band = em_freq_band_6;
++    }
++    webconfig_subdoc_type_t subdoc_type = get_subdoc_radio_type_for_freq(freq_band);
++    return refresh_onewifi_subdoc("SetEhtOperationParams", subdoc_type, nullptr, nullptr);
+ }
+ 
+ bool ap_wlan_hal_onewifi::failsafe_channel_set(int chan, int bw, int vht_center_frequency)
+@@ -119,6 +3712,52 @@ bool ap_wlan_hal_onewifi::failsafe_channel_set(int chan, int bw, int vht_center_
+     return true;
+ }
+ 
++bool ap_wlan_hal_onewifi::get_eht_operation_params(son::wireless_utils::sEhtOperationParams &eo_params,
++                                                   uint8_t &ops_valid)
++{
++    std::string radio_mac_str = get_radio_mac();
++    mac_address_t radio_mac   = {};
++    tlvf::mac_from_string(radio_mac, radio_mac_str);
++
++    for (unsigned int i = 0; i < m_data_model->get_num_bss(); i++) {
++        em_bss_info_t *bss = m_data_model->get_bss_info(i);
++        if (!bss || bss->vap_mode != em_vap_mode_ap || is_bss_zero_mac(bss) ||
++            memcmp(bss->ruid.mac, radio_mac, sizeof(mac_address_t)) != 0) {
++            continue;
++        }
++        eo_params.eht_operation_information_valid = bss->eht_ops.op_info_valid;
++        eo_params.disabled_subchannel_valid       = bss->eht_ops.disabled_subchannel_valid;
++        eo_params.eht_default_pe_duration         = bss->eht_ops.default_pe_duration;
++        eo_params.group_addressed_bu_indication_limit     = bss->eht_ops.group_addr_bu_ind_limit;
++        eo_params.group_addressed_bu_indication_exponent  = bss->eht_ops.group_addr_bu_ind_exp;
++        eo_params.basic_eht_mcs_and_nss_set =
++            (uint32_t)bss->eht_ops.eht_msc_nss_set[0]
++            | ((uint32_t)bss->eht_ops.eht_msc_nss_set[1] << 8)
++            | ((uint32_t)bss->eht_ops.eht_msc_nss_set[2] << 16)
++            | ((uint32_t)bss->eht_ops.eht_msc_nss_set[3] << 24);
++        eo_params.control = bss->eht_ops.control;
++        eo_params.ccfs0   = bss->eht_ops.ccfs0;
++        eo_params.ccfs1   = bss->eht_ops.ccfs1;
++        eo_params.disabled_subchannel_bitmap =
++            (uint16_t)bss->eht_ops.disabled_subchannel_bitmap[0]
++            | ((uint16_t)bss->eht_ops.disabled_subchannel_bitmap[1] << 8);
++        ops_valid = bss->eht_ops.op_info_valid || bss->eht_ops.disabled_subchannel_valid;
++        ONEWIFI_LOG_DEBUG("get_eht_operation_params: BSS[%u] mcs_nss=0x%08x ctrl=0x%02x "
++                          "ccfs0=%u ccfs1=%u punct=0x%04x op_valid=%u disab_valid=%u",
++                          i,
++                          (unsigned)eo_params.basic_eht_mcs_and_nss_set,
++                          (unsigned)eo_params.control,
++                          (unsigned)eo_params.ccfs0,
++                          (unsigned)eo_params.ccfs1,
++                          (unsigned)eo_params.disabled_subchannel_bitmap,
++                          (unsigned)eo_params.eht_operation_information_valid,
++                          (unsigned)eo_params.disabled_subchannel_valid);
++        return true;
++    }
++    ops_valid = 0;
++    return true;
++}
++
+ bool ap_wlan_hal_onewifi::failsafe_channel_get(int &chan, int &bw)
+ {
+     chan = 0;
+@@ -158,6 +3797,19 @@ bool ap_wlan_hal_onewifi::restricted_channels_get(char *channel_list)
+ 
+ bool ap_wlan_hal_onewifi::read_acs_report()
+ {
++    // Provide default valid rankings so that Channel Preference Report is populated.
++    // In a real implementation this should fetch data from the driver/Rbus
++    for (auto &pair : m_radio_info.channels_list) {
++        sChannelInfo &info  = pair.second;
++
++        for (auto &bw : info.bw_info_list) {
++            if (bw.first > m_radio_info.max_bandwidth) {
++                continue;
++            }
++            // rank 1 is a valid good rank
++            bw.second = 1;
++        }
++    }
+     return true;
+ }
+ 
+@@ -167,27 +3819,208 @@ bool ap_wlan_hal_onewifi::set_tx_power_limit(int tx_pow_limit)
+     return true;
+ }
+ 
+-bool ap_wlan_hal_onewifi::set_vap_enable(const std::string &iface_name, const bool enable)
+-{
+-    return true;
+-}
+-
+-bool ap_wlan_hal_onewifi::get_vap_enable(const std::string &iface_name, bool &enable)
+-{
+-    enable = true;
+-    return true;
+-}
+-
+ bool ap_wlan_hal_onewifi::generate_connected_clients_events(
+     bool &is_finished_all_clients,
+     const std::chrono::steady_clock::time_point max_iteration_timeout)
+ {
++    // Re-enumerate currently connected STAs from the shared data model.
++    ONEWIFI_LOG_DEBUG("AP: generate_connected_clients_events: enumerating connected STAs from data model");
++
++    em_sta_info_t *sta = m_data_model->get_first_sta_info(em_target_sta_map_assoc);
++    while (sta) {
++        if (sta->associated) {
++            em_bss_info_t *bss = m_data_model->get_bss_info_with_mac(sta->bssid);
++            
++            int8_t vap_id = -1;
++            if (bss) {
++                // Get physical interface name using VapName from OneWifi configuration
++                std::string vap_name = bss->bssid.name;
++                std::string physical_iface;
++
++                // MLO BSS → phy00-mldN; SLO BSS → mldN.
++                bool bss_is_mlo = m_data_model->is_bss_mlo(bss);
++                mac_address_t ap_mld_mac = {};
++                m_data_model->get_mld_mac(bss, ap_mld_mac);
++                ONEWIFI_LOG_DEBUG("iface_lookup: vap=%s ap_mld_mac=%02x:%02x:%02x:%02x:%02x:%02x is_mlo=%d",
++                                  bss->bssid.name,
++                                  ap_mld_mac[0], ap_mld_mac[1], ap_mld_mac[2],
++                                  ap_mld_mac[3], ap_mld_mac[4], ap_mld_mac[5],
++                                  (int)bss_is_mlo);
++                if (m_data_model->get_vap_name_mapping(vap_name, bss_is_mlo, physical_iface)) {
++                    ONEWIFI_LOG_DEBUG("generate_connected_clients_events: Mapped VapName '%s' to physical interface '%s'",
++                                    vap_name.c_str(), physical_iface.c_str());
++                } else {
++                    ONEWIFI_LOG_WARN("generate_connected_clients_events: Failed to map VapName '%s' to physical interface, using VapName as fallback",
++                                   vap_name.c_str());
++                    physical_iface = vap_name;
++                }
++                
++                vap_id = get_vap_id_with_bss(physical_iface);
++            }
++            
++            if (vap_id >= 0) {
++                auto msg_buff =
++                    ALLOC_SMART_BUFFER(sizeof(sACTION_APMANAGER_CLIENT_ASSOCIATED_NOTIFICATION));
++                auto msg = reinterpret_cast<sACTION_APMANAGER_CLIENT_ASSOCIATED_NOTIFICATION *>(
++                    msg_buff.get());
++                LOG_IF(!msg, FATAL) << "Memory allocation failed!";
++                memset(msg_buff.get(), 0, sizeof(sACTION_APMANAGER_CLIENT_ASSOCIATED_NOTIFICATION));
++
++                memcpy(msg->params.mac.oct, sta->id, sizeof(mac_address_t));
++                memcpy(msg->params.bssid.oct, sta->bssid, sizeof(mac_address_t));
++                msg->params.vap_id = vap_id;
++
++                // Match live association events: enumeration returns a link MAC,
++                // but the agent tracks MLO clients by their MLD MAC.
++                em_assoc_sta_mld_info_t *mld = m_data_model->get_assoc_sta_mld_frm_link_mac(sta->id);
++                if (!mld) {
++                    mld = m_data_model->get_assoc_sta_mld_frm_mld_mac(sta->id);
++                }
++                if (mld) {
++                    memcpy(msg->params.mac.oct, mld->mac_addr, sizeof(mac_address_t));
++                    fill_mld_assoc_params(msg->params, *mld);
++                }
++
++                // Copy association frame if present
++                if (sta->frame_body_len > 0 &&
++                    sta->frame_body_len <= beerocks::message::ASSOCIATION_MAX_LENGTH) {
++                    memcpy(msg->params.association_frame, sta->frame_body, sta->frame_body_len);
++                    msg->params.association_frame_length = sta->frame_body_len;
++
++                    auto assoc_frame = assoc_frame::AssocReqFrame::parse(
++                        msg->params.association_frame, msg->params.association_frame_length,
++                        assoc_frame::AssocReqFrame::ASSOCIATION_REQUEST);
++                    if (assoc_frame) {
++                        son::assoc_frame_utils::get_station_capabilities_from_assoc_frame(
++                            assoc_frame, msg->params.capabilities);
++                    }
++                }
++
++                event_queue_push(static_cast<int>(Event::STA_Connected), msg_buff);
++                ONEWIFI_LOG_DEBUG("AP: generate_connected_clients_events: pushed STA_Connected vap_id=%d",
++                                  int(vap_id));
++            }
++        }
++        sta = m_data_model->get_next_sta_info(sta, em_target_sta_map_assoc);
++    }
++
+     is_finished_all_clients = true;
+     return true;
+ }
+ 
++bool ap_wlan_hal_onewifi::load_connected_clients_data(bool send_events)
++{
++    ONEWIFI_LOG_DEBUG("AP: load_connected_clients_data: requesting associated clients data from OneWifi (send_events=%d)", send_events);
++
++    // Get bus descriptor
++    wifi_bus_desc_t *bus_desc = get_bus_descriptor();
++    if (!bus_desc || !bus_desc->bus_data_get_fn) {
++        ONEWIFI_LOG_ERROR("AP: load_connected_clients_data: bus descriptor or bus_data_get_fn is NULL");
++        return false;
++    }
++
++    // Request associated clients data from OneWifi
++    raw_data_t assoc_data = {};
++    if (bus_desc->bus_data_get_fn(m_bus_hdl_ptr, ONEWIFI_WEBCONFIG_GET_ASSOC, &assoc_data) != bus_error_success) {
++        ONEWIFI_LOG_ERROR("AP: load_connected_clients_data: Failed to get associated clients data");
++        return false;
++    }
++
++    // Process the received data if available
++    if (assoc_data.raw_data.bytes && assoc_data.raw_data_len > 0) {
++        ONEWIFI_LOG_INFO("AP: load_connected_clients_data: Received associated clients data (%u bytes)",
++                         assoc_data.raw_data_len);
++
++        // Debug print: Display full JSON data
++        ONEWIFI_LOG_DEBUG("AP: load_connected_clients_data: Full JSON data: %s",
++                          static_cast<const char *>(assoc_data.raw_data.bytes));
++
++        // webconfig's translate_associated_clients_to_easymesh_sta_info only reads
++        // associated_devices_diff_map (populated by AddAssociatedClients/Remove diff-type).
++        // A full-snapshot GET (WiFiAssociatedClients) populates associated_devices_map, which
++        // the translator never iterates → 0 STAs.  Remap the full key to the diff-add key so
++        // the translator processes every entry in the diff map.
++        std::string effective_json(static_cast<const char *>(assoc_data.raw_data.bytes),
++                                   assoc_data.raw_data_len);
++        {
++            cJSON *root = cJSON_Parse(effective_json.c_str());
++            if (root) {
++                cJSON *full_arr = cJSON_DetachItemFromObject(root, "WiFiAssociatedClients");
++                if (full_arr) {
++                    // Build a skeleton remove array: same VAP names, empty associatedClients.
++                    // decode_associated_clients_object rejects vaps_size==0, so we must supply
++                    // at least one VAP entry.  Empty per-VAP associatedClients arrays are skipped
++                    // via 'continue' (wifi_decoder.c:4554), so no remove events fire.
++                    cJSON *remove_arr = cJSON_CreateArray();
++                    if (remove_arr) {
++                        int n = cJSON_GetArraySize(full_arr);
++                        for (int i = 0; i < n; i++) {
++                            cJSON *vap = cJSON_GetArrayItem(full_arr, i);
++                            const cJSON *vap_name = vap ? cJSON_GetObjectItemCaseSensitive(vap, "VapName") : nullptr;
++                            if (vap_name && cJSON_IsString(vap_name)) {
++                                cJSON *entry = cJSON_CreateObject();
++                                if (entry) {
++                                    cJSON_AddStringToObject(entry, "VapName", vap_name->valuestring);
++                                    cJSON_AddItemToObject(entry, "associatedClients", cJSON_CreateArray());
++                                    cJSON_AddItemToArray(remove_arr, entry);
++                                }
++                            }
++                        }
++                        if (n > 0 && cJSON_GetArraySize(remove_arr) == 0) {
++                            ONEWIFI_LOG_WARN("load_connected_clients_data: remove_arr has 0 entries "
++                                            "(cJSON OOM?); decode will fail for radio %s",
++                                            get_iface_name().c_str());
++                        }
++                    }
++                    cJSON_AddItemToObject(root, "AddAssociatedClients", full_arr);
++                    if (!cJSON_GetObjectItem(root, "RemoveWiFiAssociatedClients")) {
++                        cJSON_AddItemToObject(root, "RemoveWiFiAssociatedClients",
++                                             remove_arr ? remove_arr : cJSON_CreateArray());
++                    } else if (remove_arr) {
++                        cJSON_Delete(remove_arr);
++                    }
++                    char *modified = cJSON_PrintUnformatted(root);
++                    if (modified) {
++                        effective_json = modified;
++                        free(modified);
++                    }
++                    ONEWIFI_LOG_DEBUG("load_connected_clients_data: remapped WiFiAssociatedClients to "
++                                      "AddAssociatedClients for radio %s",
++                                      get_iface_name().c_str());
++                }
++                cJSON_Delete(root);
++            }
++        }
++
++        // Decode the associated clients data into the data model with optional event generation
++        on_sta_assoc_data(effective_json.c_str(), static_cast<unsigned int>(effective_json.size()), send_events);
++
++        // Free the allocated data
++        free(assoc_data.raw_data.bytes);
++        assoc_data.raw_data.bytes = nullptr;
++
++        ONEWIFI_LOG_DEBUG("AP: load_connected_clients_data: Successfully processed associated clients data (events %s)", 
++                          send_events ? "sent" : "not sent");
++        return true;
++    } else {
++        ONEWIFI_LOG_WARN("AP: load_connected_clients_data: No associated clients data received");
++        return true; // Not an error - there might be no clients
++    }
++}
++
+ bool ap_wlan_hal_onewifi::pre_generate_connected_clients_events()
+ {
++    ONEWIFI_LOG_DEBUG("AP: pre_generate_connected_clients_events: loading connected clients data with events for radio %s",
++                      get_iface_name().c_str());
++    
++    // Load connected clients data from OneWifi with events enabled.
++    if (!load_connected_clients_data(true)) {
++        ONEWIFI_LOG_ERROR("AP: pre_generate_connected_clients_events: Failed to load connected clients data");
++        return false;
++    }
++    
++    ONEWIFI_LOG_INFO("AP: pre_generate_connected_clients_events: Successfully loaded and generated events for connected clients on radio %s",
++                     get_iface_name().c_str());
+     return true;
+ }
+ 
+@@ -207,17 +4040,118 @@ bool ap_wlan_hal_onewifi::set_cce_indication(uint16_t advertise_cce)
+     return true;
+ }
+ 
+-bool ap_wlan_hal_onewifi::get_mld_neighbor_bss_config(son::wireless_utils::sBssInfoConf &bss_config,
+-                                                      int8_t mld_id)
++void ap_wlan_hal_onewifi::set_sta_enable(bool enable)
+ {
+-    return false;
+ }
+ 
+-void ap_wlan_hal_onewifi::set_sta_enable(bool enable)
++bool ap_wlan_hal_onewifi::reload_all_ap_vaps()
+ {
++    return true;
+ }
+ 
+-bool ap_wlan_hal_onewifi::reload_all_ap_vaps()
++bool ap_wlan_hal_onewifi::simulate_awgn()
++{
++    // TODO: Implement AWGN simulation via OneWifi Rbus
++    // This should trigger an AWGN (Additive White Gaussian Noise) simulation event
++    ONEWIFI_LOG_INFO("simulate_awgn: AWGN simulation triggered for radio %s", get_iface_name().c_str());
++    return true;
++}
++
++bool ap_wlan_hal_onewifi::handle_mld_reconfig(std::string target_ssid, int8_t mld_unit)
++{
++    ONEWIFI_LOG_INFO("handle_mld_reconfig: iface=%s ssid=%s mld_unit=%d",
++                     get_iface_name().c_str(), target_ssid.c_str(), static_cast<int>(mld_unit));
++
++    // Retrieve the cached M2 config — required to push a correct VAP subdoc.
++    m2ctrl_radioconfig cached_m2_cfg = {};
++    if (!m_data_model->get_cached_m2_cfg(cached_m2_cfg)) {
++        ONEWIFI_LOG_WARN("handle_mld_reconfig: no cached M2 config yet, deferring to next M2");
++        return true;
++    }
++
++    mac_address_t radio_mac = {};
++    std::string radio_mac_str = get_radio_mac();
++    if (radio_mac_str.empty()) {
++        ONEWIFI_LOG_WARN("handle_mld_reconfig: radio MAC unavailable, aborting");
++        return false;
++    }
++    tlvf::mac_from_string(radio_mac, radio_mac_str);
++
++    // Derive haul_type and BSSID from the AP-mode BSS DM entry matching this SSID.
++    // Filter to em_vap_mode_ap and ruid.mac == radio_mac to avoid matching a bSTA entry
++    // or a BSS belonging to a different radio with the same SSID.
++    em_haul_type_t haul     = em_haul_type_max;
++    mac_address_t bss_bssid = {};
++    for (unsigned int i = 0; i < m_data_model->get_num_bss(); i++) {
++        em_bss_info_t *bss = m_data_model->get_bss_info(i);
++        if (bss && bss->vap_mode == em_vap_mode_ap &&
++            memcmp(bss->ruid.mac, radio_mac, sizeof(mac_address_t)) == 0 &&
++            strncmp(bss->ssid, target_ssid.c_str(), sizeof(bss->ssid)) == 0) {
++            haul = bss->id.haul_type;
++            memcpy(bss_bssid, bss->bssid.mac, sizeof(mac_address_t));
++            ONEWIFI_LOG_DEBUG("handle_mld_reconfig: ssid=%s found bssid=%02x:%02x:%02x:%02x:%02x:%02x haul=%u",
++                              target_ssid.c_str(),
++                              bss_bssid[0], bss_bssid[1], bss_bssid[2],
++                              bss_bssid[3], bss_bssid[4], bss_bssid[5],
++                              (unsigned)haul);
++            break;
++        }
++    }
++    if (haul >= em_haul_type_max) {
++        // LINK_REMOVE for a BSS not yet in the DM is a no-op: the BSS cannot be MLD-grouped
++        // if it hasn't been decoded yet. GROUP for an unknown BSS is a real error.
++        bool want_group = (mld_unit != beerocks::DISABLED_MLDUNIT);
++        if (!want_group) {
++            ONEWIFI_LOG_DEBUG("handle_mld_reconfig: ssid=%s not in DM (UNGROUP no-op)", target_ssid.c_str());
++            return true;
++        }
++        ONEWIFI_LOG_WARN("handle_mld_reconfig: ssid=%s not found in BSS DM for GROUP", target_ssid.c_str());
++        return false;
++    }
++
++    bool want_group = (mld_unit != beerocks::DISABLED_MLDUNIT);
++
++    if (want_group) {
++        em_ap_mld_info_t ap_mld = {};
++        snprintf(ap_mld.ssid, sizeof(ap_mld.ssid), "%s", target_ssid.c_str());
++        ap_mld.haul_type = haul;
++        ap_mld.str = true;
++        memcpy(ap_mld.affiliated_ap[0].ruid.mac, radio_mac, sizeof(mac_address_t));
++        ap_mld.num_affiliated_ap = 1;
++        m_data_model->set_ap_mld_slot(haul, ap_mld);
++        ONEWIFI_LOG_INFO("handle_mld_reconfig: ssid=%s mld_unit=%d GROUP haul_type=%u",
++                         target_ssid.c_str(), static_cast<int>(mld_unit), haul);
++    } else {
++        m_data_model->clear_ap_mld_slot(haul);
++        // Remove the m_ap_mld entry so the encoder sees this BSS as non-MLD (LINK_REMOVE).
++        m_data_model->remove_ap_mld_by_bssid(bss_bssid);
++        ONEWIFI_LOG_INFO("handle_mld_reconfig: ssid=%s UNGROUP haul_type=%u",
++                         target_ssid.c_str(), haul);
++    }
++
++    // Push the VAP subdoc using the cached M2 config so OneWifi receives correct
++    // credentials alongside the updated MLD state encoded via get_ap_mld_frm_bssid.
++    webconfig_subdoc_type_t subdoc_type;
++    const char *subdoc_name;
++    if (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_24G) {
++        subdoc_type = webconfig_subdoc_type_vap_24G;
++        subdoc_name = "MLD_reconfig_2.4G";
++    } else if (m_radio_info.frequency_band == beerocks::eFreqType::FREQ_5G  ||
++               m_radio_info.frequency_band == beerocks::eFreqType::FREQ_5GL ||
++               m_radio_info.frequency_band == beerocks::eFreqType::FREQ_5GH) {
++        subdoc_type = webconfig_subdoc_type_vap_5G;
++        subdoc_name = "MLD_reconfig_5G";
++    } else {
++        subdoc_type = webconfig_subdoc_type_vap_6G;
++        subdoc_name = "MLD_reconfig_6G";
++    }
++    bool ok = refresh_onewifi_subdoc(subdoc_name, subdoc_type, &cached_m2_cfg, nullptr);
++    ONEWIFI_LOG_INFO("handle_mld_reconfig: ssid=%s subdoc push %s",
++                     target_ssid.c_str(), ok ? "ok" : "failed");
++    return ok;
++}
++
++bool ap_wlan_hal_onewifi::update_mld_unit(std::string /*ssid*/, int8_t /*mld_unit*/, bool /*reconfigure*/)
+ {
+     return true;
+ }
+@@ -227,7 +4161,9 @@ bool ap_wlan_hal_onewifi::reload_all_ap_vaps()
+ std::shared_ptr<ap_wlan_hal> ap_wlan_hal_create(std::string iface_name, bwl::hal_conf_t hal_conf,
+                                                 base_wlan_hal::hal_event_cb_t callback)
+ {
+-    // Need a dummy config for now
++    // iface_config is intentionally empty here; the base class constructor
++    // (base_wlan_hal_onewifi) will look up the correct freq_type from the
++    // platform config when it detects freq_type == FREQ_UNKNOWN.
+     beerocks::bpl::BPL_WLAN_IFACE iface_config = {};
+     return std::make_shared<onewifi::ap_wlan_hal_onewifi>(iface_name, callback, iface_config, hal_conf);
+ }
+-- 
+2.34.1
+

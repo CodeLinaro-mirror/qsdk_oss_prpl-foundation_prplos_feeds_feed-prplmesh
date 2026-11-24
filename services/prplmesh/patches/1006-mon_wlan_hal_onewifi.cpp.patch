@@ -1,0 +1,883 @@
+From ca1133d914206b62d85d37e1dfb43043b15f9f86 Mon Sep 17 00:00:00 2001
+From: Arockiasathish S <arocs@qti.qualcomm.com>
+Date: Tue, 17 Nov 2026 22:37:39 +0530
+Subject: [PATCH] RDK QMESH: 802.11k beacon request MLD MAC and SSID fix
+
+Signed-off-by: Arockiasathish S <arocs@qti.qualcomm.com>
+---
+ .../bwl/onewifi/mon_wlan_hal_onewifi.cpp      | 795 +++++++++++++++++-
+ 1 file changed, 783 insertions(+), 12 deletions(-)
+
+diff --git a/common/beerocks/bwl/onewifi/mon_wlan_hal_onewifi.cpp b/common/beerocks/bwl/onewifi/mon_wlan_hal_onewifi.cpp
+index 6f8cbee15..2a21f8e16 100644
+--- a/common/beerocks/bwl/onewifi/mon_wlan_hal_onewifi.cpp
++++ b/common/beerocks/bwl/onewifi/mon_wlan_hal_onewifi.cpp
+@@ -3,14 +3,57 @@
+  */
+ 
+ #include "base_wlan_hal_onewifi.h"
++#include "onewifi_log.h"
++#include "onewifi_data_model.h"
+ 
+ #include <bwl/mon_wlan_hal.h>
+ #include <easylogging++.h>
++#if defined(BEEROCKS_RDKB)
++#include <bcl/beerocks_backport.h>
++#endif
++#include <bcl/network/network_utils.h>
++#include <bcl/beerocks_defines.h>
++
++#include <cmath>
++#include <cstring>
++#include <vector>
++#include <sys/eventfd.h>
++#include <unistd.h>
++
++// cJSON for parsing OneWifi JSON payloads
++extern "C" {
++#include <cjson/cJSON.h>
++}
++
++// OneWifi webconfig headers
++extern "C" {
++#include <webconfig_external_proto.h>
++#include <webconfig_external_proto_easymesh.h>
++
++// Declaration for webconfig_easymesh_decode
++webconfig_error_t webconfig_easymesh_decode(webconfig_t *config, const char *str,
++                                            webconfig_external_easymesh_t *data,
++                                            webconfig_subdoc_type_t *subdoc_type);
++}
+ 
+ namespace bwl {
+ namespace onewifi {
+ 
++// Populate MLD fields in sACTION_MONITOR_CLIENT_ASSOCIATED_NOTIFICATION from an assoc STA MLD entry.
++// For MLO STAs msg->mac must be the STA MLD MAC so that monitor.cpp set_mld_mac() is correct.
++// The link MAC is already in affiliated_sta[i].affiliated_sta_mac.
++static void fill_mon_mld_assoc_params(sACTION_MONITOR_CLIENT_ASSOCIATED_NOTIFICATION &msg,
++                                      const em_assoc_sta_mld_info_t &mld)
++{
++    msg.is_mlo = 1;
++    memcpy(msg.mac.oct, mld.mac_addr, sizeof(mac_address_t));
++    fill_mld_affiliated_links(msg.num_affiliated_sta, msg.affiliated_sta, mld);
++}
++
+ class mon_wlan_hal_onewifi : public base_wlan_hal_onewifi, public mon_wlan_hal {
++private:
++    void push_unassoc_sta_link_metrics_response();
++
+ public:
+     mon_wlan_hal_onewifi(const std::string &iface_name, hal_event_cb_t callback,
+                          const beerocks::bpl::BPL_WLAN_IFACE &iface_config,
+@@ -18,26 +61,52 @@ public:
+         : base_wlan_hal(HALType::Monitor, iface_name, IfaceType::Intel, callback, hal_conf),
+           base_wlan_hal_onewifi(HALType::Monitor, iface_name, callback, iface_config, hal_conf)
+     {
++        // Monitor HAL creates the eventfd for inter-HAL notifications
++        if (m_shared_resources && m_shared_resources->mon_hal_event_fd < 0) {
++            m_shared_resources->mon_hal_event_fd = eventfd(0, EFD_NONBLOCK);
++            if (m_shared_resources->mon_hal_event_fd < 0) {
++                ONEWIFI_LOG_ERROR("Monitor: Failed to create mon_hal_event_fd: %s", strerror(errno));
++            } else {
++                ONEWIFI_LOG_INFO("Monitor: Created mon_hal_event_fd=%d for interface %s",
++                                 m_shared_resources->mon_hal_event_fd, iface_name.c_str());
++
++                // Add mon_hal_event_fd to external events list so event loop monitors it
++                // This allows the Monitor thread's event loop to call process_ext_events()
++                // when AP HAL writes to mon_hal_event_fd
++                m_fds_ext_events.push_back(m_shared_resources->mon_hal_event_fd);
++                ONEWIFI_LOG_INFO("Monitor: Added mon_hal_event_fd=%d to m_fds_ext_events (size=%zu)",
++                                 m_shared_resources->mon_hal_event_fd, m_fds_ext_events.size());
++            }
++        }
+     }
+ 
+     virtual ~mon_wlan_hal_onewifi() {}
+ 
+-    virtual bool update_radio_stats(SRadioStats &radio_stats) override { return true; }
+-    virtual bool update_vap_stats(const std::string &vap_iface_name, SVapStats &vap_stats) override { return true; }
+-    virtual bool update_stations_stats(const std::string &vap_iface_name, const std::string &sta_mac, SStaStats &sta_stats, bool is_read_unicast) override { return true; }
++    // Override other decode handlers to prevent duplicate decoding
++    // The base class now handles all decoding into the shared data model
++    virtual void on_sta_assoc_data(const char *json_str, unsigned int len, bool send_events = true) override { }
++
++    // Implement stats collection methods
++    virtual bool update_radio_stats(SRadioStats &radio_stats) override;
++    virtual bool update_vap_stats(const std::string &vap_iface_name, SVapStats &vap_stats) override;
++    virtual bool update_stations_stats(const std::string &vap_iface_name, const std::string &sta_mac, SStaStats &sta_stats, bool is_read_unicast) override;
+     virtual bool update_station_qos_control_params(const std::string &vap_iface_name, const std::string &sta_mac, SStaQosCtrlParams &sta_qos_ctrl_params) override { return true; }
++
++    // Stub implementations for other methods
+     virtual bool sta_channel_load_11k_request(const std::string &vap_iface_name, const SStaChannelLoadRequest11k &req) override { return true; }
+-    virtual bool sta_beacon_11k_request(const std::string &vap_iface_name, const SBeaconRequest11k &req, int &dialog_token) override { return true; }
++    virtual bool sta_beacon_11k_request(const std::string &vap_iface_name,
++                                        const SBeaconRequest11k &req,
++                                        int &dialog_token) override;
+     virtual bool sta_link_measurements_11k_request(const std::string &vap_iface_name, const std::string &sta_mac) { return true; }
+     virtual bool channel_scan_trigger(int dwell_time_msec, const std::vector<unsigned int> &channel_pool, bool cert_mode = false) override { return true; }
+-    virtual bool channel_scan_dump_results() override { return true; }
+-    virtual bool channel_scan_dump_cached_results() override { return true; }
++    virtual bool channel_scan_dump_results() override;
++    virtual bool channel_scan_dump_cached_results() override;
+     virtual bool channel_scan_abort() override { return true; }
+-    virtual bool generate_connected_clients_events(bool &is_finished_all_clients, const std::chrono::steady_clock::time_point max_iteration_timeout) override { is_finished_all_clients = true; return true; }
+-    virtual bool pre_generate_connected_clients_events() override { return true; }
++    virtual bool generate_connected_clients_events(bool &is_finished_all_clients, const std::chrono::steady_clock::time_point max_iteration_timeout) override;
++    virtual bool pre_generate_connected_clients_events() override;
+     virtual bool set_available_estimated_service_parameters(wfa_map::tlvApMetrics::sEstimatedService &estimated_service_parameters) override { return true; }
+     virtual bool set_estimated_service_parameters(uint8_t *esp_info_field) override { return true; }
+-    virtual bool sta_unassoc_rssi_measurement(std::unordered_map<std::string, sUnassocStaParams> &new_list) override { return true; }
++    virtual bool sta_unassoc_rssi_measurement(std::unordered_map<std::string, sUnassocStaParams> &new_list) override;
+     virtual int create_wpa_ctrl_skt(std::string &sock_name) override { return -1; }
+     virtual bool remove_ctrl_skt(std::string &ifname) override { return true; }
+     virtual bool get_mld_interface_mac(std::string &iface_name, std::string &mac_out) override { return false; }
+@@ -51,8 +120,715 @@ public:
+     virtual bool update_mld_status(const std::list<son::wireless_utils::sBssInfoConf> &bss_info_conf_list) override { return true; }
+     virtual sMacAddr get_bsta_mld_mac() override { return {}; }
+     virtual sMacAddr get_ap_mld_mac() override { return {}; }
++
++    // Override process_ext_events to check for inter-HAL event notifications
++    virtual bool process_ext_events(int fd = 0) override;
+ };
+ 
++bool mon_wlan_hal_onewifi::process_ext_events(int fd)
++{
++    // Check if AP HAL sent us an event notification
++    if (m_shared_resources && m_shared_resources->mon_hal_event_fd >= 0) {
++        uint64_t event_type;
++        ssize_t ret = read(m_shared_resources->mon_hal_event_fd, &event_type, sizeof(event_type));
++        if (ret > 0) {
++            ONEWIFI_LOG_DEBUG("Monitor: Received HAL event type=%lu", event_type);
++
++            // Handle event based on type
++            if (event_type == static_cast<uint64_t>(base_wlan_hal_onewifi::HalEventType::STA_DATA_UPDATED)) {
++                ONEWIFI_LOG_INFO("Monitor: Received STA_DATA_UPDATED event, refreshing STAs");
++                pre_generate_connected_clients_events();
++            } else if (event_type == static_cast<uint64_t>(
++                           base_wlan_hal_onewifi::HalEventType::
++                               UNASSOC_STA_LINK_METRICS_RESPONSE)) {
++                push_unassoc_sta_link_metrics_response();
++            }
++        }
++    }
++
++    // Call base class to process other events
++    return base_wlan_hal_onewifi::process_ext_events(fd);
++}
++
++bool mon_wlan_hal_onewifi::sta_beacon_11k_request(const std::string &vap_iface_name,
++                                                  const SBeaconRequest11k &req,
++                                                  int &dialog_token)
++{
++    wifi_bus_desc_t *bus_desc = get_bus_descriptor();
++    if (!bus_desc || !bus_desc->bus_method_invoke_fn) {
++        ONEWIFI_LOG_ERROR("sta_beacon_11k_request: BeaconQuery bus descriptor unavailable");
++        return false;
++    }
++
++    beacon_query_params_t query = {};
++    auto &beacon = query.data;
++
++    static uint8_t next_dialog_token = 1;
++    dialog_token = next_dialog_token++;
++    if (dialog_token == 0) {
++        dialog_token = next_dialog_token++;
++    }
++
++    mac_address_t sta_mac = {};
++    memcpy(sta_mac, req.sta_mac.oct, sizeof(sta_mac));
++    // req.sta_mac may be a link MAC or MLD MAC — try both lookups.
++    em_assoc_sta_mld_info_t *mld = m_data_model->get_assoc_sta_mld_frm_link_mac(req.sta_mac.oct);
++    if (!mld) {
++        mld = m_data_model->get_assoc_sta_mld_frm_mld_mac(req.sta_mac.oct);
++    }
++    if (mld) {
++        memcpy(sta_mac, mld->mac_addr, sizeof(sta_mac));
++    }
++    memcpy(query.sta_mac, sta_mac, sizeof(query.sta_mac));
++    beacon.opClass = static_cast<UCHAR>(req.op_class);
++    beacon.channel = req.channel;
++    beacon.randomizationInterval = req.rand_ival;
++    beacon.duration = req.duration;
++    if (req.measurement_mode > BEACON_MEASUREMENT_MODE_TABLE) {
++        ONEWIFI_LOG_ERROR("BeaconQuery: unsupported measurement mode=%u", req.measurement_mode);
++        return false;
++    }
++    beacon.mode = req.measurement_mode;
++    memcpy(beacon.bssid, req.bssid.oct, sizeof(beacon.bssid));
++    beacon.reportingRetailPresent = false;
++    beacon.reportingDetail = req.reporting_detail;
++    beacon.numRepetitions = req.repeats;
++
++    if (req.use_optional_ssid) {
++        beacon.ssidPresent = true;
++        size_t ssid_len = strnlen(reinterpret_cast<const char *>(req.ssid), sizeof(beacon.ssid) - 1);
++        memcpy(beacon.ssid, req.ssid, ssid_len);
++        beacon.ssid[ssid_len] = '\0';
++    }
++
++    if (req.use_optional_ap_ch_report > 1) {
++        beacon.channelReportPresent = true;
++        beacon.channelReport.opClass = req.ap_ch_report[0];
++        size_t channel_count = req.use_optional_ap_ch_report - 1;
++        if (channel_count > sizeof(beacon.channelReport.channels)) {
++            channel_count = sizeof(beacon.channelReport.channels);
++        }
++        memcpy(beacon.channelReport.channels, &req.ap_ch_report[1], channel_count);
++    }
++
++    if (req.use_optional_req_elements) {
++        beacon.requestedElementIDSPresent = true;
++        memcpy(beacon.requestedElementIDS.ids, req.req_elements,
++               sizeof(beacon.requestedElementIDS.ids));
++    }
++
++    ONEWIFI_LOG_INFO("BeaconQuery: sending sta=%s (link=%s) bssid=%s channel=%u opclass=%u ssid=%s token=%d",
++                     tlvf::mac_to_string(sta_mac).c_str(),
++                     tlvf::mac_to_string(req.sta_mac.oct).c_str(),
++                     tlvf::mac_to_string(req.bssid.oct).c_str(), req.channel,
++                     req.op_class,
++                     req.use_optional_ssid ? reinterpret_cast<const char *>(req.ssid) : "(any)",
++                     dialog_token);
++
++    raw_data_t bus_data = {};
++    bus_data.data_type = bus_data_type_bytes;
++    bus_data.raw_data.bytes = &query;
++    bus_data.raw_data_len = sizeof(query);
++
++    raw_data_t output_data = {};
++
++    bus_error_t rc = bus_desc->bus_method_invoke_fn(
++        m_bus_hdl_ptr, const_cast<char *>("input"),
++        const_cast<char *>(ONEWIFI_EM_BEACON_QUERY), &bus_data, &output_data,
++        BUS_METHOD_SET);
++    if (rc != bus_error_success) {
++        ONEWIFI_LOG_ERROR("BeaconQuery: bus_method_invoke_fn failed vap=%s rc=%d",
++                          vap_iface_name.c_str(), static_cast<int>(rc));
++        return false;
++    }
++
++    ONEWIFI_LOG_INFO("BeaconQuery: sent sta=%s (link=%s) bssid=%s channel=%u opclass=%u ssid=%s token=%d",
++                     tlvf::mac_to_string(sta_mac).c_str(),
++                     tlvf::mac_to_string(req.sta_mac.oct).c_str(),
++                     tlvf::mac_to_string(req.bssid.oct).c_str(), req.channel,
++                     req.op_class,
++                     req.use_optional_ssid ? reinterpret_cast<const char *>(req.ssid) : "(any)",
++                     dialog_token);
++    return true;
++}
++
++bool mon_wlan_hal_onewifi::update_radio_stats(SRadioStats &radio_stats)
++{
++    // OneWifi writes radio stats via get_radio_info(radio_index); use the same index path.
++    em_radio_info_t *radio_info = m_data_model->get_radio_info(static_cast<unsigned int>(m_radio_id));
++
++    if (!radio_info) {
++        ONEWIFI_LOG_WARN("Monitor: No radio info found for radio_id=%d - using zero stats until OneWifi populates data model",
++                         m_radio_id);
++        radio_stats = {};
++        return true;
++    }
++
++    // em_radio_info_t.noise is unsigned char (ANPI-encoded) → maps to anpi_noise.
++    // monitor_stats::add_radio_metrics() reads anpi_noise for tlvProfile2RadioMetrics.
++    radio_stats             = {};
++    radio_stats.anpi_noise  = radio_info->noise;
++    radio_stats.utilization = radio_info->utilization;
++    radio_stats.transmit    = radio_info->transmit;
++    radio_stats.receive_self  = radio_info->receive_self;
++    radio_stats.receive_other = radio_info->receive_other;
++
++    ONEWIFI_LOG_DEBUG("Monitor: Updated radio stats - anpi_noise=%u util=%u tx=%u rx_self=%u rx_other=%u",
++                      radio_stats.anpi_noise, radio_stats.utilization, radio_stats.transmit,
++                      radio_stats.receive_self, radio_stats.receive_other);
++
++    return true;
++}
++
++bool mon_wlan_hal_onewifi::update_vap_stats(const std::string &vap_iface_name, SVapStats &vap_stats)
++{
++    // Find BSS info by interface name (resolves VapName/physical interface)
++    em_bss_info_t *bss_info = find_bss_by_iface_name(vap_iface_name);
++    if (!bss_info) {
++        // Data model not yet populated by OneWifi AP metrics report.
++        // Return true with zero stats so the monitor can continue and
++        // set vap_stats_available = true (required for AP metrics response).
++        ONEWIFI_LOG_WARN("Monitor: No BSS info found for VAP %s - using zero stats until OneWifi populates data model",
++                         vap_iface_name.c_str());
++        vap_stats = {};
++        return true;
++    }
++
++    vap_stats             = {};
++    vap_stats.tx_ucast_bytes = bss_info->unicast_bytes_sent;
++    vap_stats.rx_ucast_bytes = bss_info->unicast_bytes_rcvd;
++    vap_stats.tx_mcast_bytes = bss_info->multicast_bytes_sent;
++    vap_stats.rx_mcast_bytes = bss_info->multicast_bytes_rcvd;
++    vap_stats.tx_bcast_bytes = bss_info->broadcast_bytes_sent;
++    vap_stats.rx_bcast_bytes = bss_info->broadcast_bytes_rcvd;
++
++    // Calculate total bytes (unicast + multicast + broadcast)
++    vap_stats.tx_bytes_cnt = vap_stats.tx_ucast_bytes + vap_stats.tx_mcast_bytes + vap_stats.tx_bcast_bytes;
++    vap_stats.rx_bytes_cnt = vap_stats.rx_ucast_bytes + vap_stats.rx_mcast_bytes + vap_stats.rx_bcast_bytes;
++
++    ONEWIFI_LOG_DEBUG("Monitor: Updated VAP stats for %s - tx_bytes=%lu rx_bytes=%lu tx_ucast=%lu rx_ucast=%lu tx_mcast=%lu rx_mcast=%lu tx_bcast=%lu rx_bcast=%lu",
++                      vap_iface_name.c_str(), vap_stats.tx_bytes_cnt, vap_stats.rx_bytes_cnt,
++                      vap_stats.tx_ucast_bytes, vap_stats.rx_ucast_bytes,
++                      vap_stats.tx_mcast_bytes, vap_stats.rx_mcast_bytes,
++                      vap_stats.tx_bcast_bytes, vap_stats.rx_bcast_bytes);
++
++    return true;
++}
++
++bool mon_wlan_hal_onewifi::update_stations_stats(const std::string &vap_iface_name,
++                                                  const std::string &sta_mac,
++                                                  SStaStats &sta_stats,
++                                                  bool is_read_unicast)
++{
++    // Convert STA MAC string to mac_address_t
++    mac_address_t sta_mac_addr;
++    tlvf::mac_from_string(sta_mac_addr, sta_mac);
++
++    // Find BSS info by interface name (resolves VapName/physical interface)
++    em_bss_info_t *bss_info = find_bss_by_iface_name(vap_iface_name);
++    if (!bss_info) {
++        ONEWIFI_LOG_ERROR("Monitor: No BSS info found for VAP %s", vap_iface_name.c_str());
++        return false;
++    }
++
++    // Get radio MAC
++    std::string radio_mac_str = get_radio_mac();
++    if (radio_mac_str.empty()) {
++        ONEWIFI_LOG_ERROR("Monitor: Failed to get radio MAC for %s", m_radio_info.iface_name.c_str());
++        return false;
++    }
++
++    mac_address_t ruid;
++    tlvf::mac_from_string(ruid, radio_mac_str);
++
++    sta_stats = {};
++
++    // sta_mac_addr may be a link MAC or MLD MAC — try both lookups, then BSSID-match
++    // the affiliated link to get the per-link MAC for stats lookup.
++    em_assoc_sta_mld_info_t *mld = m_data_model->get_assoc_sta_mld_frm_link_mac(sta_mac_addr);
++    if (!mld) {
++        mld = m_data_model->get_assoc_sta_mld_frm_mld_mac(sta_mac_addr);
++    }
++    if (mld) {
++        for (int i = 0; i < mld->num_affiliated_sta; i++) {
++            if (memcmp(mld->affiliated_sta[i].bssid, bss_info->bssid.mac, sizeof(mac_address_t)) == 0) {
++                memcpy(sta_mac_addr, mld->affiliated_sta[i].link_addr, sizeof(mac_address_t));
++                break;
++            }
++        }
++    }
++
++    // OneWifi writes STA stats via consolidated lookup; read with the same target so
++    // stats are found regardless of which map the STA lives in.
++    em_sta_info_t *sta_info = m_data_model->get_sta_info(sta_mac_addr, bss_info->bssid.mac, ruid, em_target_sta_map_consolidated);
++    if (!sta_info) {
++        ONEWIFI_LOG_WARN("Monitor: No STA info found for MAC %s", sta_mac.c_str());
++        ONEWIFI_LOG_WARN("Monitor: BSSID=%02x:%02x:%02x:%02x:%02x:%02x, RUID=%02x:%02x:%02x:%02x:%02x:%02x",
++                         bss_info->bssid.mac[0], bss_info->bssid.mac[1], bss_info->bssid.mac[2],
++                         bss_info->bssid.mac[3], bss_info->bssid.mac[4], bss_info->bssid.mac[5],
++                         ruid[0], ruid[1], ruid[2], ruid[3], ruid[4], ruid[5]);
++        return false;
++    }
++
++    sta_stats.tx_bytes_cnt = sta_info->bytes_tx;
++    sta_stats.rx_bytes_cnt = sta_info->bytes_rx;
++    sta_stats.tx_packets_cnt = sta_info->pkts_tx;
++    sta_stats.rx_packets_cnt = sta_info->pkts_rx;
++    sta_stats.tx_errors_cnt = sta_info->errors_tx;
++    sta_stats.rx_errors_cnt = sta_info->errors_rx;
++    sta_stats.retrans_count = sta_info->retrans_count;
++
++    ONEWIFI_LOG_INFO("Monitor: STA %s traffic stats - tx_bytes=%u rx_bytes=%u tx_pkts=%u rx_pkts=%u tx_err=%u rx_err=%u retrans=%u",
++                     sta_mac.c_str(), (unsigned int)sta_stats.tx_bytes_cnt, (unsigned int)sta_stats.rx_bytes_cnt,
++                     (unsigned int)sta_stats.tx_packets_cnt, (unsigned int)sta_stats.rx_packets_cnt,
++                     (unsigned int)sta_stats.tx_errors_cnt, (unsigned int)sta_stats.rx_errors_cnt, (unsigned int)sta_stats.retrans_count);
++
++    // Convert RSSI from RCPI if available
++    if (sta_info->rcpi != 0) {
++        // RCPI to RSSI conversion: RSSI = (RCPI / 2) - 110
++        int8_t rssi_dbm = (sta_info->rcpi / 2) - 110;
++        sta_stats.rx_rssi_watt = pow(10.0, rssi_dbm / 10.0);
++        sta_stats.rx_rssi_watt_samples_cnt = 1;
++    }
++
++    // PHY rates (from em_base.h: last_ul_rate, last_dl_rate in Kbps)
++    sta_stats.tx_phy_rate_100kb = sta_info->last_ul_rate / 100; // Kbps to 100kb
++    sta_stats.rx_phy_rate_100kb = sta_info->last_dl_rate / 100; // Kbps to 100kb
++
++    ONEWIFI_LOG_DEBUG("Monitor: Updated STA stats for %s - tx_bytes=%lu rx_bytes=%lu tx_rate=%u rx_rate=%u",
++                      sta_mac.c_str(), sta_stats.tx_bytes_cnt, sta_stats.rx_bytes_cnt,
++                      sta_stats.tx_phy_rate_100kb, sta_stats.rx_phy_rate_100kb);
++
++    return true;
++}
++
++bool mon_wlan_hal_onewifi::channel_scan_dump_results()
++{
++    ONEWIFI_LOG_INFO("Monitor: channel_scan_dump_results: reading %zu scan results from shared data model",
++                     m_data_model->get_num_scan_results());
++
++    // Read scan results from shared data model (populated by AP HAL's on_channel_scan_data)
++    // and push Channel_Scan_New_Results_Ready per neighbor, then Channel_Scan_Finished
++    for (size_t r = 0; r < m_data_model->get_num_scan_results(); r++) {
++        em_scan_result_t scan_snap = {};
++        if (!m_data_model->get_scan_result(r, &scan_snap)) continue;
++        em_scan_result_t *scan = &scan_snap;
++
++        for (int n = 0; n < scan->num_neighbors && n < EM_MAX_NEIGHBORS; n++) {
++            auto msg_buff = ALLOC_SMART_BUFFER(sizeof(sCHANNEL_SCAN_RESULTS_NOTIFICATION));
++            auto msg = reinterpret_cast<sCHANNEL_SCAN_RESULTS_NOTIFICATION *>(msg_buff.get());
++            LOG_IF(!msg, FATAL) << "Memory allocation failed!";
++            new (msg) sCHANNEL_SCAN_RESULTS_NOTIFICATION();
++
++            auto &res = msg->channel_scan_results;
++
++            strlcpy(res.ssid, scan->neighbor[n].ssid, sizeof(res.ssid));
++            memcpy(res.bssid.oct, scan->neighbor[n].bssid, sizeof(mac_address_t));
++            res.channel             = scan->id.channel;
++            res.signal_strength_dBm = static_cast<int32_t>(scan->neighbor[n].signal_strength);
++            res.noise_dBm           = static_cast<int32_t>(scan->noise);
++            res.utilization         = scan->util;
++            res.channel_utilization = scan->neighbor[n].channel_util;
++            res.station_count       = scan->neighbor[n].sta_count;
++
++            switch (scan->neighbor[n].bandwidth) {
++            case WIFI_CHANNELBANDWIDTH_20MHZ:
++                res.operating_channel_bandwidth =
++                    eChannelScanResultChannelBandwidth::eChannel_Bandwidth_20MHz;
++                break;
++            case WIFI_CHANNELBANDWIDTH_40MHZ:
++                res.operating_channel_bandwidth =
++                    eChannelScanResultChannelBandwidth::eChannel_Bandwidth_40MHz;
++                break;
++            case WIFI_CHANNELBANDWIDTH_80MHZ:
++                res.operating_channel_bandwidth =
++                    eChannelScanResultChannelBandwidth::eChannel_Bandwidth_80MHz;
++                break;
++            case WIFI_CHANNELBANDWIDTH_160MHZ:
++                res.operating_channel_bandwidth =
++                    eChannelScanResultChannelBandwidth::eChannel_Bandwidth_160MHz;
++                break;
++            default:
++                res.operating_channel_bandwidth =
++                    eChannelScanResultChannelBandwidth::eChannel_Bandwidth_NA;
++                break;
++            }
++
++            event_queue_push(static_cast<int>(Event::Channel_Scan_New_Results_Ready), msg_buff);
++            ONEWIFI_LOG_DEBUG("Monitor: Pushed Channel_Scan_New_Results_Ready ch=%u ssid=%s",
++                              res.channel, res.ssid);
++        }
++    }
++
++    event_queue_push(static_cast<int>(Event::Channel_Scan_Finished));
++    ONEWIFI_LOG_INFO("Monitor: Pushed Channel_Scan_Finished");
++    return true;
++}
++
++bool mon_wlan_hal_onewifi::channel_scan_dump_cached_results()
++{
++    // Cached results use the same shared data model - same logic as dump_results
++    ONEWIFI_LOG_INFO("Monitor: channel_scan_dump_cached_results: reading %zu cached scan results from shared data model",
++                     m_data_model->get_num_scan_results());
++    return channel_scan_dump_results();
++}
++
++bool mon_wlan_hal_onewifi::pre_generate_connected_clients_events()
++{
++    ONEWIFI_LOG_INFO("Monitor: pre_generate_connected_clients_events: START - reading from shared data model for radio %s",
++                     get_iface_name().c_str());
++
++    // Get current HAL radio MAC for filtering STAs that belong to this radio
++    std::string radio_mac_str = get_radio_mac();
++    if (radio_mac_str.empty()) {
++        ONEWIFI_LOG_ERROR("Monitor: pre_generate - Failed to get radio MAC for interface %s", get_iface_name().c_str());
++        return false;
++    }
++
++    mac_address_t current_radio_mac;
++    tlvf::mac_from_string(current_radio_mac, radio_mac_str);
++
++    ONEWIFI_LOG_DEBUG("Monitor: pre_generate - Current radio MAC: %s", radio_mac_str.c_str());
++
++    // Monitor HAL reads from the shared data model (already populated by AP HAL)
++    // and generates STA_Connected events ONLY for STAs belonging to THIS radio
++
++    unsigned int sta_count = 0;
++    unsigned int events_pushed = 0;
++
++    em_sta_info_t *sta = m_data_model->get_first_sta_info(em_target_sta_map_assoc);
++    while (sta) {
++        sta_count++;
++
++        ONEWIFI_LOG_DEBUG("Monitor: pre_generate - Processing STA #%d, MAC: %02x:%02x:%02x:%02x:%02x:%02x, associated=%d",
++                          sta_count,
++                          sta->id[0], sta->id[1], sta->id[2], sta->id[3], sta->id[4], sta->id[5],
++                          sta->associated);
++
++        if (!sta->associated) {
++            ONEWIFI_LOG_DEBUG("Monitor: pre_generate - STA #%d not associated, skipping", sta_count);
++            sta = m_data_model->get_next_sta_info(sta, em_target_sta_map_assoc);
++            continue;
++        }
++
++        // Look up BSS to check if it belongs to this radio
++        em_bss_info_t *bss = m_data_model->get_bss_info_with_mac(sta->bssid);
++
++        if (!bss) {
++            ONEWIFI_LOG_WARN("Monitor: pre_generate - STA #%d: BSS not found for BSSID %02x:%02x:%02x:%02x:%02x:%02x",
++                             sta_count,
++                             sta->bssid[0], sta->bssid[1], sta->bssid[2],
++                             sta->bssid[3], sta->bssid[4], sta->bssid[5]);
++            sta = m_data_model->get_next_sta_info(sta, em_target_sta_map_assoc);
++            continue;
++        }
++
++        ONEWIFI_LOG_DEBUG("Monitor: pre_generate - STA #%d: Found BSS, name='%s', RUID=%02x:%02x:%02x:%02x:%02x:%02x",
++                          sta_count, bss->bssid.name,
++                          bss->ruid.mac[0], bss->ruid.mac[1], bss->ruid.mac[2],
++                          bss->ruid.mac[3], bss->ruid.mac[4], bss->ruid.mac[5]);
++
++        // Use helper to check if BSS belongs to this radio
++        if (!bss_belongs_to_radio(bss, current_radio_mac)) {
++            // This BSS belongs to a different radio, skip it
++            ONEWIFI_LOG_DEBUG("Monitor: pre_generate - STA #%d: BSS belongs to different radio, skipping",
++                              sta_count);
++            sta = m_data_model->get_next_sta_info(sta, em_target_sta_map_assoc);
++            continue;
++        }
++
++        ONEWIFI_LOG_DEBUG("Monitor: pre_generate - STA #%d: BSS belongs to current radio, proceeding", sta_count);
++
++        int8_t vap_id = m_data_model->get_vap_id_for_bss(bss->bssid.name);
++        ONEWIFI_LOG_DEBUG("Monitor: pre_generate - STA #%d: get_vap_id_for_bss('%s') returned vap_id=%d",
++                          sta_count, bss->bssid.name, (int)vap_id);
++
++        if (vap_id >= 0) {
++            auto msg_buff = ALLOC_SMART_BUFFER(sizeof(sACTION_MONITOR_CLIENT_ASSOCIATED_NOTIFICATION));
++            auto msg = reinterpret_cast<sACTION_MONITOR_CLIENT_ASSOCIATED_NOTIFICATION *>(msg_buff.get());
++            LOG_IF(!msg, FATAL) << "Memory allocation failed!";
++
++            memset(msg_buff.get(), 0, sizeof(sACTION_MONITOR_CLIENT_ASSOCIATED_NOTIFICATION));
++            msg->vap_id = vap_id;
++            memcpy(msg->mac.oct, sta->id, sizeof(mac_address_t));
++
++            // Populate MLD fields if this is an MLD client.
++            // sta->id may be a link MAC or MLD MAC — try both lookups.
++            em_assoc_sta_mld_info_t *mld = m_data_model->get_assoc_sta_mld_frm_link_mac(sta->id);
++            if (!mld) {
++                mld = m_data_model->get_assoc_sta_mld_frm_mld_mac(sta->id);
++            }
++            if (mld) {
++                fill_mon_mld_assoc_params(*msg, *mld);
++                ONEWIFI_LOG_DEBUG("Monitor: pre_generate - MLD client %02x:%02x:%02x:%02x:%02x:%02x"
++                                  " mld_mac=%02x:%02x:%02x:%02x:%02x:%02x num_links=%d",
++                                  sta->id[0], sta->id[1], sta->id[2],
++                                  sta->id[3], sta->id[4], sta->id[5],
++                                  mld->mac_addr[0], mld->mac_addr[1], mld->mac_addr[2],
++                                  mld->mac_addr[3], mld->mac_addr[4], mld->mac_addr[5],
++                                  mld->num_affiliated_sta);
++            }
++
++            event_queue_push(static_cast<int>(Event::STA_Connected), msg_buff);
++            events_pushed++;
++
++            ONEWIFI_LOG_DEBUG("Monitor: pre_generate - STA #%d: Pushed STA_Connected event (vap_id=%d) for radio %s",
++                              sta_count, int(vap_id), get_iface_name().c_str());
++        } else {
++            ONEWIFI_LOG_DEBUG("Monitor: pre_generate - STA #%d: Invalid vap_id, skipping", sta_count);
++        }
++
++        sta = m_data_model->get_next_sta_info(sta, em_target_sta_map_assoc);
++    }
++
++    ONEWIFI_LOG_INFO("Monitor: pre_generate_connected_clients_events: Completed - Total associated STAs: %u, Connected events: %u, Radio: %s",
++                     sta_count, events_pushed, get_iface_name().c_str());
++
++    // Also check disassociated STAs map and generate STA_Disconnected events
++    unsigned int disassoc_sta_count = 0;
++    unsigned int disconnected_events = 0;
++
++    em_sta_info_t *disassoc_sta = m_data_model->get_first_sta_info(em_target_sta_map_disassoc);
++    while (disassoc_sta) {
++        disassoc_sta_count++;
++
++        ONEWIFI_LOG_DEBUG("Monitor: pre_generate - Processing disassociated STA #%d, MAC: %02x:%02x:%02x:%02x:%02x:%02x",
++                          disassoc_sta_count,
++                          disassoc_sta->id[0], disassoc_sta->id[1], disassoc_sta->id[2],
++                          disassoc_sta->id[3], disassoc_sta->id[4], disassoc_sta->id[5]);
++
++        // Look up BSS to check if it belongs to this radio
++        em_bss_info_t *bss = m_data_model->get_bss_info_with_mac(disassoc_sta->bssid);
++
++        if (!bss) {
++            ONEWIFI_LOG_WARN("Monitor: pre_generate - Disassoc STA #%d: BSS not found for BSSID %02x:%02x:%02x:%02x:%02x:%02x",
++                             disassoc_sta_count,
++                             disassoc_sta->bssid[0], disassoc_sta->bssid[1], disassoc_sta->bssid[2],
++                             disassoc_sta->bssid[3], disassoc_sta->bssid[4], disassoc_sta->bssid[5]);
++            disassoc_sta = m_data_model->get_next_sta_info(disassoc_sta, em_target_sta_map_disassoc);
++            continue;
++        }
++
++        // Use helper to check if BSS belongs to this radio
++        if (!bss_belongs_to_radio(bss, current_radio_mac)) {
++            // This BSS belongs to a different radio, skip it
++            ONEWIFI_LOG_DEBUG("Monitor: pre_generate - Disassoc STA #%d: BSS belongs to different radio, skipping",
++                              disassoc_sta_count);
++            disassoc_sta = m_data_model->get_next_sta_info(disassoc_sta, em_target_sta_map_disassoc);
++            continue;
++        }
++
++        int8_t vap_id = m_data_model->get_vap_id_for_bss(bss->bssid.name);
++        ONEWIFI_LOG_DEBUG("Monitor: pre_generate - Disassoc STA #%d: get_vap_id_for_bss('%s') returned vap_id=%d",
++                          disassoc_sta_count, bss->bssid.name, (int)vap_id);
++
++        if (vap_id >= 0) {
++            auto msg_buff = ALLOC_SMART_BUFFER(sizeof(sACTION_MONITOR_CLIENT_DISCONNECTED_NOTIFICATION));
++            auto msg = reinterpret_cast<sACTION_MONITOR_CLIENT_DISCONNECTED_NOTIFICATION *>(msg_buff.get());
++            LOG_IF(!msg, FATAL) << "Memory allocation failed!";
++
++            memset(msg_buff.get(), 0, sizeof(sACTION_MONITOR_CLIENT_DISCONNECTED_NOTIFICATION));
++
++            // For MLO STAs msg->mac must be the MLD MAC to match the mon_db key set on connect.
++            // disassoc_sta->id may be a link MAC or MLD MAC — try both lookups.
++            em_assoc_sta_mld_info_t *mld = m_data_model->get_assoc_sta_mld_frm_link_mac(disassoc_sta->id);
++            if (!mld) {
++                mld = m_data_model->get_assoc_sta_mld_frm_mld_mac(disassoc_sta->id);
++            }
++            if (mld) {
++                memcpy(msg->mac.oct, mld->mac_addr, sizeof(mac_address_t));
++            } else {
++                memcpy(msg->mac.oct, disassoc_sta->id, sizeof(mac_address_t));
++            }
++
++            event_queue_push(static_cast<int>(Event::STA_Disconnected), msg_buff);
++            disconnected_events++;
++
++            ONEWIFI_LOG_INFO("Monitor: pre_generate - Disassoc STA #%d: Pushed STA_Disconnected event for MAC %02x:%02x:%02x:%02x:%02x:%02x (link %02x:%02x:%02x:%02x:%02x:%02x)",
++                             disassoc_sta_count,
++                             msg->mac.oct[0], msg->mac.oct[1], msg->mac.oct[2],
++                             msg->mac.oct[3], msg->mac.oct[4], msg->mac.oct[5],
++                             disassoc_sta->id[0], disassoc_sta->id[1], disassoc_sta->id[2],
++                             disassoc_sta->id[3], disassoc_sta->id[4], disassoc_sta->id[5]);
++        } else {
++            ONEWIFI_LOG_DEBUG("Monitor: pre_generate - Disassoc STA #%d: Invalid vap_id, skipping", disassoc_sta_count);
++        }
++
++        disassoc_sta = m_data_model->get_next_sta_info(disassoc_sta, em_target_sta_map_disassoc);
++    }
++
++    ONEWIFI_LOG_INFO("Monitor: pre_generate_connected_clients_events: Completed - Total disassociated STAs: %u, Disconnected events: %u, Radio: %s",
++                     disassoc_sta_count, disconnected_events, get_iface_name().c_str());
++
++    return true;
++}
++
++bool mon_wlan_hal_onewifi::generate_connected_clients_events(
++    bool &is_finished_all_clients,
++    const std::chrono::steady_clock::time_point max_iteration_timeout)
++{
++    // Re-enumerate currently connected STAs from the data model, filtering by radio
++    ONEWIFI_LOG_DEBUG("Monitor: generate_connected_clients_events: enumerating connected STAs from data model for radio %s",
++                      get_iface_name().c_str());
++
++    // Get current HAL radio MAC for filtering STAs that belong to this radio
++    std::string radio_mac_str = get_radio_mac();
++    if (radio_mac_str.empty()) {
++        ONEWIFI_LOG_ERROR("Monitor: generate - Failed to get radio MAC for interface %s", get_iface_name().c_str());
++        is_finished_all_clients = true;
++        return false;
++    }
++
++    mac_address_t current_radio_mac;
++    tlvf::mac_from_string(current_radio_mac, radio_mac_str);
++
++    em_sta_info_t *sta = m_data_model->get_first_sta_info(em_target_sta_map_assoc);
++    while (sta) {
++        if (sta->associated) {
++            // Look up BSS to check if it belongs to this radio
++            em_bss_info_t *bss = m_data_model->get_bss_info_with_mac(sta->bssid);
++
++            if (!bss) {
++                sta = m_data_model->get_next_sta_info(sta, em_target_sta_map_assoc);
++                continue;
++            }
++
++            // Use helper to check if BSS belongs to this radio
++            if (!bss_belongs_to_radio(bss, current_radio_mac)) {
++                // This BSS belongs to a different radio, skip it
++                sta = m_data_model->get_next_sta_info(sta, em_target_sta_map_assoc);
++                continue;
++            }
++
++            int8_t vap_id = m_data_model->get_vap_id_for_bss(bss->bssid.name);
++            ONEWIFI_LOG_DEBUG("Monitor: generate - get_vap_id_for_bss('%s') returned vap_id=%d",
++                              bss->bssid.name, (int)vap_id);
++
++            if (vap_id >= 0) {
++                auto msg_buff =
++                    ALLOC_SMART_BUFFER(sizeof(sACTION_MONITOR_CLIENT_ASSOCIATED_NOTIFICATION));
++                auto msg = reinterpret_cast<sACTION_MONITOR_CLIENT_ASSOCIATED_NOTIFICATION *>(
++                    msg_buff.get());
++                LOG_IF(!msg, FATAL) << "Memory allocation failed!";
++                memset(msg_buff.get(), 0, sizeof(sACTION_MONITOR_CLIENT_ASSOCIATED_NOTIFICATION));
++                msg->vap_id = vap_id;
++                memcpy(msg->mac.oct, sta->id, sizeof(mac_address_t));
++
++                // Populate MLD fields if this is an MLD client.
++                // sta->id may be a link MAC or MLD MAC — try both lookups.
++                em_assoc_sta_mld_info_t *mld =
++                    m_data_model->get_assoc_sta_mld_frm_link_mac(sta->id);
++                if (!mld) {
++                    mld = m_data_model->get_assoc_sta_mld_frm_mld_mac(sta->id);
++                }
++                if (mld) {
++                    fill_mon_mld_assoc_params(*msg, *mld);
++                    ONEWIFI_LOG_DEBUG("Monitor: generate - MLD client %02x:%02x:%02x:%02x:%02x:%02x"
++                                      " mld_mac=%02x:%02x:%02x:%02x:%02x:%02x num_links=%d",
++                                      sta->id[0], sta->id[1], sta->id[2],
++                                      sta->id[3], sta->id[4], sta->id[5],
++                                      mld->mac_addr[0], mld->mac_addr[1], mld->mac_addr[2],
++                                      mld->mac_addr[3], mld->mac_addr[4], mld->mac_addr[5],
++                                      mld->num_affiliated_sta);
++                }
++
++                event_queue_push(static_cast<int>(Event::STA_Connected), msg_buff);
++                ONEWIFI_LOG_DEBUG("Monitor: generate_connected_clients_events: pushed STA_Connected vap_id=%d for radio %s",
++                                  int(vap_id), get_iface_name().c_str());
++            }
++        }
++        sta = m_data_model->get_next_sta_info(sta, em_target_sta_map_assoc);
++    }
++
++    is_finished_all_clients = true;
++    return true;
++}
++
++bool mon_wlan_hal_onewifi::sta_unassoc_rssi_measurement(
++    std::unordered_map<std::string, sUnassocStaParams> &new_list)
++{
++    if (new_list.empty()) {
++        ONEWIFI_LOG_INFO("MON_UNASSOC: empty unassoc STA query, skipping OneWifi NaSta request");
++        return true;
++    }
++
++    if (!m_shared_resources) {
++        ONEWIFI_LOG_ERROR("MON_UNASSOC: shared resources unavailable");
++        return false;
++    }
++
++    if (m_shared_resources->ap_hal_event_fd < 0) {
++        ONEWIFI_LOG_ERROR("MON_UNASSOC: AP HAL eventfd unavailable");
++        return false;
++    }
++
++    {
++        std::lock_guard<std::mutex> lock(m_shared_resources->nasta_mutex);
++        if (m_shared_resources->nasta_query_pending) {
++            ONEWIFI_LOG_WARN("MON_UNASSOC: NaSta query already pending, rejecting overlapping "
++                             "request");
++            return false;
++        }
++
++        m_shared_resources->nasta_query_list.clear();
++        m_shared_resources->nasta_response_stats.clear();
++        m_shared_resources->nasta_query_pending = true;
++        m_shared_resources->nasta_query_id++;
++        m_shared_resources->nasta_query_deadline =
++            std::chrono::steady_clock::now() + std::chrono::seconds(NASTA_RESPONSE_TIMEOUT_SEC);
++
++        for (const auto &entry : new_list) {
++            sOneWifiNastaQueryEntry query_entry = {};
++            query_entry.sta_mac                 = entry.first;
++            query_entry.channel                 = entry.second.channel;
++            query_entry.operating_class         = entry.second.operating_class;
++            m_shared_resources->nasta_query_list.emplace_back(query_entry);
++
++            ONEWIFI_LOG_INFO("MON_UNASSOC: queued query STA=%s opclass=%u channel=%u",
++                             query_entry.sta_mac.c_str(), query_entry.operating_class,
++                             query_entry.channel);
++        }
++    }
++
++    if (!notify_ap_hal(HalEventType::UNASSOC_STA_LINK_METRICS_QUERY)) {
++        clear_nasta_pending(m_shared_resources);
++        return false;
++    }
++
++    return true;
++}
++
++void mon_wlan_hal_onewifi::push_unassoc_sta_link_metrics_response()
++{
++    if (!m_shared_resources) {
++        ONEWIFI_LOG_ERROR("MON_UNASSOC: shared resources unavailable for response");
++        return;
++    }
++
++    std::vector<sUnassociatedStationStats> stats;
++    {
++        std::lock_guard<std::mutex> lock(m_shared_resources->nasta_mutex);
++        stats = std::move(m_shared_resources->nasta_response_stats);
++        m_shared_resources->nasta_response_stats.clear();
++    }
++
++    auto msg_buff = ALLOC_SMART_BUFFER(sizeof(sUnassociatedStationsStats));
++    if (!msg_buff) {
++        ONEWIFI_LOG_ERROR("MON_UNASSOC: memory allocation failed for "
++                          "sUnassociatedStationsStats, dropping event");
++        return;
++    }
++
++    auto msg = reinterpret_cast<sUnassociatedStationsStats *>(msg_buff.get());
++    new (msg) sUnassociatedStationsStats();
++    msg->un_stations_stats = std::move(stats);
++
++    event_queue_push(static_cast<int>(Event::Unassociation_Stations_Stats), msg_buff);
++    ONEWIFI_LOG_INFO("MON_UNASSOC: pushed decoded Unassociation_Stations_Stats event iface=%s "
++                     "entries=%zu",
++                     m_radio_info.iface_name.c_str(), msg->un_stations_stats.size());
++}
++
+ } // namespace onewifi
+ 
+ std::shared_ptr<mon_wlan_hal> mon_wlan_hal_create(const std::string &iface_name,
+@@ -64,13 +840,26 @@ std::shared_ptr<mon_wlan_hal> mon_wlan_hal_create(const std::string &iface_name,
+ }
+ 
+ // Stub implementation for bwl::nl80211::set_beacon_11k_measurement_mode
+-// This function is called by the agent but only implemented in the nl80211 HAL.
+ namespace nl80211 {
+ 
+ void set_beacon_11k_measurement_mode(uint8_t mode)
+ {
+-    LOG(DEBUG) << "set_beacon_11k_measurement_mode called with mode=" << int(mode)
+-               << " - NOT IMPLEMENTED for onewifi HAL";
++    (void)mode;
++}
++
++void set_beacon_11k_active_measurement_duration(uint16_t duration)
++{
++    (void)duration;
++}
++
++void set_beacon_11k_passive_measurement_duration(uint16_t duration)
++{
++    (void)duration;
++}
++
++void set_beacon_11k_table_measurement_duration(uint16_t duration)
++{
++    (void)duration;
+ }
+ 
+ void set_unassoc_sta_roc_duration_ms(uint32_t duration_ms)
+-- 
+2.34.1
+
