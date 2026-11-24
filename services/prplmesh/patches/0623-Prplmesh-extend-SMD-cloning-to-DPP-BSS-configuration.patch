@@ -1,0 +1,289 @@
+From af64d3f00055e1cd00c14bf9087dbb85d4740a23 Mon Sep 17 00:00:00 2001
+From: Vignesh Sridharan <vignsrid@qti.qualcomm.com>
+Date: Fri, 6 Nov 2026 15:09:05 +0530
+Subject: [PATCH] Prplmesh: extend SMD cloning to DPP BSS configuration
+ exchange
+
+Carry SMD capability and policy information through the DPP BSS
+Configuration Request/Response flow so DPP-onboarded agents receive the
+same SMD policy applied during WSC onboarding.
+
+On the agent, parse DPP response SMD policies before queuing the BSS
+credentials update, then forward them through the existing AP-manager
+credentials-update IPC. AP manager resolves each BSS SMD MAC to its
+policy and reuses the existing BWL/hostapd configuration path.
+
+Serialize the SMD policy list before DPP BSS credentials, as required by
+the TLVF variable-length field declaration order; otherwise a response
+containing both DPP connector credentials and SMD policy can fail while
+building the AP-manager IPC message.
+
+Signed-off-by: Vignesh Sridharan <vignsrid@qti.qualcomm.com>
+---
+ .../slave/tasks/ap_autoconfiguration_task.cpp | 98 ++++++++++++-------
+ .../beerocks/slave/tasks/dpp_agent_task.cpp   | 22 +++++
+ .../multi_vendor/qca/src/multi_vendor_qca.cpp | 14 ++-
+ controller/src/beerocks/master/controller.cpp | 29 ++++++
+ 4 files changed, 127 insertions(+), 36 deletions(-)
+
+diff --git a/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp b/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp
+index b88c6425d..2e1c29b18 100644
+--- a/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp
++++ b/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp
+@@ -2526,6 +2526,33 @@ void ApAutoConfigurationTask::handle_bss_configuration_response(
+     LOG(INFO) << "DPP: BSS Configuration Response from " << src_mac
+               << " — applying VAP credentials";
+ 
++    // DPP uses the same policy representation as WSC M2, but transports it on
++    // this response. Parse it before creating AP-manager credentials so each
++    // BSS's SMD MAC can be resolved to its policy downstream.
++    m_smd_policies.clear();
++    for (auto smd_policy_tlv : cmdu_rx.getClassList<qca::tlvQcaSmdPolicyConfig>()) {
++        if (!smd_policy_tlv) continue;
++        beerocks_message::sSmdPolicyConfig policy;
++        policy.ruid                      = smd_policy_tlv->ruid();
++        policy.smd_identifier            = smd_policy_tlv->smd_identifier();
++        policy.smd_timeout               = smd_policy_tlv->smd_timeout();
++        policy.smd_max_prepared_ap_mlds  = smd_policy_tlv->smd_max_prepared_ap_mlds();
++        policy.smd_dl_forwarding         = smd_policy_tlv->smd_dl_forwarding();
++        policy.smd_ptk_mode              = smd_policy_tlv->smd_ptk_mode();
++        policy.smd_type                  = smd_policy_tlv->smd_type();
++        policy.smd_default_dl_drain_time = smd_policy_tlv->smd_default_dl_drain_time();
++        m_smd_policies.push_back(policy);
++    }
++    db->smd_identifiers.clear();
++    for (const auto &policy : m_smd_policies) {
++        db->smd_identifiers.push_back(policy.smd_identifier);
++    }
++    if (m_smd_policies.empty() && db->device_conf.enable_smd) {
++        notify_smd_failure(m_btl_ctx, beerocks::net::network_utils::ZERO_MAC, "SMD_ONBOARDING",
++                           "no SMD policy config TLV in DPP BSS Configuration Response");
++    }
++    LOG(INFO) << "DPP: received " << m_smd_policies.size() << " SMD policy/policies";
++
+ #ifdef USE_PRPLMESH_NLHAL
+     // Clear the MLD pair entrant file so all ap_managers start with a fresh
+     // registration. Stale entries from a previous run cause the mld_pair_entrant.txt
+@@ -7545,6 +7572,42 @@ bool ApAutoConfigurationTask::send_ap_bss_configuration_message(
+         request->add_wifi_credentials(c);
+     }
+ 
++    // Populate SMD policy list from simple list (not per-radio). This must precede
++    // dpp_bss_credentials: TLVF variable-length fields are allocated in their declaration
++    // order (wifi_credentials -> smd_policy_list -> dpp_bss_credentials ->
++    // dpp_netaccesskey).
++    if (!m_smd_policies.empty()) {
++        if (!request->alloc_smd_policy_list(m_smd_policies.size())) {
++            LOG(ERROR) << "Failed to allocate SMD policy list";
++            return false;
++        }
++
++        for (size_t i = 0; i < m_smd_policies.size(); i++) {
++            auto smd_policy_tuple = request->smd_policy_list(i);
++            if (!std::get<0>(smd_policy_tuple)) {
++                LOG(ERROR) << "Failed to get SMD policy at index " << i;
++                return false;
++            }
++
++            auto &policy_dest      = std::get<1>(smd_policy_tuple);
++            const auto &policy_src = m_smd_policies[i];
++
++            policy_dest.ruid                      = policy_src.ruid;
++            policy_dest.smd_identifier            = policy_src.smd_identifier;
++            policy_dest.smd_timeout               = policy_src.smd_timeout;
++            policy_dest.smd_max_prepared_ap_mlds  = policy_src.smd_max_prepared_ap_mlds;
++            policy_dest.smd_dl_forwarding         = policy_src.smd_dl_forwarding;
++            policy_dest.smd_ptk_mode              = policy_src.smd_ptk_mode;
++            policy_dest.smd_type                  = policy_src.smd_type;
++            policy_dest.smd_default_dl_drain_time = policy_src.smd_default_dl_drain_time;
++        }
++
++        LOG(DEBUG) << "Added " << m_smd_policies.size()
++                   << " SMD policies to credentials update message";
++    } else {
++        LOG(DEBUG) << "No SMD policies to send";
++    }
++
+     // Forward the DPP Connector (raw JWS) and C-sign-key (DER SPKI) parsed from each BSS's
+     // DPP Configuration Object as a sibling cDppBssCredentials entry (correlated back to its
+     // BSS by bssid in ap_manager). These travel down to ap_wlan_hal_nl80211's
+@@ -7554,7 +7617,7 @@ bool ApAutoConfigurationTask::send_ap_bss_configuration_message(
+     // This must run as its own pass over `infos`, after every wifi_credentials entry has
+     // been created *and* added: TLVF enforces a single, strictly increasing lock-order
+     // counter across all of this message's variable-length list fields in declaration order
+-    // (wifi_credentials -> dpp_bss_credentials -> dpp_netaccesskey). Once
++    // (wifi_credentials -> smd_policy_list -> dpp_bss_credentials -> dpp_netaccesskey). Once
+     // create_dpp_bss_credentials() runs once, that counter advances past wifi_credentials'
+     // slot, so any later create_wifi_credentials() call (e.g. for the next VAP) would abort
+     // with "Out of order allocation for variable length list wifi_credentials". Interleaving
+@@ -7601,39 +7664,6 @@ bool ApAutoConfigurationTask::send_ap_bss_configuration_message(
+         }
+     }
+ 
+-    // Populate SMD policy list from simple list (not per-radio)
+-    if (!m_smd_policies.empty()) {
+-        if (!request->alloc_smd_policy_list(m_smd_policies.size())) {
+-            LOG(ERROR) << "Failed to allocate SMD policy list";
+-            return false;
+-        }
+-
+-        for (size_t i = 0; i < m_smd_policies.size(); i++) {
+-            auto smd_policy_tuple = request->smd_policy_list(i);
+-            if (!std::get<0>(smd_policy_tuple)) {
+-                LOG(ERROR) << "Failed to get SMD policy at index " << i;
+-                return false;
+-            }
+-
+-            auto &policy_dest      = std::get<1>(smd_policy_tuple);
+-            const auto &policy_src = m_smd_policies[i];
+-
+-            policy_dest.ruid                      = policy_src.ruid;
+-            policy_dest.smd_identifier            = policy_src.smd_identifier;
+-            policy_dest.smd_timeout               = policy_src.smd_timeout;
+-            policy_dest.smd_max_prepared_ap_mlds  = policy_src.smd_max_prepared_ap_mlds;
+-            policy_dest.smd_dl_forwarding         = policy_src.smd_dl_forwarding;
+-            policy_dest.smd_ptk_mode              = policy_src.smd_ptk_mode;
+-            policy_dest.smd_type                  = policy_src.smd_type;
+-            policy_dest.smd_default_dl_drain_time = policy_src.smd_default_dl_drain_time;
+-        }
+-
+-        LOG(DEBUG) << "Added " << m_smd_policies.size()
+-                   << " SMD policies to credentials update message";
+-    } else {
+-        LOG(DEBUG) << "No SMD policies to send";
+-    }
+-
+     // Forward this Agent's single DPP protocol private key (produced once during DPP
+     // Authentication) so ap_manager can write hostapd's dpp_netaccesskey= directive for
+     // every BSS whose AKM includes DPP. Every BSS's Connector is bound to the same
+diff --git a/agent/src/beerocks/slave/tasks/dpp_agent_task.cpp b/agent/src/beerocks/slave/tasks/dpp_agent_task.cpp
+index b84ff8112..f5229efde 100644
+--- a/agent/src/beerocks/slave/tasks/dpp_agent_task.cpp
++++ b/agent/src/beerocks/slave/tasks/dpp_agent_task.cpp
+@@ -7,6 +7,7 @@
+ #include "../son_slave_thread.h"
+ #include "ap_autoconfiguration_task.h"
+ #include "capability_reporting_task.h"
++#include "multi_vendor.h"
+ 
+ #include <bcl/beerocks_logging.h>
+ #include <beerocks/tlvf/beerocks_message.h>
+@@ -45,6 +46,10 @@
+ 
+ namespace beerocks {
+ 
++// QCA SMD capability handler consumes this per-message context when it appends
++// the vendor TLV to a DPP BSS Configuration Request.
++extern "C" void set_qca_agent_smd_capabilities(bool smd_capable, bool smd_dl_forwarding);
++
+ // ---------------------------------------------------------------------------
+ // DPP TCP wire format constants (from hostapd dpp_tcp.c)
+ // ---------------------------------------------------------------------------
+@@ -2424,6 +2429,23 @@ bool DppAgentTask::send_bss_configuration_request(const sMacAddr &controller_mac
+                      : wfa_map::tlvSupportedService::eSupportedService::EM_AP_AGENT;
+     }
+ 
++    // DPP agents do not rely on an Early AP Capability Report preceding this
++    // exchange. Advertise SMD capability on this request so the controller can
++    // decide whether to include SMD policy in its response.
++    bool smd_capable = false;
++    bool smd_dl_fwd  = false;
++    for (const auto &radio : db->get_radios_list()) {
++        if (!radio) continue;
++        smd_capable |= radio->smd_support;
++        smd_dl_fwd  |= radio->smd_dl_data_fwd_support;
++    }
++    set_qca_agent_smd_capabilities(smd_capable, smd_dl_fwd);
++    if (!multi_vendor::tlvf_handler::add_vs_tlv(
++            m_cmdu_tx, ieee1905_1::eMessageType::BSS_CONFIGURATION_REQUEST_MESSAGE)) {
++        LOG(ERROR) << "DPP: failed adding vendor TLVs to BSS Configuration Request";
++        return false;
++    }
++
+     // Append the BSS Configuration Request TLV with DPP JSON object
+     const std::string req_json =
+         "{\"name\":\"prplMesh\",\"wi-fi_tech\":\"map\",\"netRole\":\"mapAgent\"}";
+diff --git a/common/beerocks/multi_vendor/qca/src/multi_vendor_qca.cpp b/common/beerocks/multi_vendor/qca/src/multi_vendor_qca.cpp
+index a6b6b17ea..14e8fb7b3 100644
+--- a/common/beerocks/multi_vendor/qca/src/multi_vendor_qca.cpp
++++ b/common/beerocks/multi_vendor/qca/src/multi_vendor_qca.cpp
+@@ -104,17 +104,27 @@ public:
+                       << (is_controller ? "controller" : "agent") << ")";
+ 
+             if (is_controller) {
+-                // Controller: SEND Policy Config TLV in M2, RECEIVE Capabilities TLV from agent
++                // Controller: send policy in legacy M2 and DPP BSS Configuration Response;
++                // receive capabilities in the legacy early report and DPP request.
+                 multi_vendor::tlvf_handler::register_handler(
+                     eMessageType::AP_AUTOCONFIGURATION_WSC_MESSAGE, add_qca_smd_policy_config_tlv);
++                multi_vendor::tlvf_handler::register_handler(
++                    eMessageType::BSS_CONFIGURATION_RESPONSE_MESSAGE, add_qca_smd_policy_config_tlv);
+                 multi_vendor::tlvf_handler::register_parser(
+                     eMessageType::EARLY_AP_CAPABILITY_REPORT_MESSAGE, parse_qca_vs_tlv);
++                multi_vendor::tlvf_handler::register_parser(
++                    eMessageType::BSS_CONFIGURATION_REQUEST_MESSAGE, parse_qca_vs_tlv);
+             } else {
+-                // Agent: SEND Capabilities TLV, RECEIVE Policy Config TLV from controller
++                // Agent: advertise capabilities in the legacy early report and DPP request;
++                // receive policy in legacy M2 and DPP BSS Configuration Response.
+                 multi_vendor::tlvf_handler::register_handler(
+                     eMessageType::EARLY_AP_CAPABILITY_REPORT_MESSAGE, add_qca_smd_capabilities_tlv);
++                multi_vendor::tlvf_handler::register_handler(
++                    eMessageType::BSS_CONFIGURATION_REQUEST_MESSAGE, add_qca_smd_capabilities_tlv);
+                 multi_vendor::tlvf_handler::register_parser(
+                     eMessageType::AP_AUTOCONFIGURATION_WSC_MESSAGE, parse_qca_vs_tlv);
++                multi_vendor::tlvf_handler::register_parser(
++                    eMessageType::BSS_CONFIGURATION_RESPONSE_MESSAGE, parse_qca_vs_tlv);
+             }
+ 
+             smd_tlvs_registered = true;
+diff --git a/controller/src/beerocks/master/controller.cpp b/controller/src/beerocks/master/controller.cpp
+index eb18dffb8..ff4db70ed 100755
+--- a/controller/src/beerocks/master/controller.cpp
++++ b/controller/src/beerocks/master/controller.cpp
+@@ -8096,6 +8096,21 @@ bool Controller::handle_cmdu_1905_bss_configuration_request_message(
+         return false;
+     }
+ 
++    // DPP carries capabilities on the BSS Configuration Request rather than
++    // relying on the legacy Early AP Capability Report. The QCA vendor parser
++    // has already materialized this TLV when SMD is enabled.
++    if (auto smd_cap_tlv = cmdu_rx.getClass<qca::tlvQcaSmdCapabilities>()) {
++        const uint8_t capabilities = smd_cap_tlv->capabilities();
++        agent->smd_capable         = (capabilities & 0x80) != 0;
++        agent->smd_dl_forwarding   = (capabilities & 0x40) != 0;
++        LOG(INFO) << "DPP: Agent " << src_mac << " SMD capable=" << agent->smd_capable
++                  << " dl_forwarding=" << agent->smd_dl_forwarding;
++    } else {
++        agent->smd_capable       = false;
++        agent->smd_dl_forwarding = false;
++        LOG(DEBUG) << "DPP: no QCA SMD Capabilities TLV from " << src_mac;
++    }
++
+     // DPP-onboarded agents never send a WSC M1 (radio->band is normally set from
+     // m1->rf_bands()) or a standalone AP_CAPABILITY_REPORT — CapabilityReportingTask
+     // instead bundles AP Radio Basic Capabilities TLVs directly into this same
+@@ -8322,6 +8337,20 @@ bool Controller::handle_cmdu_1905_bss_configuration_request_message(
+         }
+     }
+ 
++    // Policy stays in the QCA vendor TLV, separate from standards-compliant
++    // DPP configuration JSON. The policy emitter is gated by these per-agent
++    // capabilities and clears this context after use.
++    qca::sQcaSmdCapabilities smd_caps;
++    smd_caps.smd_capable       = agent->smd_capable;
++    smd_caps.smd_dl_forwarding = agent->smd_dl_forwarding;
++    set_qca_current_agent_smd_capabilities(&smd_caps);
++    if (!multi_vendor::tlvf_handler::add_vs_tlv(
++            m_dpp_bss_config_cmdu_tx,
++            ieee1905_1::eMessageType::BSS_CONFIGURATION_RESPONSE_MESSAGE)) {
++        LOG(ERROR) << "DPP: failed adding vendor TLVs to BSS Configuration Response";
++        return false;
++    }
++
+     return son_actions::send_cmdu_to_agent(src_mac, m_dpp_bss_config_cmdu_tx, database);
+ }
+ 
+-- 
+2.34.1
+
