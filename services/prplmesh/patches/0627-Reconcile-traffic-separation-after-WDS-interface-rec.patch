@@ -1,0 +1,214 @@
+From 3ae127897b1f05a017f7352428ae72cf548ed35d Mon Sep 17 00:00:00 2001
+From: Girija P <gpandiya@qti.qualcomm.com>
+Date: Fri, 20 Nov 2026 22:20:21 +0530
+Subject: [PATCH] Reconcile traffic separation after WDS interface recreation
+
+A recreated WDS interface can reuse its previous name even though its VLAN
+subinterfaces or bridge memberships are missing or stale. Reprocess
+same-name WDS notifications and reconcile the managed trunk against the
+current parent interface and expected bridges, rebuilding invalid plumbing
+and replacing stale trunk state when needed.
+
+Signed-off-by: Girija P <gpandiya@qti.qualcomm.com>
+---
+ agent/src/beerocks/slave/son_slave_thread.cpp | 28 +++++++++------
+ .../slave/tasks/traffic_separation_task.cpp   | 12 ++-----
+ .../traffic_separation_manager.cpp            | 34 +++++++++++++------
+ .../traffic_separation_manager.h              |  4 +--
+ .../trunk_port_plumbing_8021q.cpp             | 28 ++++++++++-----
+ 5 files changed, 67 insertions(+), 39 deletions(-)
+
+diff --git a/agent/src/beerocks/slave/son_slave_thread.cpp b/agent/src/beerocks/slave/son_slave_thread.cpp
+index b06a22bb7..fc143cdce 100644
+--- a/agent/src/beerocks/slave/son_slave_thread.cpp
++++ b/agent/src/beerocks/slave/son_slave_thread.cpp
+@@ -3832,19 +3832,27 @@ bool slave_thread::set_client_wds_iface(AgentDB::sRadio &radio, const sMacAddr &
+     }
+ 
+     if (client.wds_iface_name == wds_iface_name) {
+-        return true;
+-    }
++        // The kernel can delete and recreate a WDS interface with the same name.
++        // In that case the cached client name is unchanged, but its VLAN children
++        // and TS/QoS plumbing may have disappeared with the old netdev. Reconcile
++        // both tasks instead of treating the cached name as proof that they remain
++        // configured. The TS task debounces these notifications and reapplies the
++        // trunk once the recreated interface has settled.
++        LOG(DEBUG) << "Reconcile traffic separation and QoS for existing WDS iface="
++                   << wds_iface_name << ", client=" << client_mac << ", bssid=" << bssid;
++    } else {
++        if (!client.wds_iface_name.empty()) {
++            task_pool_try_send_event(eTaskType::TRAFFIC_SEPARATION,
++                                     TrafficSeparationTask::eEvent::TS_CLEAR_WDS_IFACE,
++                                     client.wds_iface_name.c_str());
++            task_pool_try_send_event(eTaskType::SERVICE_PRIORITIZATION,
++                                     ServicePrioritizationTask::eEvent::QOS_CLEAR_WDS_IFACE,
++                                     client.wds_iface_name.c_str());
++        }
+ 
+-    if (!client.wds_iface_name.empty()) {
+-        task_pool_try_send_event(eTaskType::TRAFFIC_SEPARATION,
+-                                 TrafficSeparationTask::eEvent::TS_CLEAR_WDS_IFACE,
+-                                 client.wds_iface_name.c_str());
+-        task_pool_try_send_event(eTaskType::SERVICE_PRIORITIZATION,
+-                                 ServicePrioritizationTask::eEvent::QOS_CLEAR_WDS_IFACE,
+-                                 client.wds_iface_name.c_str());
++        client.wds_iface_name = wds_iface_name;
+     }
+ 
+-    client.wds_iface_name = wds_iface_name;
+     task_pool_try_send_event(eTaskType::TRAFFIC_SEPARATION,
+                              TrafficSeparationTask::eEvent::TS_NEW_WDS_IFACE,
+                              client.wds_iface_name.c_str());
+diff --git a/agent/src/beerocks/slave/tasks/traffic_separation_task.cpp b/agent/src/beerocks/slave/tasks/traffic_separation_task.cpp
+index 6ec3ab845..13beda922 100644
+--- a/agent/src/beerocks/slave/tasks/traffic_separation_task.cpp
++++ b/agent/src/beerocks/slave/tasks/traffic_separation_task.cpp
+@@ -732,15 +732,9 @@ bool TrafficSeparationTask::handle_new_wds_iface(const std::string &iface_name)
+         return true;
+     }
+ 
+-    // A reconnect may reuse the same WDS iface name while the old exact entry
+-    // is still managed. Refresh it so trunk mode is recalculated from the
+-    // latest event-derived state before the new add path runs.
+-    if (!m_mgr->remove_trunk_port(iface_name)) {
+-        m_pending_wds_ifaces.erase(pending_it);
+-        LOG(ERROR) << "remove_trunk_port failed iface=" << iface_name;
+-        return false;
+-    }
+-
++    // The manager re-applies an already-managed trunk and checks its actual
++    // VLAN plumbing. This repairs a recreated WDS netdev without tearing down
++    // a healthy trunk just because the interface name was reported again.
+     if (!m_mgr->add_trunk_port(trunk)) {
+         m_pending_wds_ifaces.erase(pending_it);
+         LOG(ERROR) << "add_trunk_port failed iface=" << iface_name;
+diff --git a/agent/src/beerocks/slave/traffic_separation/traffic_separation_manager.cpp b/agent/src/beerocks/slave/traffic_separation/traffic_separation_manager.cpp
+index 40d95ae72..1016b4b8d 100644
+--- a/agent/src/beerocks/slave/traffic_separation/traffic_separation_manager.cpp
++++ b/agent/src/beerocks/slave/traffic_separation/traffic_separation_manager.cpp
+@@ -47,17 +47,31 @@ bool TrafficSeparationManager::add_trunk_port(const sTrunkPort &trunk_port)
+ 
+     auto it = m_trunk_port_plumbing_map.find(trunk_port.iface_name);
+     if (it != m_trunk_port_plumbing_map.end()) {
+-        // Trunk is already managed. If TS is applied, re-apply to check if
+-        // VLAN subinterfaces need to be recreated (e.g., after agent reconnect
+-        // where the parent interface was torn down and recreated).
+-        if (is_applied() && it->second) {
+-            if (!it->second->apply(m_config)) {
+-                LOG(ERROR) << "trunk_port re-apply failed iface=" << trunk_port.iface_name;
++        const auto desc_it = m_trunk_ports.find(trunk_port.iface_name);
++        if (desc_it == m_trunk_ports.end() || !(desc_it->second == trunk_port)) {
++            // A reused interface name can now describe a different trunk mode
++            // (e.g. the peer's Multi-AP profile changed). Replace the old
++            // plumbing so the new descriptor is used for the apply below.
++            LOG(DEBUG) << "trunk_port descriptor changed, refreshing iface="
++                       << trunk_port.iface_name;
++            if (!remove_trunk_port(trunk_port.iface_name)) {
++                LOG(ERROR) << "failed to remove stale trunk_port iface=" << trunk_port.iface_name;
+                 return false;
+             }
++        } else {
++            // A same-name trunk may refer to a newly-created kernel netdev.
++            // Re-apply even when it is already managed; the plumbing checks
++            // that its VLAN children are still attached to this parent and in
++            // their expected bridges, and repairs them if not.
++            if (is_applied() && it->second) {
++                if (!it->second->apply(m_config)) {
++                    LOG(ERROR) << "trunk_port re-apply failed iface=" << trunk_port.iface_name;
++                    return false;
++                }
++            }
++            LOG(DEBUG) << "trunk_port iface=" << trunk_port.iface_name << " is already managed";
++            return true;
+         }
+-        LOG(DEBUG) << "trunk_port iface=" << trunk_port.iface_name << " is already managed";
+-        return true;
+     }
+ 
+     auto plumbing = std::make_unique<TrunkPortPlumbing8021q>(trunk_port);
+@@ -70,8 +84,8 @@ bool TrafficSeparationManager::add_trunk_port(const sTrunkPort &trunk_port)
+         }
+     }
+ 
+-    m_trunk_port_plumbing_map.emplace(trunk_port.iface_name, std::move(plumbing));
+-    m_trunk_ports.emplace(trunk_port.iface_name, trunk_port);
++    m_trunk_port_plumbing_map[trunk_port.iface_name] = std::move(plumbing);
++    m_trunk_ports[trunk_port.iface_name]             = trunk_port;
+ 
+     LOG(DEBUG) << "trunk_port added iface=" << trunk_port.iface_name;
+     return true;
+diff --git a/agent/src/beerocks/slave/traffic_separation/traffic_separation_manager.h b/agent/src/beerocks/slave/traffic_separation/traffic_separation_manager.h
+index e75c90d64..19ab97b20 100644
+--- a/agent/src/beerocks/slave/traffic_separation/traffic_separation_manager.h
++++ b/agent/src/beerocks/slave/traffic_separation/traffic_separation_manager.h
+@@ -41,11 +41,11 @@ public:
+     bool configure(const sTrafficSeparationConfig &cfg);
+ 
+     /**
+-     * @brief Add a new trunk port to be managed by Traffic Separation manager.
++     * @brief Add a trunk port or reconcile it if its name is already managed.
+      *
+      * @param trunk_port Description of the trunk port interface to manage.
+      *
+-     * @return true on success, false if applying TS on the new trunk port failed.
++     * @return true on success, false if applying or reconciling TS failed.
+      */
+     bool add_trunk_port(const sTrunkPort &trunk_port);
+ 
+diff --git a/agent/src/beerocks/slave/traffic_separation/trunk_port_plumbing_8021q.cpp b/agent/src/beerocks/slave/traffic_separation/trunk_port_plumbing_8021q.cpp
+index 38f683c8c..0ce40fa55 100644
+--- a/agent/src/beerocks/slave/traffic_separation/trunk_port_plumbing_8021q.cpp
++++ b/agent/src/beerocks/slave/traffic_separation/trunk_port_plumbing_8021q.cpp
+@@ -37,20 +37,31 @@ bool TrunkPortPlumbing8021q::apply(const sTrafficSeparationConfig &cfg)
+         return false;
+     }
+ 
+-    // If TS is applied and config is unchanged -> do nothing (unless subinterfaces are gone).
++    // If TS is applied and config is unchanged -> do nothing only when the
++    // subinterfaces are still attached to this exact trunk netdev and remain in
++    // their expected bridges. An interface name can be reused after recreation,
++    // so name/existence alone does not prove that the old plumbing is still valid.
+     // If config changed -> clear old plumbing first, unless only the VLAN IDs changed
+     // and the bridges/mode are the same, in which case only the changed subinterface(s)
+     // are destroyed and recreated (see below) - the raw trunk iface's own bridge
+     // membership and every other managed trunk/access port are left untouched.
+     if (m_is_applied) {
+         if (m_last_cfg == cfg) {
+-            // Verify VLAN subinterfaces still exist. They may have been destroyed if the
+-            // parent interface was torn down and recreated (e.g. on agent reconnect).
++            const auto trunk_ifindex = network_utils::linux_get_iface_index(m_trunk.iface_name);
++            const auto subiface_matches_trunk_and_bridge = [&](const std::string &subiface,
++                                                               const std::string &bridge) {
++                if (subiface.empty()) {
++                    return true;
++                }
++
++                return trunk_ifindex != 0 && network_utils::linux_iface_exists(subiface) &&
++                       network_utils::linux_get_iface_link(subiface) == trunk_ifindex &&
++                       network_utils::linux_iface_get_host_bridge(subiface) == bridge;
++            };
++
+             const bool subifaces_ok =
+-                (m_private_subiface.empty() ||
+-                 network_utils::linux_iface_exists(m_private_subiface)) &&
+-                (m_guest_subiface.empty() ||
+-                 network_utils::linux_iface_exists(m_guest_subiface));
++                subiface_matches_trunk_and_bridge(m_private_subiface, cfg.private_bridge) &&
++                subiface_matches_trunk_and_bridge(m_guest_subiface, cfg.guest_bridge);
+ 
+             // Verify the raw trunk parent is still detached from any bridge. A tagged
+             // trunk's raw iface must never sit in a bridge alongside its own VLAN
+@@ -71,7 +82,8 @@ bool TrunkPortPlumbing8021q::apply(const sTrafficSeparationConfig &cfg)
+                                 "recreating its VLAN subinterfaces";
+             } else {
+                 LOG(DEBUG) << "trunk=" << m_trunk.iface_name
+-                           << " VLAN subinterfaces missing, re-applying TS policies.";
++                           << " VLAN subinterfaces missing, stale, or misattached; re-applying TS "
++                              "policies.";
+             }
+             // Fall through to the clear()+rebuild below (same path used when
+             // subifaces are missing). clear() and the rebuild that follows only
+-- 
+2.34.1
+
