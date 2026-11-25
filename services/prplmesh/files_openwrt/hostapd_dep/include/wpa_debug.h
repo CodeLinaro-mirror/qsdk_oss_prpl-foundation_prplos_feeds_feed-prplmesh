@@ -13,7 +13,7 @@
 
 extern void (*wpa_printf_hook)(int level, const char *fmt, va_list ap);
 extern void (*wpa_hexdump_hook)(int level, const char *title,
-				const void *buf, size_t len);
+                                const void *buf, size_t len);
 extern void (*wpa_netlink_hook)(int tx, const void *data, size_t len);
 extern int wpa_debug_level;
 extern int wpa_debug_show_keys;
@@ -24,7 +24,7 @@ extern int wpa_debug_syslog;
  * use these for debugging purposes. */
 
 enum {
-	MSG_EXCESSIVE, MSG_MSGDUMP, MSG_DEBUG, MSG_INFO, MSG_WARNING, MSG_ERROR
+        MSG_EXCESSIVE, MSG_MSGDUMP, MSG_DEBUG, MSG_INFO, MSG_WARNING, MSG_ERROR
 };
 
 #ifdef CONFIG_NO_STDOUT_DEBUG
@@ -62,11 +62,6 @@ static inline void wpa_hexdump_ascii(int level, const char *title,
 {
 }
 
-static inline void wpa_hexdump_ascii_buf(int level, const char *title,
-					 const struct wpabuf *buf)
-{
-}
-
 static inline void wpa_hexdump_ascii_key(int level, const char *title,
 					 const void *buf, size_t len)
 {
@@ -74,7 +69,7 @@ static inline void wpa_hexdump_ascii_key(int level, const char *title,
 
 static inline int wpa_debug_reopen_file(void)
 {
-	return 0;
+        return 0;
 }
 
 #else /* CONFIG_NO_STDOUT_DEBUG */
@@ -87,9 +82,9 @@ void wpa_debug_stop_log(void);
 
 /* internal */
 void _wpa_hexdump(int level, const char *title, const u8 *buf,
-		  size_t len, int show, int only_syslog);
+                  size_t len, int show, int only_syslog);
 void _wpa_hexdump_ascii(int level, const char *title, const void *buf,
-			size_t len, int show);
+                        size_t len, int show);
 extern int wpa_debug_show_keys;
 
 #ifndef CONFIG_MSG_MIN_PRIORITY
@@ -119,11 +114,11 @@ void wpa_debug_print_timestamp(void);
 void _wpa_printf(int level, const char *fmt, ...)
 PRINTF_FORMAT(2, 3);
 
-#define wpa_printf(level, ...)						\
-	do {								\
-		if (level >= CONFIG_MSG_MIN_PRIORITY)			\
-			_wpa_printf(level, __VA_ARGS__);		\
-	} while(0)
+#define wpa_printf(level, ...)                                          \
+        do {                                                            \
+                if (level >= CONFIG_MSG_MIN_PRIORITY)                   \
+                        _wpa_printf(level, __VA_ARGS__);                \
+        } while(0)
 
 /**
  * wpa_hexdump - conditional hex dump
@@ -138,17 +133,17 @@ PRINTF_FORMAT(2, 3);
  */
 static inline void wpa_hexdump(int level, const char *title, const void *buf, size_t len)
 {
-	if (level < CONFIG_MSG_MIN_PRIORITY)
-		return;
+        if (level < CONFIG_MSG_MIN_PRIORITY)
+                return;
 
-	_wpa_hexdump(level, title, buf, len, 1, 1);
+        _wpa_hexdump(level, title, buf, len, 1, 1);
 }
 
 static inline void wpa_hexdump_buf(int level, const char *title,
-				   const struct wpabuf *buf)
+                                   const struct wpabuf *buf)
 {
-	wpa_hexdump(level, title, buf ? wpabuf_head(buf) : NULL,
-		    buf ? wpabuf_len(buf) : 0);
+        wpa_hexdump(level, title, buf ? wpabuf_head(buf) : NULL,
+                    buf ? wpabuf_len(buf) : 0);
 }
 
 /**
@@ -164,20 +159,19 @@ static inline void wpa_hexdump_buf(int level, const char *title,
  * like wpa_hexdump(), but by default, does not include secret keys (passwords,
  * etc.) in debug output.
  */
-static inline void wpa_hexdump_key(int level, const char *title,
-				   const void *buf, size_t len)
+static inline void wpa_hexdump_key(int level, const char *title, const u8 *buf, size_t len)
 {
-	if (level < CONFIG_MSG_MIN_PRIORITY)
-		return;
+        if (level < CONFIG_MSG_MIN_PRIORITY)
+                return;
 
-	_wpa_hexdump(level, title, buf, len, wpa_debug_show_keys, 1);
+        _wpa_hexdump(level, title, buf, len, wpa_debug_show_keys, 1);
 }
 
 static inline void wpa_hexdump_buf_key(int level, const char *title,
-				       const struct wpabuf *buf)
+                                       const struct wpabuf *buf)
 {
-	wpa_hexdump_key(level, title, buf ? wpabuf_head(buf) : NULL,
-			buf ? wpabuf_len(buf) : 0);
+        wpa_hexdump_key(level, title, buf ? wpabuf_head(buf) : NULL,
+                        buf ? wpabuf_len(buf) : 0);
 }
 
 /**
@@ -194,19 +188,12 @@ static inline void wpa_hexdump_buf_key(int level, const char *title,
  * bytes per line will be shown.
  */
 static inline void wpa_hexdump_ascii(int level, const char *title,
-				     const void *buf, size_t len)
+                                     const u8 *buf, size_t len)
 {
-	if (level < CONFIG_MSG_MIN_PRIORITY)
-		return;
+        if (level < CONFIG_MSG_MIN_PRIORITY)
+                return;
 
-	_wpa_hexdump_ascii(level, title, buf, len, 1);
-}
-
-static inline void wpa_hexdump_ascii_buf(int level, const char *title,
-					 const struct wpabuf *buf)
-{
-	wpa_hexdump_ascii(level, title, buf ? wpabuf_head(buf) : NULL,
-			  buf ? wpabuf_len(buf) : 0);
+        _wpa_hexdump_ascii(level, title, buf, len, 1);
 }
 
 /**
@@ -224,12 +211,12 @@ static inline void wpa_hexdump_ascii_buf(int level, const char *title,
  * default, does not include secret keys (passwords, etc.) in debug output.
  */
 static inline void wpa_hexdump_ascii_key(int level, const char *title,
-					 const void *buf, size_t len)
+                                         const u8 *buf, size_t len)
 {
-	if (level < CONFIG_MSG_MIN_PRIORITY)
-		return;
+        if (level < CONFIG_MSG_MIN_PRIORITY)
+                return;
 
-	_wpa_hexdump_ascii(level, title, buf, len, wpa_debug_show_keys);
+        _wpa_hexdump_ascii(level, title, buf, len, wpa_debug_show_keys);
 }
 
 /*
@@ -256,7 +243,7 @@ static inline void wpa_hexdump_ascii_key(int level, const char *title,
 /**
  * wpa_msg - Conditional printf for default target and ctrl_iface monitors
  * @ctx: Pointer to context data; this is the ctx variable registered
- *	with struct wpa_driver_ops::init()
+ *      with struct wpa_driver_ops::init()
  * @level: priority level (MSG_*) of the message
  * @fmt: printf format string, followed by optional arguments
  *
@@ -268,16 +255,16 @@ static inline void wpa_hexdump_ascii_key(int level, const char *title,
  * Note: New line '\n' is added to the end of the text when printing to stdout.
  */
 void _wpa_msg(void *ctx, int level, const char *fmt, ...) PRINTF_FORMAT(3, 4);
-#define wpa_msg(ctx, level, ...)					\
-	do {								\
-		if (level >= CONFIG_MSG_MIN_PRIORITY)			\
-			_wpa_msg(ctx, level, __VA_ARGS__);		\
-	} while(0)
+#define wpa_msg(ctx, level, ...)                                        \
+        do {                                                            \
+                if (level >= CONFIG_MSG_MIN_PRIORITY)                   \
+                        _wpa_msg(ctx, level, __VA_ARGS__);              \
+        } while(0)
 
 /**
  * wpa_msg_ctrl - Conditional printf for ctrl_iface monitors
  * @ctx: Pointer to context data; this is the ctx variable registered
- *	with struct wpa_driver_ops::init()
+ *      with struct wpa_driver_ops::init()
  * @level: priority level (MSG_*) of the message
  * @fmt: printf format string, followed by optional arguments
  *
@@ -288,16 +275,16 @@ void _wpa_msg(void *ctx, int level, const char *fmt, ...) PRINTF_FORMAT(3, 4);
  */
 void _wpa_msg_ctrl(void *ctx, int level, const char *fmt, ...)
 PRINTF_FORMAT(3, 4);
-#define wpa_msg_ctrl(ctx, level, ...)					\
-	do {								\
-		if (level >= CONFIG_MSG_MIN_PRIORITY)			\
-			_wpa_msg_ctrl(ctx, level, __VA_ARGS__);		\
-	} while(0)
+#define wpa_msg_ctrl(ctx, level, ...)                                   \
+        do {                                                            \
+                if (level >= CONFIG_MSG_MIN_PRIORITY)                   \
+                        _wpa_msg_ctrl(ctx, level, __VA_ARGS__);         \
+        } while(0)
 
 /**
  * wpa_msg_global - Global printf for ctrl_iface monitors
  * @ctx: Pointer to context data; this is the ctx variable registered
- *	with struct wpa_driver_ops::init()
+ *      with struct wpa_driver_ops::init()
  * @level: priority level (MSG_*) of the message
  * @fmt: printf format string, followed by optional arguments
  *
@@ -313,7 +300,7 @@ PRINTF_FORMAT(3, 4);
 /**
  * wpa_msg_global_ctrl - Conditional global printf for ctrl_iface monitors
  * @ctx: Pointer to context data; this is the ctx variable registered
- *	with struct wpa_driver_ops::init()
+ *      with struct wpa_driver_ops::init()
  * @level: priority level (MSG_*) of the message
  * @fmt: printf format string, followed by optional arguments
  *
@@ -328,7 +315,7 @@ PRINTF_FORMAT(3, 4);
 /**
  * wpa_msg_no_global - Conditional printf for ctrl_iface monitors
  * @ctx: Pointer to context data; this is the ctx variable registered
- *	with struct wpa_driver_ops::init()
+ *      with struct wpa_driver_ops::init()
  * @level: priority level (MSG_*) of the message
  * @fmt: printf format string, followed by optional arguments
  *
@@ -342,7 +329,7 @@ PRINTF_FORMAT(3, 4);
 /**
  * wpa_msg_global_only - Conditional printf for ctrl_iface monitors
  * @ctx: Pointer to context data; this is the ctx variable registered
- *	with struct wpa_driver_ops::init()
+ *      with struct wpa_driver_ops::init()
  * @level: priority level (MSG_*) of the message
  * @fmt: printf format string, followed by optional arguments
  *
@@ -354,14 +341,14 @@ void wpa_msg_global_only(void *ctx, int level, const char *fmt, ...)
 PRINTF_FORMAT(3, 4);
 
 enum wpa_msg_type {
-	WPA_MSG_PER_INTERFACE,
-	WPA_MSG_GLOBAL,
-	WPA_MSG_NO_GLOBAL,
-	WPA_MSG_ONLY_GLOBAL,
+        WPA_MSG_PER_INTERFACE,
+        WPA_MSG_GLOBAL,
+        WPA_MSG_NO_GLOBAL,
+        WPA_MSG_ONLY_GLOBAL,
 };
 
 typedef void (*wpa_msg_cb_func)(void *ctx, int level, enum wpa_msg_type type,
-				const char *txt, size_t len);
+                                const char *txt, size_t len);
 
 /**
  * wpa_msg_register_cb - Register callback function for wpa_msg() messages
@@ -379,11 +366,11 @@ void wpa_msg_register_ifname_cb(wpa_msg_get_ifname_func func);
 #define hostapd_logger_register_cb(f) do { } while (0)
 #else /* CONFIG_NO_HOSTAPD_LOGGER */
 void hostapd_logger(void *ctx, const u8 *addr, unsigned int module, int level,
-		    const char *fmt, ...) PRINTF_FORMAT(5, 6);
+                    const char *fmt, ...) PRINTF_FORMAT(5, 6);
 
 typedef void (*hostapd_logger_cb_func)(void *ctx, const u8 *addr,
-				       unsigned int module, int level,
-				       const char *txt, size_t len);
+                                       unsigned int module, int level,
+                                       const char *txt, size_t len);
 
 /**
  * hostapd_logger_register_cb - Register callback function for hostapd_logger()
@@ -392,19 +379,19 @@ typedef void (*hostapd_logger_cb_func)(void *ctx, const u8 *addr,
 void hostapd_logger_register_cb(hostapd_logger_cb_func func);
 #endif /* CONFIG_NO_HOSTAPD_LOGGER */
 
-#define HOSTAPD_MODULE_IEEE80211	0x00000001
-#define HOSTAPD_MODULE_IEEE8021X	0x00000002
-#define HOSTAPD_MODULE_RADIUS		0x00000004
-#define HOSTAPD_MODULE_WPA		0x00000008
-#define HOSTAPD_MODULE_DRIVER		0x00000010
-#define HOSTAPD_MODULE_MLME		0x00000040
+#define HOSTAPD_MODULE_IEEE80211        0x00000001
+#define HOSTAPD_MODULE_IEEE8021X        0x00000002
+#define HOSTAPD_MODULE_RADIUS           0x00000004
+#define HOSTAPD_MODULE_WPA              0x00000008
+#define HOSTAPD_MODULE_DRIVER           0x00000010
+#define HOSTAPD_MODULE_MLME             0x00000040
 
 enum hostapd_logger_level {
-	HOSTAPD_LEVEL_DEBUG_VERBOSE = 0,
-	HOSTAPD_LEVEL_DEBUG = 1,
-	HOSTAPD_LEVEL_INFO = 2,
-	HOSTAPD_LEVEL_NOTICE = 3,
-	HOSTAPD_LEVEL_WARNING = 4
+        HOSTAPD_LEVEL_DEBUG_VERBOSE = 0,
+        HOSTAPD_LEVEL_DEBUG = 1,
+        HOSTAPD_LEVEL_INFO = 2,
+        HOSTAPD_LEVEL_NOTICE = 3,
+        HOSTAPD_LEVEL_WARNING = 4
 };
 
 
@@ -434,7 +421,7 @@ void wpa_debug_close_linux_tracing(void);
 
 static inline int wpa_debug_open_linux_tracing(void)
 {
-	return 0;
+        return 0;
 }
 
 static inline void wpa_debug_close_linux_tracing(void)
@@ -445,15 +432,15 @@ static inline void wpa_debug_close_linux_tracing(void)
 
 
 #ifdef EAPOL_TEST
-#define WPA_ASSERT(a)						       \
-	do {							       \
-		if (!(a)) {					       \
-			printf("WPA_ASSERT FAILED '" #a "' "	       \
-			       "%s %s:%d\n",			       \
-			       __FUNCTION__, __FILE__, __LINE__);      \
-			exit(1);				       \
-		}						       \
-	} while (0)
+#define WPA_ASSERT(a)                                                  \
+        do {                                                           \
+                if (!(a)) {                                            \
+                        printf("WPA_ASSERT FAILED '" #a "' "           \
+                               "%s %s:%d\n",                           \
+                               __FUNCTION__, __FILE__, __LINE__);      \
+                        exit(1);                                       \
+                }                                                      \
+        } while (0)
 #else
 #define WPA_ASSERT(a) do { } while (0)
 #endif

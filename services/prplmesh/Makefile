@@ -4,10 +4,10 @@ PKG_NAME:=prplmesh
 PKG_RELEASE:=1
 
 PKG_SOURCE_PROTO:=git
-PKG_SOURCE_VERSION:=6.0.0
+PKG_SOURCE_VERSION:=5821aa4968e41bf5dd7585115ce9ab234c3fcbd7
 PKG_SOURCE_URL:=https://gitlab.com/prpl-foundation/prplmesh/prplMesh.git
-PKG_MIRROR_HASH:=c5745a3b37e7f0d341b2bfbb5bea8850a73d0e257d74a9bf2709ee380a2383b8
-PKG_SOURCE_DATE:=2026-06-04
+PKG_MIRROR_HASH:=8ea91ec905070169e2136cb584c3a1c4779b280aae1e89648ceadf99b844f5ff
+PKG_SOURCE_DATE:=2026-11-02
 PKG_MAINTAINER:=Cihangir Odabas <cihangir.odabas@prplfoundation.org>
 PKG_LICENSE:=BSD-2-Clause-Patent
 PKG_LICENSE_FILES:=LICENSE
@@ -15,6 +15,12 @@ PKG_SOURCE_SUBMODULES:=skip
 
 PRPLMESH_VERSION:=$(subst -,.,$(PKG_SOURCE_DATE))
 PRPLMESH_REVISION:=$(PKG_SOURCE_VERSION)
+
+ifeq ($(CONFIG_USE_PRPLMESH_WHM),y)
+PRPLMESH_FILES_DIR:=files_prplos
+else
+PRPLMESH_FILES_DIR:=files_openwrt
+endif
 
 PKG_BUILD_PARALLEL:=1
 PKG_CONFIG_DEPENDS:= \
@@ -83,12 +89,12 @@ define Package/prplmesh
 		+!(TARGET_intel_x86||TARGET_intel_mips||TARGET_brcmbca||TARGET_ipq95xx||TARGET_ipq53xx||TARGET_ipq54xx||TARGET_ipq96xx||TARGET_ipq52xx):hostapd-openssl \
 		+!(TARGET_intel_x86||TARGET_intel_mips||TARGET_brcmbca||TARGET_ipq95xx||TARGET_ipq53xx||TARGET_ipq54xx||TARGET_ipq96xx||TARGET_ipq52xx):wpa-supplicant-openssl
 	DEPENDS+= \
+		+TARGET_ipq95xx:wpad-qca-mesh-openssl
+	DEPENDS+= \
 		+(PRPLMESH_ENABLE_AMBIORIX_UBUS_BACKEND&&USE_PRPLMESH_NLHAL):amx-libs-bundle \
 		+(PRPLMESH_ENABLE_AMBIORIX_UBUS_BACKEND&&USE_PRPLMESH_NLHAL):net-services-bundle \
 		+(PRPLMESH_ENABLE_AMBIORIX_UBUS_BACKEND&&!USE_PRPLMESH_NLHAL):libamxb \
 		+(PRPLMESH_ENABLE_AMBIORIX_UBUS_BACKEND&&!USE_PRPLMESH_NLHAL):libamxrt \
-		+(PRPLMESH_ENABLE_AMBIORIX_UBUS_BACKEND&&!USE_PRPLMESH_NLHAL):mod-pcm-svc \
-		+(PRPLMESH_ENABLE_AMBIORIX_UBUS_BACKEND&&!USE_PRPLMESH_NLHAL):pcm-manager \
 		+(PRPLMESH_ENABLE_AMBIORIX_UBUS_BACKEND&&!USE_PRPLMESH_NLHAL):mod-amxb-ubus
 #	pwhm dependency:
 	DEPENDS+= +USE_PRPLMESH_WHM:pwhm
@@ -173,6 +179,10 @@ ifeq ($(CONFIG_PRPLMESH_ENABLE_UNIT_TESTS),y)
 	CMAKE_OPTIONS += -DBUILD_TESTS=ON
 endif
 
+ifeq ($(CONFIG_PACKAGE_prplmesh-dm-mapper),y)
+	CMAKE_OPTIONS += -DPRPLMESH_DM_MAPPER=ON
+endif
+
 ifeq ($(CONFIG_PRPLMESH_ENABLE_MQTT),y)
     CMAKE_OPTIONS += -DENABLE_MQTT=ON
 else
@@ -187,7 +197,9 @@ endif
 
 define Build/Prepare
 	$(call Build/Prepare/Default)
-	$(CP) $(CURDIR)/files/hostapd_dep/include $(PKG_BUILD_DIR)/
+	if [ -d $(CURDIR)/$(PRPLMESH_FILES_DIR)/hostapd_dep/include ]; then \
+		$(CP) $(CURDIR)/$(PRPLMESH_FILES_DIR)/hostapd_dep/include $(PKG_BUILD_DIR)/; \
+	fi
 endef
 
 define Build/InstallDev
@@ -204,26 +216,26 @@ define Package/prplmesh/install
 	$(INSTALL_DIR) $(1)/opt/prplmesh
 	$(INSTALL_DIR) $(1)/usr/lib
 	$(INSTALL_DIR) $(1)/etc/acl/admin
+	$(INSTALL_DIR) $(1)/etc/amx/prplmesh/defaults.d
 	$(INSTALL_DIR) $(1)/etc/amx/tr181-device/extensions
 	$(INSTALL_DIR) $(1)/etc/amx/tr181-syslog/defaults.d
-	$(INSTALL_BIN) ./files/etc/init.d/* $(1)/etc/init.d/
-ifeq ($(CONFIG_USE_PRPLMESH_WHM),y)
+	$(INSTALL_BIN) ./$(PRPLMESH_FILES_DIR)/etc/init.d/* $(1)/etc/init.d/
+ifeq ($(CONFIG_PACKAGE_prplmesh-process-manager),y)
 	echo 'enable() { return 0; }' >>$(1)/etc/init.d/prplmesh
-	echo 'enable() { return 0; }' >>$(1)/etc/init.d/prplmesh-agent
 endif
-	$(INSTALL_BIN) ./files/etc/uci-defaults/* $(1)/etc/uci-defaults/
-	$(CP) ./files/etc/amx/tr181-syslog/defaults.d/* $(1)/etc/amx/tr181-syslog/defaults.d/
+	$(INSTALL_BIN) ./$(PRPLMESH_FILES_DIR)/etc/uci-defaults/* $(1)/etc/uci-defaults/
+	$(CP) ./$(PRPLMESH_FILES_DIR)/etc/amx/prplmesh/defaults.d/* $(1)/etc/amx/prplmesh/defaults.d/
+	$(CP) ./$(PRPLMESH_FILES_DIR)/etc/amx/tr181-syslog/defaults.d/* $(1)/etc/amx/tr181-syslog/defaults.d/
 	$(CP) $(PKG_INSTALL_DIR)/opt/prplmesh/bin $(1)/opt/prplmesh/
 	$(CP) $(PKG_INSTALL_DIR)/opt/prplmesh/scripts $(1)/opt/prplmesh/
 	$(CP) $(PKG_INSTALL_DIR)/opt/prplmesh/lib/*.so* $(1)/usr/lib/
 	$(CP) $(PKG_INSTALL_DIR)/opt/prplmesh/share $(1)/opt/prplmesh/
 	$(CP) $(PKG_INSTALL_DIR)/opt/prplmesh/config $(1)/opt/prplmesh/
-	if [ -f $(PKG_INSTALL_DIR)/etc/acl/admin/prplmesh.json ]; then \
-		$(CP) $(PKG_INSTALL_DIR)/etc/acl/admin/prplmesh.json $(1)/etc/acl/admin/; \
-	fi
-	if [ -f $(PKG_INSTALL_DIR)/opt/prplmesh/config/controller/odl/01_device-wifi_prplmesh_mapping.odl ]; then \
+	$(CP) $(PKG_INSTALL_DIR)/etc/acl/admin/prplmesh.json $(1)/etc/acl/admin/
+	if [ "$(CONFIG_PACKAGE_prplmesh-dm-mapper)" != "y" ]; then \
 		$(CP) $(PKG_INSTALL_DIR)/opt/prplmesh/config/controller/odl/01_device-wifi_prplmesh_mapping.odl $(1)/etc/amx/tr181-device/extensions/; \
 	fi
+	$(CP) $(PKG_INSTALL_DIR)/opt/prplmesh/config/controller/odl/01_device-ieee1905_prplmesh_mapping.odl $(1)/etc/amx/tr181-device/extensions/
 endef
 
 define Package/prplmesh-unit-tests/install

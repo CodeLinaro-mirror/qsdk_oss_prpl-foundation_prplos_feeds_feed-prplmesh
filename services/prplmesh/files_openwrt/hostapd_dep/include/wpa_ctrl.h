@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define WPA_CTRL_IFACE_LINK_NAME	"link"
+#define WPA_CTRL_IFACE_LINK_NAME        "link"
 
 /* wpa_supplicant control interface - fixed message prefixes */
 
@@ -100,14 +100,14 @@ extern "C" {
  * parameters)
  */
 #define WPA_EVENT_LINK_CHANNEL_SWITCH_STARTED \
-	"CTRL-EVENT-STARTED-LINK-CHANNEL-SWITCH "
+        "CTRL-EVENT-STARTED-LINK-CHANNEL-SWITCH "
 /** MLO link channel switch (followed by freq=<MHz> and other channel
  * parameters)
  */
 #define WPA_EVENT_LINK_CHANNEL_SWITCH "CTRL-EVENT-LINK-CHANNEL-SWITCH "
 /** SAE authentication failed due to unknown password identifier */
 #define WPA_EVENT_SAE_UNKNOWN_PASSWORD_IDENTIFIER \
-	"CTRL-EVENT-SAE-UNKNOWN-PASSWORD-IDENTIFIER "
+        "CTRL-EVENT-SAE-UNKNOWN-PASSWORD-IDENTIFIER "
 /** Unprotected Beacon frame dropped */
 #define WPA_EVENT_UNPROT_BEACON "CTRL-EVENT-UNPROT-BEACON "
 /** Decision made to do a within-ESS roam */
@@ -128,8 +128,7 @@ extern "C" {
 #define WPA_EVENT_PRE_CONNECTING "CTRL-EVENT-PRE-CONNECTING "
 #define MAX_REPLY_EXTN_BUF (320 * 1024)
 #endif
-/** Authentication/Association/4WH failures */
-#define WPA_EVENT_CONNECTION_FAIL "CTRL-EVENT-CONNECTION-FAIL "
+
 
 /** IP subnet status change notification
  *
@@ -228,15 +227,6 @@ extern "C" {
 #define DPP_EVENT_CONFOBJ_PSK "DPP-CONFOBJ-PSK "
 #define DPP_EVENT_SAE_PWE "DPP-EVENT-SAE-PWE "
 #define DPP_EVENT_CONNECTOR "DPP-CONNECTOR "
-/*
- * mapAgent (1905-layer) DPP Configuration Object fields, one event name
- * per field so an external application can consume them without having
- * to parse a "key=value" payload.
- */
-#define DPP_EVENT_1905_CONNECTOR "DPP-1905-CONNECTOR "
-#define DPP_EVENT_1905_C_SIGN_KEY "DPP-1905-C-SIGN-KEY "
-#define DPP_EVENT_1905_NET_ACCESS_KEY "DPP-1905-NET-ACCESS-KEY "
-#define DPP_EVENT_1905_DF_COUNTER_THRESHOLD "DPP-1905-DF-COUNTER-THRESHOLD "
 #define DPP_EVENT_C_SIGN_KEY "DPP-C-SIGN-KEY "
 #define DPP_EVENT_PP_KEY "DPP-PP-KEY "
 #define DPP_EVENT_NET_ACCESS_KEY "DPP-NET-ACCESS-KEY "
@@ -264,37 +254,12 @@ extern "C" {
 #define DPP_EVENT_PB_RESULT "DPP-PB-RESULT "
 #define DPP_EVENT_RELAY_NEEDS_CONTROLLER "DPP-RELAY-NEEDS-CONTROLLER "
 
-/* Wi-Fi Aware (NAN) events */
+/* Wi-Fi Aware (NAN USD) events */
 #define NAN_DISCOVERY_RESULT "NAN-DISCOVERY-RESULT "
 #define NAN_REPLIED "NAN-REPLIED "
 #define NAN_PUBLISH_TERMINATED "NAN-PUBLISH-TERMINATED "
 #define NAN_SUBSCRIBE_TERMINATED "NAN-SUBSCRIBE-TERMINATED "
 #define NAN_RECEIVE "NAN-RECEIVE "
-#define NAN_TRANSMIT_STATUS "NAN-TRANSMIT-STATUS "
-#define NAN_CLUSTER_JOIN "NAN-CLUSTER-JOIN "
-#define NAN_NDP_REQUEST "NAN-NDP-REQUEST "
-#define NAN_NDP_COUNTER_REQUEST "NAN-NDP-COUNTER-REQUEST "
-#define NAN_NDP_CONNECTED "NAN-NDP-CONNECTED "
-#define NAN_NDP_DISCONNECTED "NAN-NDP-DISCONNECTED "
-#define NAN_BOOTSTRAP_REQUEST "NAN-BOOTSTRAP-REQUEST "
-#define NAN_BOOTSTRAP_SUCCESS "NAN-BOOTSTRAP-SUCCESS "
-#define NAN_BOOTSTRAP_FAILURE "NAN-BOOTSTRAP-FAILURE "
-#define NAN_NIK_RECEIVED "NAN-NIK-RECEIVED "
-#define NAN_PAIRING_REQUEST "NAN-PAIRING-REQUEST "
-#define NAN_PEER_SCHEDULE_CHANGED "NAN-PEER-SCHEDULE-CHANGED "
-#define NAN_SCHEDULE_UPDATE_DONE "NAN-SCHEDULE-UPDATE-DONE "
-
-/* NAN Pairing status
- * addr=<peer address> akmp=<SAE|PASN> cipher=<CCMP|GCMP-256>
- * status=<success|failure> [nd_pmk=<hex>]
- */
-#define NAN_PAIRING_STATUS "NAN-PAIRING-STATUS "
-
-/* NAN local schedule channel evacuation.
- * parameters: map_id=<map_id> freq=<freq>
- */
-#define NAN_CHAN_EVACUATION "NAN-CHAN-EVACUATION "
-#define NAN_STOPPED "NAN-STOPPED "
 
 /* MESH events */
 #define MESH_GROUP_STARTED "MESH-GROUP-STARTED "
@@ -533,88 +498,65 @@ extern "C" {
 /* PASN authentication status */
 #define PASN_AUTH_STATUS "PASN-AUTH-STATUS "
 
-/* Proximity Ranging PASN negotiation started
- * peer_addr=<MAC> role=<role> protocol=<protocol type>
- */
-#define PR_PASN_NEGOTIATION_STARTED "PR-PASN-NEGOTIATION-STARTED "
-
 /* Result of PASN performed for Proximity Ranging
  * <result> role=<role> protocol=<protocol type> opclass=<op class> channel=<op channel> cc=<country>
  */
 #define PR_PASN_RESULT "PR-PASN-RESULT "
-#define PR_RANGING_TERMINATED "PR-RANGING-TERMINATED "
 
 /* Proximity Ranging parameters to use in ranging */
 #define PR_RANGING_PARAMS "PR-RANGING-PARAMS "
 
-/* Proximity Ranging measurement result */
-#define PR_EVENT_PEER_MEASUREMENT "PR-PEER-MEASUREMENT "
-
-/* Proximity Ranging measurement session complete */
-#define PR_EVENT_RANGING_COMPLETE "PR-RANGING-COMPLETE "
-
-/* Proximity Ranging capable peer discovered via USD
- * peer_addr=<MAC> pasn_type=0x<hex> name=<string>
- * edca=<0|1> edca_ista=<0|1> edca_rsta=<0|1>
- * ntb=<0|1> ntb_ista=<0|1> ntb_rsta=<0|1>
- * secure_ltf=<0|1> 6ghz=<0|1> freq=<MHz> dik_valid=<0|1>
- */
-#define PR_PEER_FOUND "PR-PEER-FOUND "
-
-#define AFC_EVENT_RECEIVED "AFC-EVENT-RECEIVED "
-#define AFC_EVENT_COMPLETE "AFC-EVENT-COMPLETE "
-
 /* BSS command information masks */
 
-#define WPA_BSS_MASK_ALL		0xFFFDFFFF
-#define WPA_BSS_MASK_ID			BIT(0)
-#define WPA_BSS_MASK_BSSID		BIT(1)
-#define WPA_BSS_MASK_FREQ		BIT(2)
-#define WPA_BSS_MASK_BEACON_INT		BIT(3)
-#define WPA_BSS_MASK_CAPABILITIES	BIT(4)
-#define WPA_BSS_MASK_QUAL		BIT(5)
-#define WPA_BSS_MASK_NOISE		BIT(6)
-#define WPA_BSS_MASK_LEVEL		BIT(7)
-#define WPA_BSS_MASK_TSF		BIT(8)
-#define WPA_BSS_MASK_AGE		BIT(9)
-#define WPA_BSS_MASK_IE			BIT(10)
-#define WPA_BSS_MASK_FLAGS		BIT(11)
-#define WPA_BSS_MASK_SSID		BIT(12)
-#define WPA_BSS_MASK_WPS_SCAN		BIT(13)
-#define WPA_BSS_MASK_P2P_SCAN		BIT(14)
-#define WPA_BSS_MASK_INTERNETW		BIT(15)
-#define WPA_BSS_MASK_WIFI_DISPLAY	BIT(16)
-#define WPA_BSS_MASK_DELIM		BIT(17)
-#define WPA_BSS_MASK_MESH_SCAN		BIT(18)
-#define WPA_BSS_MASK_SNR		BIT(19)
-#define WPA_BSS_MASK_EST_THROUGHPUT	BIT(20)
-#define WPA_BSS_MASK_FST		BIT(21)
-#define WPA_BSS_MASK_UPDATE_IDX		BIT(22)
-#define WPA_BSS_MASK_BEACON_IE		BIT(23)
-#define WPA_BSS_MASK_FILS_INDICATION	BIT(24)
-#define WPA_BSS_MASK_RNR		BIT(25)
-#define WPA_BSS_MASK_ML			BIT(26)
-#define WPA_BSS_MASK_AP_MLD_ADDR	BIT(27)
+#define WPA_BSS_MASK_ALL                0xFFFDFFFF
+#define WPA_BSS_MASK_ID                 BIT(0)
+#define WPA_BSS_MASK_BSSID              BIT(1)
+#define WPA_BSS_MASK_FREQ               BIT(2)
+#define WPA_BSS_MASK_BEACON_INT         BIT(3)
+#define WPA_BSS_MASK_CAPABILITIES       BIT(4)
+#define WPA_BSS_MASK_QUAL               BIT(5)
+#define WPA_BSS_MASK_NOISE              BIT(6)
+#define WPA_BSS_MASK_LEVEL              BIT(7)
+#define WPA_BSS_MASK_TSF                BIT(8)
+#define WPA_BSS_MASK_AGE                BIT(9)
+#define WPA_BSS_MASK_IE                 BIT(10)
+#define WPA_BSS_MASK_FLAGS              BIT(11)
+#define WPA_BSS_MASK_SSID               BIT(12)
+#define WPA_BSS_MASK_WPS_SCAN           BIT(13)
+#define WPA_BSS_MASK_P2P_SCAN           BIT(14)
+#define WPA_BSS_MASK_INTERNETW          BIT(15)
+#define WPA_BSS_MASK_WIFI_DISPLAY       BIT(16)
+#define WPA_BSS_MASK_DELIM              BIT(17)
+#define WPA_BSS_MASK_MESH_SCAN          BIT(18)
+#define WPA_BSS_MASK_SNR                BIT(19)
+#define WPA_BSS_MASK_EST_THROUGHPUT     BIT(20)
+#define WPA_BSS_MASK_FST                BIT(21)
+#define WPA_BSS_MASK_UPDATE_IDX         BIT(22)
+#define WPA_BSS_MASK_BEACON_IE          BIT(23)
+#define WPA_BSS_MASK_FILS_INDICATION    BIT(24)
+#define WPA_BSS_MASK_RNR                BIT(25)
+#define WPA_BSS_MASK_ML                 BIT(26)
+#define WPA_BSS_MASK_AP_MLD_ADDR        BIT(27)
 
 
 /* VENDOR_ELEM_* frame id values */
 enum wpa_vendor_elem_frame {
-	VENDOR_ELEM_PROBE_REQ_P2P = 0,
-	VENDOR_ELEM_PROBE_RESP_P2P = 1,
-	VENDOR_ELEM_PROBE_RESP_P2P_GO = 2,
-	VENDOR_ELEM_BEACON_P2P_GO = 3,
-	VENDOR_ELEM_P2P_PD_REQ = 4,
-	VENDOR_ELEM_P2P_PD_RESP = 5,
-	VENDOR_ELEM_P2P_GO_NEG_REQ = 6,
-	VENDOR_ELEM_P2P_GO_NEG_RESP = 7,
-	VENDOR_ELEM_P2P_GO_NEG_CONF = 8,
-	VENDOR_ELEM_P2P_INV_REQ = 9,
-	VENDOR_ELEM_P2P_INV_RESP = 10,
-	VENDOR_ELEM_P2P_ASSOC_REQ = 11,
-	VENDOR_ELEM_P2P_ASSOC_RESP = 12,
-	VENDOR_ELEM_ASSOC_REQ = 13,
-	VENDOR_ELEM_PROBE_REQ = 14,
-	NUM_VENDOR_ELEM_FRAMES
+        VENDOR_ELEM_PROBE_REQ_P2P = 0,
+        VENDOR_ELEM_PROBE_RESP_P2P = 1,
+        VENDOR_ELEM_PROBE_RESP_P2P_GO = 2,
+        VENDOR_ELEM_BEACON_P2P_GO = 3,
+        VENDOR_ELEM_P2P_PD_REQ = 4,
+        VENDOR_ELEM_P2P_PD_RESP = 5,
+        VENDOR_ELEM_P2P_GO_NEG_REQ = 6,
+        VENDOR_ELEM_P2P_GO_NEG_RESP = 7,
+        VENDOR_ELEM_P2P_GO_NEG_CONF = 8,
+        VENDOR_ELEM_P2P_INV_REQ = 9,
+        VENDOR_ELEM_P2P_INV_RESP = 10,
+        VENDOR_ELEM_P2P_ASSOC_REQ = 11,
+        VENDOR_ELEM_P2P_ASSOC_RESP = 12,
+        VENDOR_ELEM_ASSOC_REQ = 13,
+        VENDOR_ELEM_PROBE_REQ = 14,
+        NUM_VENDOR_ELEM_FRAMES
 };
 
 
@@ -683,8 +625,8 @@ void wpa_ctrl_close(struct wpa_ctrl *ctrl);
  * the control interface connection that will be used for event messages.
  */
 int wpa_ctrl_request(struct wpa_ctrl *ctrl, const char *cmd, size_t cmd_len,
-		     char *reply, size_t *reply_len,
-		     void (*msg_cb)(char *msg, size_t len));
+                     char *reply, size_t *reply_len,
+                     void (*msg_cb)(char *msg, size_t len));
 
 
 /**
@@ -783,6 +725,6 @@ char * wpa_ctrl_get_remote_ifname(struct wpa_ctrl *ctrl);
 }
 #endif
 
-int hostapd_cli_accept_cmd(void);
+int hostapd_cli_recovery_in_progress(void);
 void hostapd_cli_msg_cb(char *msg, size_t len);
 #endif /* WPA_CTRL_H */

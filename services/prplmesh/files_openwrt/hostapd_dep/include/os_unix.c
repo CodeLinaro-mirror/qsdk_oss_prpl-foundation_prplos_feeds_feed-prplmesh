@@ -96,42 +96,20 @@ int os_get_reltime(struct os_reltime *t)
 			t->usec = ts.tv_nsec / 1000;
 			return 0;
 		}
-
-		/* Try to fall back to alternative clockid_t values, if any */
-
-#if defined(CLOCK_BOOTTIME) && defined(CLOCK_MONOTONIC)
-		/* Some systems (e.g., FreeBSD 15.0) define both CLOCK_BOOTTIME
-		 * and CLOCK_MONOTONIC to have the same value, so handle that
-		 * as a special case. */
-		if (CLOCK_BOOTTIME == CLOCK_MONOTONIC &&
-		    clock_id == CLOCK_BOOTTIME) {
-			clock_id = CLOCK_REALTIME;
-			continue;
-		}
-
-		if (clock_id == CLOCK_BOOTTIME) {
+		switch (clock_id) {
+#ifdef CLOCK_BOOTTIME
+		case CLOCK_BOOTTIME:
 			clock_id = CLOCK_MONOTONIC;
-			continue;
-		}
-#elif CLOCK_BOOTTIME
-		/* CLOCK_MONOTONIC is not defined. Unknown whether such cases
-		 * exists, but it is safe to fall back to CLOCK_REALTIME.
-		 */
-		if (clock_id == CLOCK_BOOTTIME) {
-			clock_id = CLOCK_REALTIME;
-			continue;
-		}
+			break;
 #endif
-
 #ifdef CLOCK_MONOTONIC
-		if (clock_id == CLOCK_MONOTONIC) {
+		case CLOCK_MONOTONIC:
 			clock_id = CLOCK_REALTIME;
-			continue;
-		}
+			break;
 #endif
-
-		/* No additional clockid_t values to fall back to */
-		return -1;
+		case CLOCK_REALTIME:
+			return -1;
+		}
 	}
 #else /* __MACH__ */
 	uint64_t abstime, nano;
@@ -565,8 +543,7 @@ void * os_memdup(const void *src, size_t len)
 static struct wpa_trace_test_fail {
 	unsigned int fail_after;
 	char pattern[256];
-	bool uses_tag;
-} wpa_trace_test_fail[2][5];
+} wpa_trace_test_fail[5][4];
 
 int testing_test_fail(const char *tag, bool is_alloc)
 {
@@ -580,9 +557,6 @@ int testing_test_fail(const char *tag, bool is_alloc)
 	int match;
 
 	is_alloc = !!is_alloc;
-
-	if (wpa_trace_test_fail[is_alloc][0].uses_tag && !tag)
-		return 0;
 
 	for (idx = 0; idx < ARRAY_SIZE(wpa_trace_test_fail[is_alloc]); idx++) {
 		if (wpa_trace_test_fail[is_alloc][idx].fail_after != 0)
@@ -700,15 +674,6 @@ int testing_set_fail_pattern(bool is_alloc, char *patterns)
 			return -1;
 		}
 
-		if (idx == 0) {
-			const char *p1, *p2;
-
-			p1 = os_strchr(token, '-');
-			p2 = os_strchr(token, ';');
-			if (p1 && p2 && p1 < p2)
-				wpa_trace_test_fail[is_alloc][0].uses_tag =
-					true;
-		}
 		os_strlcpy(wpa_trace_test_fail[is_alloc][idx].pattern,
 			   token + 1,
 			   sizeof(wpa_trace_test_fail[is_alloc][0].pattern));
@@ -858,7 +823,7 @@ int os_exec(const char *program, const char *arg, int wait_completion)
 
 	if (pid == 0) {
 		/* run the external command in the child process */
-#define MAX_ARG 30
+		const int MAX_ARG = 30;
 		char *_program, *_arg, *pos;
 		char *argv[MAX_ARG + 1];
 		int i;
