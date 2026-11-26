@@ -1,4 +1,4 @@
-From af64d3f00055e1cd00c14bf9087dbb85d4740a23 Mon Sep 17 00:00:00 2001
+From 07110cf9a5b726df5a0fb827b1c6eb19d3302105 Mon Sep 17 00:00:00 2001
 From: Vignesh Sridharan <vignsrid@qti.qualcomm.com>
 Date: Fri, 6 Nov 2026 15:09:05 +0530
 Subject: [PATCH] Prplmesh: extend SMD cloning to DPP BSS configuration
@@ -20,17 +20,109 @@ building the AP-manager IPC message.
 
 Signed-off-by: Vignesh Sridharan <vignsrid@qti.qualcomm.com>
 ---
- .../slave/tasks/ap_autoconfiguration_task.cpp | 98 ++++++++++++-------
- .../beerocks/slave/tasks/dpp_agent_task.cpp   | 22 +++++
- .../multi_vendor/qca/src/multi_vendor_qca.cpp | 14 ++-
- controller/src/beerocks/master/controller.cpp | 29 ++++++
- 4 files changed, 127 insertions(+), 36 deletions(-)
+ .../slave/tasks/ap_autoconfiguration_task.cpp | 141 +++++++++++++-----
+ .../beerocks/slave/tasks/dpp_agent_task.cpp   |  22 +++
+ .../beerocks/slave/tasks/topology_task.cpp    |  13 +-
+ .../multi_vendor/qca/src/multi_vendor_qca.cpp |  14 +-
+ .../beerocks/master/beerocks_master_main.cpp  |   6 +-
+ controller/src/beerocks/master/controller.cpp |  33 ++++
+ .../master/tasks/agent_monitoring_task.cpp    |  10 ++
+ 7 files changed, 197 insertions(+), 42 deletions(-)
 
 diff --git a/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp b/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp
-index b88c6425d..2e1c29b18 100644
+index a8eaa6b3e..9822e82ac 100644
 --- a/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp
 +++ b/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp
-@@ -2526,6 +2526,33 @@ void ApAutoConfigurationTask::handle_bss_configuration_response(
+@@ -650,21 +650,44 @@ void ApAutoConfigurationTask::work()
+             }
+ 
+             auto &discovery_status = m_discovery_status[radio->wifi_channel.get_freq_type()];
++            const bool dpp_onboarding =
++                db->dpp_extender_config.onboarding_type == AgentDB::OnboardingType::DPP;
+ 
++            // For DPP: check if ANY band completed (the radio that sent the Search got a
++            // Response). Radios that skipped sending (different band) must also advance.
++            bool discovery_completed = discovery_status.completed;
++            if (!discovery_completed && dpp_onboarding) {
+                 for (const auto &ds : m_discovery_status) {
++                    if (ds.second.completed) {
++                        discovery_completed = true;
++                        break;
++                    }
+                 }
+             }
++
++            if (discovery_completed) {
++                // Skip WSC M1 when DPP onboarding is configured. BSS config arrives via
++                // DPP Auth -> GAS -> BSS_CONFIG_REQUEST instead.
++                if (dpp_onboarding) {
++                    LOG(INFO) << "DPP: skipping WSC M1 - DPP onboarding path active for "
+                               << radio_iface;
+                     send_dpp_radio_info_notification(radio_iface);
+                     FSM_MOVE_STATE(radio_iface, eState::WAIT_AP_CONFIGURATION_COMPLETE);
+                 } else {
+                     FSM_MOVE_STATE(radio_iface, eState::SEND_AP_AUTOCONFIGURATION_WSC_M1);
+                 }
++                break;
++            }
++
++            if (std::chrono::steady_clock::now() > conf_params.timeout && dpp_onboarding &&
++                discovery_status.msg_sent) {
++                // DPP skipped radio (duplicate suppression): the sender radio has not got a
++                // response yet either. Re-arm the timeout and keep waiting; do NOT reset
++                // msg_sent, which would make both radios loop back into CONTROLLER_DISCOVERY.
+                 conf_params.timeout = std::chrono::steady_clock::now() +
+                                       std::chrono::seconds(AUTOCONFIG_DISCOVERY_TIMEOUT_SECONDS);
+                 LOG(DEBUG) << "DPP: " << radio_iface
+-            if (discovery_status.completed) {
+-                FSM_MOVE_STATE(radio_iface, eState::SEND_AP_AUTOCONFIGURATION_WSC_M1);
++                           << " still waiting for Search response - re-arming timeout";
+                 break;
+             }
+ 
+@@ -788,17 +811,29 @@ void ApAutoConfigurationTask::work()
+         }
+         case eState::WAIT_AP_AUTOCONFIGURATION_WSC_M2: {
+             if (std::chrono::steady_clock::now() > conf_params.timeout) {
++                {
++                    auto seq_db = AgentDB::get();
++                    if (seq_db->device_conf.sequential_ap_autoconfig) {
+                         if (++conf_params.m2_timeout_retry_count > kMaxSequentialM2Retries) {
+                             LOG(ERROR) << "Sequential AP autoconfiguration: giving up on "
++                                       << radio_iface
++                                       << " after repeated M2 timeouts; marking SKIPPED";
+                             FSM_MOVE_STATE(radio_iface, eState::SKIPPED);
+                             break;
+                         }
++                        auto seq_radio = seq_db->radio(radio_iface);
++                        if (seq_radio) {
++                            m_discovery_status[seq_radio->wifi_channel.get_freq_type()] = {};
+                         }
++                        seq_db->statuses.controller_discovery_completed = false;
+                         LOG(WARNING) << "M2 timeout on " << radio_iface << " (retry "
+                                      << int(conf_params.m2_timeout_retry_count) << "/"
+                                      << int(kMaxSequentialM2Retries) << ")"
+                                      << "; restarting sequential AP autoconfiguration from Search";
+                         FSM_MOVE_STATE(radio_iface, eState::CONTROLLER_DISCOVERY);
++                        break;
++                    }
++                }
+ 
+                 // About to retry M1 after a timeout: the initial early
+                 // capability report already went out on discovery, so this
+@@ -2721,8 +2756,11 @@ void ApAutoConfigurationTask::handle_ap_autoconfiguration_response(
+     // Mark discovery status completed on band mentioned on the response and fill AgentDB fields.
+     db->controller_info.prplmesh_controller           = prplmesh_controller;
+     db->controller_info.bridge_mac                    = src_mac;
++    if ((freq_type == beerocks::eFreqType::FREQ_5G) && (db->device_conf.num_of_bands == 4)) {
++        LOG(DEBUG) << "Search response for 5G on QUAD band device - mark 5GL and 5GH discovered";
+         m_discovery_status[beerocks::eFreqType::FREQ_5GL].completed = true;
+         m_discovery_status[beerocks::eFreqType::FREQ_5GH].completed = true;
++    }
+     db->statuses.controller_discovery_completed       = true;
+     auto &discovery_status                            = m_discovery_status[freq_type];
+     discovery_status.completed                        = true;
+@@ -2791,6 +2829,33 @@ void ApAutoConfigurationTask::handle_bss_configuration_response(
      LOG(INFO) << "DPP: BSS Configuration Response from " << src_mac
                << " — applying VAP credentials";
  
@@ -64,7 +156,15 @@ index b88c6425d..2e1c29b18 100644
  #ifdef USE_PRPLMESH_NLHAL
      // Clear the MLD pair entrant file so all ap_managers start with a fresh
      // registration. Stale entries from a previous run cause the mld_pair_entrant.txt
-@@ -7545,6 +7572,42 @@ bool ApAutoConfigurationTask::send_ap_bss_configuration_message(
+@@ -4430,7 +4495,6 @@ void ApAutoConfigurationTask::handle_multi_ap_policy_config_request(
+     /** Unsuccessful Association Policy **/
+     const auto unsuccessful_association_policy_tlv =
+         cmdu_rx.getClass<wfa_map::tlvProfile2UnsuccessfulAssociationPolicy>();
+-
+     if (unsuccessful_association_policy_tlv) {
+         // Set enable/disable
+         db->link_metrics_policy.report_unsuccessful_associations =
+@@ -7896,6 +7960,42 @@ bool ApAutoConfigurationTask::send_ap_bss_configuration_message(
          request->add_wifi_credentials(c);
      }
  
@@ -107,7 +207,7 @@ index b88c6425d..2e1c29b18 100644
      // Forward the DPP Connector (raw JWS) and C-sign-key (DER SPKI) parsed from each BSS's
      // DPP Configuration Object as a sibling cDppBssCredentials entry (correlated back to its
      // BSS by bssid in ap_manager). These travel down to ap_wlan_hal_nl80211's
-@@ -7554,7 +7617,7 @@ bool ApAutoConfigurationTask::send_ap_bss_configuration_message(
+@@ -7905,7 +8005,7 @@ bool ApAutoConfigurationTask::send_ap_bss_configuration_message(
      // This must run as its own pass over `infos`, after every wifi_credentials entry has
      // been created *and* added: TLVF enforces a single, strictly increasing lock-order
      // counter across all of this message's variable-length list fields in declaration order
@@ -116,7 +216,7 @@ index b88c6425d..2e1c29b18 100644
      // create_dpp_bss_credentials() runs once, that counter advances past wifi_credentials'
      // slot, so any later create_wifi_credentials() call (e.g. for the next VAP) would abort
      // with "Out of order allocation for variable length list wifi_credentials". Interleaving
-@@ -7601,39 +7664,6 @@ bool ApAutoConfigurationTask::send_ap_bss_configuration_message(
+@@ -7952,39 +8052,6 @@ bool ApAutoConfigurationTask::send_ap_bss_configuration_message(
          }
      }
  
@@ -203,6 +303,30 @@ index b84ff8112..f5229efde 100644
      // Append the BSS Configuration Request TLV with DPP JSON object
      const std::string req_json =
          "{\"name\":\"prplMesh\",\"wi-fi_tech\":\"map\",\"netRole\":\"mapAgent\"}";
+diff --git a/agent/src/beerocks/slave/tasks/topology_task.cpp b/agent/src/beerocks/slave/tasks/topology_task.cpp
+index cce4263e2..606818b44 100644
+--- a/agent/src/beerocks/slave/tasks/topology_task.cpp
++++ b/agent/src/beerocks/slave/tasks/topology_task.cpp
+@@ -507,7 +507,18 @@ void TopologyTask::handle_topology_query(ieee1905_1::CmduMessageRx &cmdu_rx,
+     }
+ 
+     const auto advertised_ifaces = collect_advertised_local_interfaces();
+-    const auto non_1905_snapshot = collect_non_1905_neighbors_snapshot(advertised_ifaces);
++    auto non_1905_snapshot = collect_non_1905_neighbors_snapshot(advertised_ifaces);
++
++    // The requester is a 1905 device and must not be advertised as a non-1905 neighbor. This can
++    // happen before neighbor_devices has been populated during the initial topology response.
++    // Also exclude the local AL MAC defensively if it shows up in the bridge FDB.
++    if (db->device_conf.certification_mode) {
++        for (auto it = non_1905_snapshot.begin(); it != non_1905_snapshot.end();) {
++            it->second.erase(src_mac);
++            it->second.erase(db->bridge.mac);
++            it = it->second.empty() ? non_1905_snapshot.erase(it) : std::next(it);
++        }
++    }
+ 
+     if (!add_device_information_and_bridging_capability_tlv(advertised_ifaces)) {
+         LOG(ERROR) << "Failed to add device information and bridging capability TLV";
 diff --git a/common/beerocks/multi_vendor/qca/src/multi_vendor_qca.cpp b/common/beerocks/multi_vendor/qca/src/multi_vendor_qca.cpp
 index a6b6b17ea..14e8fb7b3 100644
 --- a/common/beerocks/multi_vendor/qca/src/multi_vendor_qca.cpp
@@ -237,11 +361,64 @@ index a6b6b17ea..14e8fb7b3 100644
              }
  
              smd_tlvs_registered = true;
+diff --git a/controller/src/beerocks/master/beerocks_master_main.cpp b/controller/src/beerocks/master/beerocks_master_main.cpp
+index 72b13ebaa..333afcb8a 100644
+--- a/controller/src/beerocks/master/beerocks_master_main.cpp
++++ b/controller/src/beerocks/master/beerocks_master_main.cpp
+@@ -953,8 +953,6 @@ int main(int argc, char *argv[])
+                 master_db.add_bss_info_configuration(configuration);
+                 if (configuration.mld_id.empty() ||
+                     configuration.mld_id == std::to_string(beerocks::DISABLED_MLDUNIT)) {
+-                               << " mld_id=" << configuration.mld_id
+-                               << " because wifi_compat_mode is 11AX or 11AC";
+                     continue;
+                 }
+                 /* Debug end */
+@@ -963,8 +961,12 @@ int main(int argc, char *argv[])
+                         WSC::eWscWifiCompatMode::WIFI_COMPAT_MODE_11AX ||
+                     configuration.wifi_compat_mode ==
+                         WSC::eWscWifiCompatMode::WIFI_COMPAT_MODE_11AC) {
++                    LOG(DEBUG) << "Skipping mld_info configuration for ssid=" << configuration.ssid
+                                << " mld_id=" << configuration.mld_id
+                                << " because wifi_compat_mode is 11AX or 11AC";
++                    continue;
++                }
++
+                 son::wireless_utils::sMldInfoConf mld_config;
+                 if (!beerocks::bpl::bpl_cfg_get_mld_info_config(
+                         configuration.ssid, std::stoi(configuration.mld_id), mld_config)) {
 diff --git a/controller/src/beerocks/master/controller.cpp b/controller/src/beerocks/master/controller.cpp
-index eb18dffb8..ff4db70ed 100755
+index ec8667cb5..cc5eebf1c 100644
 --- a/controller/src/beerocks/master/controller.cpp
 +++ b/controller/src/beerocks/master/controller.cpp
-@@ -8096,6 +8096,21 @@ bool Controller::handle_cmdu_1905_bss_configuration_request_message(
+@@ -486,6 +486,7 @@ void Controller::start_mandatory_tasks()
+                                               database, m_timer_manager);
+     m_task_pool.add_task_check_mode<service_prioritization_task>(
+         "service_prioritization_task", database.config.management_mode, database, cmdu_tx);
++
+     if (database.config.enable_cotdma) {
+         LOG_IF(!m_task_pool.add_task(
+                    std::make_shared<coordinated_tdma_task>(database, cmdu_tx, m_task_pool)),
+@@ -494,8 +495,10 @@ void Controller::start_mandatory_tasks()
+     } else {
+         LOG(DEBUG) << "CoTDMA is disabled - coordinated_tdma_task not added";
+     }
++
+     // NOTE: DPP Configurator Task initialization moved to start() method
+     // to ensure broker client is available for PTK installation
++
+     if (database.config.enable_smd) {
+         // Neighbor DB controller task (SMD Neighbor Update, Option 4) – currently a stub FSM with logs.
+         LOG_IF(
+@@ -503,6 +506,7 @@ void Controller::start_mandatory_tasks()
+                 std::make_shared<NeighborDbCtrlTask>(database, cmdu_tx, m_task_pool)),
+             FATAL)
+             << "Failed adding NeighborDbCtrlTask!";
++
+         // Wire up remove_agent() → NeighborDbCtrlTask so every removal path (topology_task,
+         // network_map 125s timer, etc.) fires AGENT_REMOVED and propagates the trimmed DB.
+         database.register_agent_removed_hook([this](const sMacAddr &al_mac) {
+@@ -8178,6 +8182,21 @@ bool Controller::handle_cmdu_1905_bss_configuration_request_message(
          return false;
      }
  
@@ -263,7 +440,7 @@ index eb18dffb8..ff4db70ed 100755
      // DPP-onboarded agents never send a WSC M1 (radio->band is normally set from
      // m1->rf_bands()) or a standalone AP_CAPABILITY_REPORT — CapabilityReportingTask
      // instead bundles AP Radio Basic Capabilities TLVs directly into this same
-@@ -8322,6 +8337,20 @@ bool Controller::handle_cmdu_1905_bss_configuration_request_message(
+@@ -8405,6 +8424,20 @@ bool Controller::handle_cmdu_1905_bss_configuration_request_message(
          }
      }
  
@@ -284,6 +461,42 @@ index eb18dffb8..ff4db70ed 100755
      return son_actions::send_cmdu_to_agent(src_mac, m_dpp_bss_config_cmdu_tx, database);
  }
  
--- 
-2.34.1
-
+diff --git a/controller/src/beerocks/master/tasks/agent_monitoring_task.cpp b/controller/src/beerocks/master/tasks/agent_monitoring_task.cpp
+index 4d731f63d..14418da93 100644
+--- a/controller/src/beerocks/master/tasks/agent_monitoring_task.cpp
++++ b/controller/src/beerocks/master/tasks/agent_monitoring_task.cpp
+@@ -771,7 +771,9 @@ bool agent_monitoring_task::start_agent_monitoring(const sMacAddr &src_mac,
+                    << al_mac;
+         agent->traffic_separation_override_reset_state = Agent::eTsResetState::NONE;
+     }
++
+     // Trigger the Neighbor DB controller task to send the current aggregated neighbor DB to the
++    // newly connected agent (after topology discovery confirms all BSSes are verified).
+     auto nbr_task_id = database.get_neighbor_db_ctrl_task_id();
+     if (nbr_task_id == db::TASK_ID_NOT_FOUND || !tasks.is_task_running(nbr_task_id)) {
+         LOG(DEBUG) << "NeighborDbCtrlTask is not running, skipping AGENT_ONBOARDED trigger";
+@@ -780,6 +782,7 @@ bool agent_monitoring_task::start_agent_monitoring(const sMacAddr &src_mac,
+             new NeighborDbCtrlTask::sAgentOnboardedEvent);
+         ev->agent_alid = al_mac;
+         tasks.push_event(nbr_task_id, static_cast<int>(NeighborDbCtrlTask::eEvent::AGENT_ONBOARDED),
++                         ev.release());
+     }
+     return true;
+ }
+@@ -1090,9 +1093,16 @@ bool agent_monitoring_task::send_multi_ap_policy_config_request(const sMacAddr &
+     }
+ 
+     if (database.config.enable_smd) {
++        auto nbr_policy_tlv =
+             cmdu_tx.addClass<wfa_map::tlvWifi8NeighborInformationReportingPolicy>();
++        if (!nbr_policy_tlv) {
++            LOG(ERROR) << "addClass tlvWifi8NeighborInformationReportingPolicy failed";
+             return false;
+         }
++        nbr_policy_tlv->flags()     = 0x20;
++        nbr_policy_tlv->num_bssid() = 0;
++    }
++
+     const bool sent = son_actions::send_cmdu_to_agent(dst_mac, cmdu_tx, database);
+     if (sent && agent->traffic_separation_override_reset_state != Agent::eTsResetState::NONE) {
+         // TODO: Use an Agent-applied Traffic Separation completion signal (PPM-4212).

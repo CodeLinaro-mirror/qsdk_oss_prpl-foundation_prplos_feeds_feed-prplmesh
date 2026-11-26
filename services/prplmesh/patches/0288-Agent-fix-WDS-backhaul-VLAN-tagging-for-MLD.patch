@@ -1,4 +1,4 @@
-From 265b4093d7a84a111091c5fbb2927015d0d9ab64 Mon Sep 17 00:00:00 2001
+From 34354a854e750a30514d69913080697a0d92c554 Mon Sep 17 00:00:00 2001
 From: Stephan Raj Ignatious Durairaj <signatio@qti.qualcomm.com>
 Date: Fri, 24 Jul 2026 09:48:32 +0530
 Subject: [PATCH] Agent: fix WDS backhaul VLAN tagging for MLD radios and MLO
@@ -66,19 +66,52 @@ Also included, found while tracing the traffic-separation path:
 
 Signed-off-by: Stephan Raj Ignatious Durairaj <signatio@qti.qualcomm.com>
 ---
- agent/src/beerocks/slave/son_slave_thread.cpp | 298 ++++++++++++------
- agent/src/beerocks/slave/son_slave_thread.h   |  46 ++-
- .../slave/tasks/traffic_separation_task.cpp   |  10 +
- .../traffic_separation_manager.h              |  45 +--
- .../bwl/nl80211/ap_wlan_hal_nl80211.cpp       |  23 ++
- .../master/tasks/agent_monitoring_task.cpp    |  56 ++--
- 6 files changed, 325 insertions(+), 153 deletions(-)
+ agent/src/beerocks/slave/agent_db.h           |  11 +-
+ agent/src/beerocks/slave/son_slave_thread.cpp | 486 ++++++++++++------
+ agent/src/beerocks/slave/son_slave_thread.h   |  17 +-
+ .../slave/tasks/traffic_separation_task.cpp   |  84 ++-
+ .../traffic_separation_manager.cpp            |  38 +-
+ .../traffic_separation_manager.h              |   6 +
+ .../bwl/nl80211/ap_wlan_hal_nl80211.cpp       |  29 ++
+ .../master/tasks/agent_monitoring_task.cpp    |  11 +-
+ 8 files changed, 456 insertions(+), 226 deletions(-)
 
+diff --git a/agent/src/beerocks/slave/agent_db.h b/agent/src/beerocks/slave/agent_db.h
+index 4f60636e6..082bd74b8 100644
+--- a/agent/src/beerocks/slave/agent_db.h
++++ b/agent/src/beerocks/slave/agent_db.h
+@@ -892,7 +892,9 @@ public:
+         std::vector<sAffiliatedSta> affiliated_stas;
+         std::vector<uint8_t> association_frame;
+         sMacAddr primary_bssid = beerocks::net::network_utils::ZERO_MAC;
+-        std::string wds_iface_name;
++        // Key: affiliated link BSSID, value: WDS interface for that link.
++        // An MLO client can have more than one active WDS backhaul link.
++        std::unordered_map<sMacAddr, std::string> wds_iface_names;
+         std::chrono::steady_clock::time_point association_time = std::chrono::steady_clock::now();
+     } sAssociatedStaMld;
+ 
+@@ -919,11 +921,12 @@ public:
+      *     - bssid: BSSID of the affiliated link
+      *     - mac: MAC address of the affiliated STA
+      *   - association_frame: Most recently received (re)association request frame
+-     *   - primary_bssid and wds_iface_name: parent AssociatedDevice WDS state
++     *   - primary_bssid: most recently selected affiliated link BSSID
++     *   - wds_iface_names: per-affiliated-link WDS interface state
+      *
+      * This map stores information about MLO clients that are associated with the AP,
+-     * including their MLD configuration, affiliated STA links, association frame, and
+-     * primary WDS state.
++     * including their MLD configuration, affiliated STA links, association frame, and WDS state
++     * for each affiliated link.
+      */
+     std::unordered_map<sMacAddr, sAssociatedStaMld> associated_sta_mlds;
+ 
 diff --git a/agent/src/beerocks/slave/son_slave_thread.cpp b/agent/src/beerocks/slave/son_slave_thread.cpp
-index 35e6caa3c..4732f0380 100644
+index 1ab9f72e8..e5ddcba5d 100644
 --- a/agent/src/beerocks/slave/son_slave_thread.cpp
 +++ b/agent/src/beerocks/slave/son_slave_thread.cpp
-@@ -23,6 +23,7 @@
+@@ -24,6 +24,7 @@
  #include "tasks/spectrum_inquiry_task.h"
  #include "tasks/traffic_separation_task.h"
  #include "tasks/vbss_task.h"
@@ -86,7 +119,7 @@ index 35e6caa3c..4732f0380 100644
  
  #include <bcl/beerocks_cmdu_client_factory_factory.h>
  #include <bcl/beerocks_cmdu_server_factory.h>
-@@ -600,10 +601,7 @@ bool slave_thread::read_platform_configuration()
+@@ -793,10 +794,7 @@ bool slave_thread::read_platform_configuration()
  
          std::string base_radio_iface_name = fronthaul_iface;
  #ifndef BEEROCKS_RDKB
@@ -98,128 +131,150 @@ index 35e6caa3c..4732f0380 100644
  #endif
          LOG(INFO) << "Interface checking: " << base_radio_iface_name;
  
-@@ -2823,6 +2821,35 @@ bool slave_thread::process_client_association(
-             mld_info.affiliated_stas.push_back(affiliated_entry);
+@@ -3040,9 +3038,39 @@ bool slave_thread::process_client_association(
+ 
+         auto existing_mld_it = db->associated_sta_mlds.find(client_mac);
+         if (existing_mld_it != db->associated_sta_mlds.end()) {
+-            // Restart the parent WDS lifecycle on a complete-station association.
+-            clear_mlo_client_wds_iface(existing_mld_it->second, client_mac,
+-                                       existing_mld_it->second.primary_bssid);
++            auto &existing_mld = existing_mld_it->second;
++            if (existing_mld.mld_config.ap_mld_mac == mld_info.mld_config.ap_mld_mac) {
++                // Duplicate association notifications are common. Preserve each
++                // link's WDS iface so a repeat cannot drop live VLAN trunk state.
++                // WDS-clear and affiliated-link-remove events handle real teardown.
++                for (const auto &wds_link : existing_mld.wds_iface_names) {
++                    const bool link_is_listed = std::any_of(
++                        mld_info.affiliated_stas.begin(), mld_info.affiliated_stas.end(),
++                        [&](const auto &link) { return link.bssid == wds_link.first; });
++                    if (mld_info.affiliated_stas.empty() || link_is_listed) {
++                        mld_info.wds_iface_names.emplace(wds_link.first, wds_link.second);
++                    } else {
++                        // This complete association snapshot no longer contains
++                        // the old link, so retire its previously managed trunk.
++                        notify_clear_wds_iface(wds_link.second);
++                    }
++                }
++
++                mld_info.primary_bssid = existing_mld.primary_bssid;
++                if (!mld_info.affiliated_stas.empty() &&
++                    std::none_of(mld_info.affiliated_stas.begin(), mld_info.affiliated_stas.end(),
++                                 [&](const auto &link) {
++                                     return link.bssid == mld_info.primary_bssid;
++                                 })) {
++                    mld_info.primary_bssid = mld_info.wds_iface_names.empty()
++                                                 ? network_utils::ZERO_MAC
++                                                 : mld_info.wds_iface_names.begin()->first;
++                }
++            } else {
++                // A roam to another AP MLD ends the previous parent's WDS lifecycle.
++                clear_mlo_client_wds_iface(existing_mld, client_mac,
++                                           network_utils::ZERO_MAC);
++            }
          }
  
-+        // Parse link_mac from the notification message
-+        auto &link_mac = notification_in->link_mac();
+         if (!mld_info.affiliated_stas.empty()) {
+@@ -3056,13 +3084,29 @@ bool slave_thread::process_client_association(
+ 
+         db->associated_sta_mlds[client_mac] = std::move(mld_info);
+ 
++        auto &stored_mld = db->associated_sta_mlds.at(client_mac);
++        // The top-level association BSSID is the AP MLD MAC. Readiness is
++        // tracked against the genuine per-link BSSIDs in the affiliated list.
++        for (const auto &affiliated_sta : stored_mld.affiliated_stas) {
++            refresh_backhaul_bss_enabled_and_retrigger_wds_ts(affiliated_sta.bssid);
 +
-+        auto radio = db->get_radio_by_mac(bssid, AgentDB::eMacType::BSSID);
+         auto pending_wds_it = m_pending_wds_iface_notifications.find(client_mac);
+         if (pending_wds_it != m_pending_wds_iface_notifications.end()) {
+-            set_mlo_client_wds_iface(db->associated_sta_mlds.at(client_mac), client_mac,
+-                                     pending_wds_it->second.bssid,
+-                                     pending_wds_it->second.iface_name);
+-            m_pending_wds_iface_notifications.erase(pending_wds_it);
++            for (const auto &affiliated_sta : stored_mld.affiliated_stas) {
++                const auto pending_link_it = pending_wds_it->second.find(affiliated_sta.bssid);
++                if (pending_link_it == pending_wds_it->second.end()) {
+                 }
 +
-+        // For MLO clients, bssid is the AP MLD MAC (EasyMesh 17.2.6), which never
-+        // matches a per-link BSSID in AgentDB. Fall back to an affiliated-STA's
-+        // per-link bssid instead, matching what the WDS-iface-ready cache uses.
-+        // Must run before mld_info is moved below, or affiliated_stas is empty.
-+        sMacAddr link_bssid = bssid;
-+        if (!radio) {
-+            for (const auto &affiliated_entry : mld_info.affiliated_stas) {
-+                radio = db->get_radio_by_mac(affiliated_entry.bssid, AgentDB::eMacType::BSSID);
-+                if (radio) {
-+                    LOG(DEBUG) << "Radio not found via top-level bssid " << bssid
-+                               << " (likely AP MLD MAC for MLO client); resolved via "
-+                                  "affiliated-STA bssid "
-+                               << affiliated_entry.bssid << " instead";
-+                    link_bssid = affiliated_entry.bssid;
++                set_mlo_client_wds_iface(stored_mld, client_mac, affiliated_sta.bssid,
++                                         pending_link_it->second);
++                erase_pending_wds_notification(client_mac, affiliated_sta.bssid);
++                // The helper may remove the outer entry when its last link is
++                // erased, so reacquire it for the next affiliated link.
++                pending_wds_it = m_pending_wds_iface_notifications.find(client_mac);
++                if (pending_wds_it == m_pending_wds_iface_notifications.end()) {
 +                    break;
 +                }
 +            }
-+        }
-+
+         }
+ 
+         LOG(INFO) << "MLO client stored successfully (total in map: "
+@@ -3071,81 +3115,94 @@ bool slave_thread::process_client_association(
+     } else {
+         // Handle legacy (non-MLO) client
+ 
+-        // Clear any exact WDS trunk from a previous legacy association before
+-        // erasing it. Otherwise a roam/steer that associates on a new bssid
+-        // before the old disconnect arrives can leave the old WDS iface managed.
+-        for (const auto *existing_radio : db->get_radios_list()) {
+-            if (!existing_radio) {
+-                continue;
+-            }
++        const auto &link_mac = notification_in->link_mac();
++#ifndef USE_PRPLMESH_NLHAL
++        auto radio = db->get_radio_by_mac(bssid, AgentDB::eMacType::BSSID);
++#else
++        auto radio = db->get_radio_by_mac(link_mac, AgentDB::eMacType::BSSID);
 +        if (!radio) {
 +            LOG(DEBUG) << "Radio containing bssid " << bssid << " not found";
 +            return false;
 +        }
-+
-         if (!mld_info.affiliated_stas.empty()) {
-             LOG(INFO) << "Storing MLO client in associated_sta_mlds: STA MLD=" << client_mac
-                       << ", AP MLD=" << bssid
-@@ -2837,26 +2864,36 @@ bool slave_thread::process_client_association(
-             LOG(INFO) << "MLO client stored successfully (total in map: "
-                       << db->associated_sta_mlds.size() << ")";
-         }
--        // Parse link_mac from the notification message
--        auto &link_mac = notification_in->link_mac();
  
--        auto radio = db->get_radio_by_mac(bssid, AgentDB::eMacType::BSSID);
--        if (!radio) {
--            LOG(DEBUG) << "Radio containing bssid " << bssid << " not found";
--            return false;
--        }
-+        // ap_manager can deliver the same association event twice (duplicate
-+        // nl80211/hostapd control-socket delivery). Skip the re-emplace on a
-+        // re-delivery so it doesn't clobber a freshly-set wds_iface_name.
+-            const auto client_it = existing_radio->associated_clients.find(client_mac);
+-            if (client_it == existing_radio->associated_clients.end()) {
+-                continue;
+-            }
 +        const auto existing_client_it = radio->associated_clients.find(client_mac);
++        const bool has_existing_mld = db->associated_sta_mlds.find(client_mac) !=
++                                      db->associated_sta_mlds.end();
 +        const bool is_duplicate_notification =
++            !has_existing_mld &&
 +            existing_client_it != radio->associated_clients.end() &&
-+            existing_client_it->second.bssid == link_bssid;
++            existing_client_it->second.bssid == bssid;
  
--        radio->associated_clients.emplace(
--            client_mac, AgentDB::sRadio::sClient{bssid, notification_in->association_frame_length(),
--                                                 notification_in->association_frame(),
--                                                 notification_in->capabilities().btm_supported,
--                                                 link_mac,
--                                                 static_cast<bool>(notification_in->is_mlo())});
-+        if (is_duplicate_notification) {
-+            LOG(DEBUG) << "Duplicate MLO client association notification for client_mac="
-+                       << client_mac << " bssid=" << link_bssid
-+                       << " - client already associated on this link, skipping re-emplace";
-+        } else {
-+            radio->associated_clients.emplace(
-+                client_mac,
-+                AgentDB::sRadio::sClient{link_bssid, notification_in->association_frame_length(),
-+                                         notification_in->association_frame(),
-+                                         notification_in->capabilities().btm_supported, link_mac,
-+                                         static_cast<bool>(notification_in->is_mlo())});
+-            const auto &existing_client = client_it->second;
+-            if (existing_client.bssid == bssid || existing_client.wds_iface_name.empty()) {
+-                continue;
+-            }
++        if (!is_duplicate_notification) {
++            // Clear any exact WDS trunk from a previous legacy association before
++            // erasing it. Otherwise a roam/steer that associates on a new bssid
++            // before the old disconnect arrives can leave the old WDS iface managed.
++            for (const auto *existing_radio : db->get_radios_list()) {
++                if (!existing_radio) {
++                    continue;
++                }
  
--        LOG(DEBUG) << "Client association stored (MLO): client_mac=" << client_mac
--                   << " bssid=" << bssid << " link_mac=" << link_mac
--                   << " is_mlo=" << static_cast<bool>(notification_in->is_mlo())
--                   << " radio=" << radio->front.iface_name;
-+            LOG(DEBUG) << "Client association stored (MLO): client_mac=" << client_mac
-+                       << " bssid=" << link_bssid << " link_mac=" << link_mac
-+                       << " is_mlo=" << static_cast<bool>(notification_in->is_mlo())
-+                       << " radio=" << radio->front.iface_name;
-+        }
-+
-+        // Re-check bss.enabled before releasing any cached WDS notification below;
-+        // it may have been frozen false during the one-shot autoconfig snapshot.
-+        refresh_backhaul_bss_enabled_and_retrigger_wds_ts(*radio, link_bssid);
+-            task_pool_try_send_event(eTaskType::TRAFFIC_SEPARATION,
+-                                     TrafficSeparationTask::eEvent::TS_CLEAR_WDS_IFACE,
+-                                     existing_client.wds_iface_name.c_str());
+-            task_pool_try_send_event(eTaskType::SERVICE_PRIORITIZATION,
+-                                     ServicePrioritizationTask::eEvent::QOS_CLEAR_WDS_IFACE,
+-                                     existing_client.wds_iface_name.c_str());
+-        }
++                const auto client_it = existing_radio->associated_clients.find(client_mac);
++                if (client_it == existing_radio->associated_clients.end()) {
++                    continue;
++                }
  
-         // Release any cached WDS iface notification for this MLO client.
-         // The WDS-STA-INTERFACE-ADDED event can arrive before AP-STA-CONNECTED for MLO
-@@ -2864,20 +2901,20 @@ bool slave_thread::process_client_association(
-         // MLD entry is stored so TrafficSeparationTask can plumb the VLAN trunk.
-         auto pending_wds_it = m_pending_wds_iface_notifications.find(client_mac);
-         if (pending_wds_it != m_pending_wds_iface_notifications.end()) {
--            if (pending_wds_it->second.bssid == bssid) {
-+            auto &pending_links = pending_wds_it->second;
-+            auto pending_link_it = pending_links.find(link_bssid);
-+            if (pending_link_it != pending_links.end()) {
-                 LOG(DEBUG) << "Releasing cached WDS iface notification for MLO client "
--                           << client_mac << " iface=" << pending_wds_it->second.iface_name;
-+                           << client_mac << " iface=" << pending_link_it->second;
-                 // Use set_client_wds_iface so that client.wds_iface_name is set in the DB
-                 // before TS_NEW_WDS_IFACE is fired. Without this, fill_wds_trunk_from_db
-                 // cannot match the iface to any client and the WDS trunk is never plumbed.
--                set_client_wds_iface(*radio, client_mac, bssid,
--                                     pending_wds_it->second.iface_name);
-+                set_client_wds_iface(*radio, client_mac, link_bssid, pending_link_it->second);
-+                erase_pending_wds_notification(client_mac, link_bssid);
-             } else {
--                LOG(DEBUG) << "Dropping cached WDS iface notification for MLO client "
--                           << client_mac << ", cached_bssid=" << pending_wds_it->second.bssid
--                           << ", association_bssid=" << bssid;
-+                LOG(DEBUG) << "No pending WDS iface notification for MLO client " << client_mac
-+                           << " on bssid " << link_bssid;
-             }
--            m_pending_wds_iface_notifications.erase(pending_wds_it);
-         }
- 
-         return true;
-@@ -2910,13 +2947,6 @@ bool slave_thread::process_client_association(
-                                      existing_client.wds_iface_name.c_str());
-         }
+-        auto existing_mld_it = db->associated_sta_mlds.find(client_mac);
+-        if (existing_mld_it != db->associated_sta_mlds.end()) {
+-            clear_mlo_client_wds_iface(existing_mld_it->second, client_mac,
+-                                       existing_mld_it->second.primary_bssid);
+-        }
++                const auto &existing_client = client_it->second;
++                if (existing_client.bssid == bssid || existing_client.wds_iface_name.empty()) {
++                    continue;
++                }
  
 -        // Erase client details to clear any previous association information.
 -        // This is needed during steering and roaming operations to ensure clean state.
@@ -227,13 +282,57 @@ index 35e6caa3c..4732f0380 100644
 -        // MLO station entries from associated_sta_mlds when MLO station associates,
 -        // as MLO clients maintain their association across multiple links.
 -        db->erase_client(client_mac);
--
-         // Parse link_mac from the notification message
-         auto &link_mac = notification_in->link_mac();
++                notify_clear_wds_iface(existing_client.wds_iface_name);
++            }
  
-@@ -2936,33 +2966,125 @@ bool slave_thread::process_client_association(
+-        // Parse link_mac from the notification message
+-        auto &link_mac = notification_in->link_mac();
++            auto existing_mld_it = db->associated_sta_mlds.find(client_mac);
++            if (existing_mld_it != db->associated_sta_mlds.end()) {
++                clear_mlo_client_wds_iface(existing_mld_it->second, client_mac,
++                                           network_utils::ZERO_MAC);
++            }
+ 
+-#ifndef USE_PRPLMESH_NLHAL
+-        // Get radio for the legacy client using BSSID
+-        auto radio = db->get_radio_by_mac(bssid, AgentDB::eMacType::BSSID);
+-        if (!radio) {
+-            LOG(DEBUG) << "Radio containing bssid " << bssid << " not found";
+-            return false;
++            // A real roam replaces the prior association state.
++            db->erase_client(client_mac);
          }
- #endif
+-#else
+-        // Get radio for the legacy client using link_mac
+-        auto radio = db->get_radio_by_mac(link_mac, AgentDB::eMacType::BSSID);
+-        if (!radio) {
+-            LOG(DEBUG) << "Radio containing bssid " << bssid << " not found";
+-            return false;
++
++        AgentDB::sRadio::sClient updated_client{
++            bssid,
++            notification_in->association_frame_length(),
++            notification_in->association_frame(),
++            notification_in->capabilities().btm_supported,
++            link_mac,
++            static_cast<bool>(notification_in->is_mlo())};
++
++        if (is_duplicate_notification) {
++            // Refresh association metadata without losing a WDS iface that was
++            // attached after the first delivery.
++            updated_client.wds_iface_name = existing_client_it->second.wds_iface_name;
++            existing_client_it->second   = std::move(updated_client);
++            LOG(DEBUG) << "Duplicate legacy client association notification for client_mac="
++                       << client_mac << " bssid=" << bssid
++                       << " - preserving existing WDS iface";
++        } else {
++            radio->associated_clients.emplace(client_mac, std::move(updated_client));
++            LOG(DEBUG) << "Client association stored (legacy): client_mac=" << client_mac
++                       << " bssid=" << bssid << " link_mac=" << link_mac
++                       << " is_mlo=" << static_cast<bool>(notification_in->is_mlo())
++                       << " radio=" << radio->front.iface_name;
+         }
+-#endif
  
 -        radio->associated_clients.emplace(
 -            client_mac, AgentDB::sRadio::sClient{bssid, notification_in->association_frame_length(),
@@ -241,54 +340,16 @@ index 35e6caa3c..4732f0380 100644
 -                                                 notification_in->capabilities().btm_supported,
 -                                                 link_mac,
 -                                                 static_cast<bool>(notification_in->is_mlo())});
-+        // ap_manager can deliver the same association event twice (duplicate
-+        // nl80211/hostapd control-socket delivery). Skip the erase+re-emplace on
-+        // a re-delivery so it doesn't clobber a freshly-set wds_iface_name.
-+        const auto existing_client_it = radio->associated_clients.find(client_mac);
-+        const bool is_duplicate_notification =
-+            existing_client_it != radio->associated_clients.end() &&
-+            existing_client_it->second.bssid == bssid;
-+
-+        if (is_duplicate_notification) {
-+            LOG(DEBUG) << "Duplicate legacy client association notification for client_mac="
-+                       << client_mac << " bssid=" << bssid
-+                       << " - client already associated, skipping erase+re-emplace";
-+        } else {
-+            // Erase client details to clear any previous association information.
-+            // This is needed during steering and roaming operations to ensure clean state.
-+            // Note: This erase operation is NOT applicable for MLO clients - we do not delete
-+            // MLO station entries from associated_sta_mlds when MLO station associates,
-+            // as MLO clients maintain their association across multiple links.
-+            db->erase_client(client_mac);
-+
-+            radio->associated_clients.emplace(
-+                client_mac, AgentDB::sRadio::sClient{bssid, notification_in->association_frame_length(),
-+                                                     notification_in->association_frame(),
-+                                                     notification_in->capabilities().btm_supported,
-+                                                     link_mac,
-+                                                     static_cast<bool>(notification_in->is_mlo())});
- 
--        LOG(DEBUG) << "Client association stored (legacy): client_mac=" << client_mac
--                   << " bssid=" << bssid << " link_mac=" << link_mac
--                   << " is_mlo=" << static_cast<bool>(notification_in->is_mlo())
--                   << " radio=" << radio->front.iface_name;
-+            LOG(DEBUG) << "Client association stored (legacy): client_mac=" << client_mac
-+                       << " bssid=" << bssid << " link_mac=" << link_mac
-+                       << " is_mlo=" << static_cast<bool>(notification_in->is_mlo())
-+                       << " radio=" << radio->front.iface_name;
-+        }
-+
-+        // Re-check bss.enabled before releasing any cached WDS notification below;
-+        // see the matching comment in the MLO branch above.
-+        refresh_backhaul_bss_enabled_and_retrigger_wds_ts(*radio, bssid);
++        // Re-check before cached WDS notifications are promoted. The initial VAP
++        // snapshot may have marked a late-created backhaul BSS disabled.
++        refresh_backhaul_bss_enabled_and_retrigger_wds_ts(bssid);
  
          auto pending_wds_it = m_pending_wds_iface_notifications.find(client_mac);
          if (pending_wds_it != m_pending_wds_iface_notifications.end()) {
 -            if (pending_wds_it->second.bssid == bssid) {
 -                set_client_wds_iface(*radio, client_mac, bssid, pending_wds_it->second.iface_name);
-+            auto &pending_links = pending_wds_it->second;
-+            auto pending_link_it = pending_links.find(bssid);
-+            if (pending_link_it != pending_links.end()) {
++            const auto pending_link_it = pending_wds_it->second.find(bssid);
++            if (pending_link_it != pending_wds_it->second.end()) {
 +                set_client_wds_iface(*radio, client_mac, bssid, pending_link_it->second);
 +                erase_pending_wds_notification(client_mac, bssid);
              } else {
@@ -300,80 +361,9 @@ index 35e6caa3c..4732f0380 100644
              }
 -            m_pending_wds_iface_notifications.erase(pending_wds_it);
          }
-         return true;
-     }
- }
  
-+void slave_thread::retrigger_wds_ts(AgentDB::sRadio &radio,
-+                                    const AgentDB::sRadio::sFront::sBssid &bss,
-+                                    const char *source)
-+{
-+    for (const auto &client_kv : radio.associated_clients) {
-+        const auto &client = client_kv.second;
-+        if (client.bssid != bss.mac || client.wds_iface_name.empty()) {
-+            continue;
-+        }
-+
-+        LOG(DEBUG) << "Trigger traffic separation on " << source
-+                   << " disallow change for WDS iface=" << client.wds_iface_name
-+                   << ", bss=" << bss.iface_name;
-+        task_pool_try_send_event(eTaskType::TRAFFIC_SEPARATION,
-+                                 TrafficSeparationTask::eEvent::TS_CLEAR_WDS_IFACE,
-+                                 client.wds_iface_name.c_str());
-+        task_pool_try_send_event(eTaskType::SERVICE_PRIORITIZATION,
-+                                 ServicePrioritizationTask::eEvent::QOS_CLEAR_WDS_IFACE,
-+                                 client.wds_iface_name.c_str());
-+        task_pool_try_send_event(eTaskType::TRAFFIC_SEPARATION,
-+                                 TrafficSeparationTask::eEvent::TS_NEW_WDS_IFACE,
-+                                 client.wds_iface_name.c_str());
-+        task_pool_try_send_event(eTaskType::SERVICE_PRIORITIZATION,
-+                                 ServicePrioritizationTask::eEvent::QOS_NEW_WDS_IFACE,
-+                                 client.wds_iface_name.c_str());
-+    }
-+}
-+
-+void slave_thread::refresh_backhaul_bss_enabled_and_retrigger_wds_ts(AgentDB::sRadio &radio,
-+                                                                      const sMacAddr &bssid)
-+{
-+    for (auto &bss : radio.front.bssids) {
-+        if (!bss.backhaul_bss || bss.mac != bssid) {
-+            continue;
-+        }
-+
-+        if (bss.enabled) {
-+            // Common/fast path: the BSS was already enabled during VAPS_LIST_UPDATE,
-+            // nothing to do.
-+            return;
-+        }
-+
-+        // bss.enabled was frozen false during the one-shot autoconfig snapshot
-+        // (e.g. the MLD/4addr iface wasn't up yet). Re-check it now.
-+#ifdef USE_PRPLMESH_NLHAL
-+        std::string base_interface = net::strip_link_suffix(bss.iface_name);
-+        const bool is_enabled_now = !bss.iface_name.empty() &&
-+                                    network_utils::linux_iface_is_up_and_running(base_interface);
-+#else
-+        const bool is_enabled_now =
-+            !bss.iface_name.empty() && network_utils::linux_iface_is_up_and_running(bss.iface_name);
-+#endif
-+        if (!is_enabled_now) {
-+            return;
-+        }
-+
-+        LOG(DEBUG) << "BSS " << bss.iface_name << ", bssid: " << bss.mac
-+                   << " is now operationally up on client-association re-check, flipping "
-+                      "bss.enabled false->true (was frozen disabled during VAPS_LIST_UPDATE)";
-+        bss.enabled = true;
-+
-+        retrigger_wds_ts(radio, bss, "CLIENT_ASSOCIATED");
-+        return;
-+    }
-+}
-+
- bool slave_thread::set_client_wds_iface(AgentDB::sRadio &radio, const sMacAddr &client_mac,
-                                         const sMacAddr &bssid, const std::string &wds_iface_name)
- {
-@@ -3004,6 +3126,21 @@ bool slave_thread::set_client_wds_iface(AgentDB::sRadio &radio, const sMacAddr &
+         auto client_it = radio->associated_clients.find(client_mac);
+@@ -3228,6 +3285,20 @@ bool slave_thread::set_client_wds_iface(AgentDB::sRadio &radio, const sMacAddr &
      return true;
  }
  
@@ -385,20 +375,186 @@ index 35e6caa3c..4732f0380 100644
 +        return;
 +    }
 +
-+    auto &pending_links = pending_wds_it->second;
-+    pending_links.erase(bssid);
-+    if (pending_links.empty()) {
++    pending_wds_it->second.erase(bssid);
++    if (pending_wds_it->second.empty()) {
 +        m_pending_wds_iface_notifications.erase(pending_wds_it);
 +    }
 +}
 +
- bool slave_thread::handle_client_wds_iface_notification(
-     const std::shared_ptr<beerocks_message::cACTION_APMANAGER_WDS_IFACE_NOTIFICATION>
-         notification_in)
-@@ -3020,11 +3157,7 @@ bool slave_thread::handle_client_wds_iface_notification(
-     const std::string wds_iface_name = notification_in->wds_iface_name_str();
+ void slave_thread::notify_new_wds_iface(const std::string &wds_iface_name)
+ {
+     task_pool_try_send_event(eTaskType::TRAFFIC_SEPARATION,
+@@ -3248,46 +3319,109 @@ void slave_thread::notify_clear_wds_iface(const std::string &wds_iface_name)
+                              wds_iface_name.c_str());
+ }
  
+-void slave_thread::clear_mlo_client_wds_iface(AgentDB::sAssociatedStaMld &mld_info,
+-                                              const sMacAddr &sta_mld_mac,
+-                                              const sMacAddr &primary_bssid)
++void slave_thread::retrigger_wds_ts(AgentDB::sRadio &radio,
++                                    const AgentDB::sRadio::sFront::sBssid &bss,
++                                    const char *source)
+ {
+-    if (mld_info.primary_bssid != primary_bssid) {
+-        LOG(DEBUG) << "Ignoring stale cleared MLO WDS iface notification for " << sta_mld_mac
+-                   << ", bssid=" << primary_bssid
+-                   << ", db_primary_bssid=" << mld_info.primary_bssid;
++    for (const auto &client_kv : radio.associated_clients) {
++        const auto &client = client_kv.second;
++        if (client.bssid != bss.mac || client.wds_iface_name.empty()) {
++            continue;
++        }
++
++        LOG(DEBUG) << "Trigger traffic separation on " << source
++                   << " disallow change for WDS iface=" << client.wds_iface_name
++                   << ", bss=" << bss.iface_name;
++        notify_clear_wds_iface(client.wds_iface_name);
++        notify_new_wds_iface(client.wds_iface_name);
++    }
++
++    update_mlo_wds_ifaces(bss.mac, source, true);
++}
++
++void slave_thread::refresh_backhaul_bss_enabled_and_retrigger_wds_ts(const sMacAddr &bssid)
++{
++    auto radio = db->get_radio_by_mac(bssid, AgentDB::eMacType::BSSID);
++    if (!radio) {
++        LOG(DEBUG) << "Cannot refresh backhaul BSS readiness: no radio for bssid=" << bssid;
++        return;
++    }
++
++    auto bss_it = std::find_if(radio->front.bssids.begin(), radio->front.bssids.end(),
++                               [&](const auto &bss) { return bss.mac == bssid; });
++    if (bss_it == radio->front.bssids.end() || !bss_it->backhaul_bss || bss_it->enabled ||
++        bss_it->iface_name.empty()) {
++        return;
++    }
++
++#ifdef USE_PRPLMESH_NLHAL
++    std::string base_interface;
++    bwl::base_wlan_hal::extractLinkBaseInterface(bss_it->iface_name, base_interface);
++    const bool is_enabled_now =
++        !base_interface.empty() && network_utils::linux_iface_is_up_and_running(base_interface);
++    const bool is_enabled_now = network_utils::linux_iface_is_up_and_running(bss_it->iface_name);
++#endif
++    if (!is_enabled_now) {
+         return;
+     }
+ 
+-    if (mld_info.wds_iface_name.empty()) {
++    LOG(DEBUG) << "BSS " << bss_it->iface_name << ", bssid: " << bss_it->mac
++               << " became operationally up; flipping bss.enabled false->true on association";
++    bss_it->enabled = true;
++    retrigger_wds_ts(*radio, *bss_it, "CLIENT_ASSOCIATED");
++}
++
++void slave_thread::clear_mlo_client_wds_iface(AgentDB::sAssociatedStaMld &mld_info,
++                                              const sMacAddr &sta_mld_mac,
++                                              const sMacAddr &bssid)
++{
++    if (bssid != network_utils::ZERO_MAC) {
++        auto wds_it = mld_info.wds_iface_names.find(bssid);
++        if (wds_it == mld_info.wds_iface_names.end()) {
++            return;
++        }
++
++        LOG(DEBUG) << "Clearing MLO WDS iface for " << sta_mld_mac << ", bssid=" << bssid
++                   << ", iface=" << wds_it->second;
++        notify_clear_wds_iface(wds_it->second);
++        mld_info.wds_iface_names.erase(wds_it);
++        // Keep primary_bssid to correlate a following parent disconnect/reconnect.
+         return;
+     }
+ 
+-    notify_clear_wds_iface(mld_info.wds_iface_name);
+-    // Keep the primary BSSID to correlate a following parent disconnect or reconnect.
+-    mld_info.wds_iface_name.clear();
++    for (const auto &wds_iface : mld_info.wds_iface_names) {
++        LOG(DEBUG) << "Clearing MLO WDS iface for " << sta_mld_mac << ", bssid="
++                   << wds_iface.first << ", iface=" << wds_iface.second;
++        notify_clear_wds_iface(wds_iface.second);
++    }
++    mld_info.wds_iface_names.clear();
+ }
+ 
+ void slave_thread::set_mlo_client_wds_iface(AgentDB::sAssociatedStaMld &mld_info,
+                                             const sMacAddr &sta_mld_mac,
+-                                            const sMacAddr &primary_bssid,
++                                            const sMacAddr &bssid,
+                                             const std::string &wds_iface_name)
+ {
+-    if (primary_bssid == network_utils::ZERO_MAC) {
+-        LOG(WARNING) << "Ignoring MLO WDS iface notification with zero primary BSSID for "
++    if (bssid == network_utils::ZERO_MAC || wds_iface_name.empty()) {
++        LOG(WARNING) << "Ignoring MLO WDS iface notification with invalid BSSID or interface for "
+                      << sta_mld_mac;
+         return;
+     }
+ 
+-    if (mld_info.primary_bssid == primary_bssid && mld_info.wds_iface_name == wds_iface_name) {
++    auto wds_it = mld_info.wds_iface_names.find(bssid);
++    if (wds_it != mld_info.wds_iface_names.end() && wds_it->second == wds_iface_name) {
+         return;
+     }
+ 
+-    clear_mlo_client_wds_iface(mld_info, sta_mld_mac, mld_info.primary_bssid);
++    if (wds_it != mld_info.wds_iface_names.end()) {
++        notify_clear_wds_iface(wds_it->second);
++        wds_it->second = wds_iface_name;
++    } else {
++        mld_info.wds_iface_names.emplace(bssid, wds_iface_name);
++    }
+ 
+-    mld_info.primary_bssid  = primary_bssid;
+-    mld_info.wds_iface_name = wds_iface_name;
+-    notify_new_wds_iface(mld_info.wds_iface_name);
++    mld_info.primary_bssid = bssid;
++    notify_new_wds_iface(wds_iface_name);
+ }
+ 
+ void slave_thread::update_mlo_wds_ifaces(const sMacAddr &bssid, const std::string &source,
+@@ -3296,16 +3430,17 @@ void slave_thread::update_mlo_wds_ifaces(const sMacAddr &bssid, const std::strin
+     auto db = AgentDB::get();
+     for (const auto &mld_kv : db->associated_sta_mlds) {
+         const auto &mld_info = mld_kv.second;
+-        if (mld_info.primary_bssid != bssid || mld_info.wds_iface_name.empty()) {
++        const auto wds_it = mld_info.wds_iface_names.find(bssid);
++        if (wds_it == mld_info.wds_iface_names.end() || wds_it->second.empty()) {
+             continue;
+         }
+ 
+         LOG(DEBUG) << "Trigger traffic separation on " << source
+                    << (retrigger ? " disallow change" : "")
+-                   << " for MLO WDS iface=" << mld_info.wds_iface_name << ", bssid=" << bssid;
+-        notify_clear_wds_iface(mld_info.wds_iface_name);
++                   << " for MLO WDS iface=" << wds_it->second << ", bssid=" << bssid;
++        notify_clear_wds_iface(wds_it->second);
+         if (retrigger) {
+-            notify_new_wds_iface(mld_info.wds_iface_name);
++            notify_new_wds_iface(wds_it->second);
+         }
+     }
+ }
+@@ -3328,18 +3463,18 @@ bool slave_thread::handle_client_wds_iface_notification(
      if (wds_iface_name.empty()) {
+         auto mld_it = db->associated_sta_mlds.find(client_mac);
+         if (mld_it != db->associated_sta_mlds.end() &&
+-            m_pending_mlo_disconnections.find(client_mac) != m_pending_mlo_disconnections.end() &&
+-            mld_it->second.primary_bssid == bssid) {
+-            LOG(DEBUG) << "Deferring cleared MLO WDS iface notification for " << client_mac
+-                       << ", bssid=" << bssid << " until parent disconnect is validated";
+-            return true;
++            m_pending_mlo_disconnections.find(client_mac) != m_pending_mlo_disconnections.end()) {
++            const auto wds_it = mld_it->second.wds_iface_names.find(bssid);
++            if (wds_it != mld_it->second.wds_iface_names.end() &&
++                network_utils::linux_iface_is_up_and_running(wds_it->second)) {
++                LOG(DEBUG) << "Ignoring transient MLO WDS clear for " << client_mac
++                           << ", bssid=" << bssid
++                           << " because its interface remains up while parent disconnect is validated";
++                return true;
++            }
+         }
+ 
 -        auto pending_wds_it = m_pending_wds_iface_notifications.find(client_mac);
 -        if (pending_wds_it != m_pending_wds_iface_notifications.end() &&
 -            pending_wds_it->second.bssid == bssid) {
@@ -406,9 +562,31 @@ index 35e6caa3c..4732f0380 100644
 -        }
 +        erase_pending_wds_notification(client_mac, bssid);
  
-         auto radio = db->get_radio_by_mac(bssid, AgentDB::eMacType::BSSID);
-         if (!radio) {
-@@ -3072,8 +3205,7 @@ bool slave_thread::handle_client_wds_iface_notification(
+         if (mld_it != db->associated_sta_mlds.end()) {
+             clear_mlo_client_wds_iface(mld_it->second, client_mac, bssid);
+@@ -3385,7 +3520,20 @@ bool slave_thread::handle_client_wds_iface_notification(
+ 
+     auto mld_it = db->associated_sta_mlds.find(client_mac);
+     if (mld_it != db->associated_sta_mlds.end()) {
+-        set_mlo_client_wds_iface(mld_it->second, client_mac, bssid, wds_iface_name);
++        const bool affiliated_link_known =
++            std::any_of(mld_it->second.affiliated_stas.begin(),
++                        mld_it->second.affiliated_stas.end(),
++                        [&](const auto &link) { return link.bssid == bssid; });
++        if (affiliated_link_known) {
++            set_mlo_client_wds_iface(mld_it->second, client_mac, bssid, wds_iface_name);
++            // This can be a new-parent roam notification or an affiliated-link
++            // ADD arriving before the link-change message. Hold it until the MLD
++            // state identifies the matching link instead of attaching it to an
++            // unrelated, previously associated parent.
++            LOG(DEBUG) << "Caching WDS iface notification for MLO client " << client_mac
++                       << " until affiliated link bssid=" << bssid << " is known";
++            m_pending_wds_iface_notifications[client_mac][bssid] = wds_iface_name;
++        }
+         return true;
+     }
+ 
+@@ -3393,8 +3541,7 @@ bool slave_thread::handle_client_wds_iface_notification(
      if (client_it == radio->associated_clients.end()) {
          LOG(DEBUG) << "Caching WDS iface notification for " << client_mac
                     << " until client association is processed";
@@ -418,20 +596,168 @@ index 35e6caa3c..4732f0380 100644
          return true;
      }
  
-@@ -3767,11 +3899,7 @@ bool slave_thread::handle_cmdu_ap_manager_message(const std::string &fronthaul_i
-                                          wds_iface_name.c_str());
-             }
-         }
--        auto pending_wds_it = m_pending_wds_iface_notifications.find(client_mac);
--        if (pending_wds_it != m_pending_wds_iface_notifications.end() &&
--            pending_wds_it->second.bssid == bssid) {
--            m_pending_wds_iface_notifications.erase(pending_wds_it);
--        }
-+        erase_pending_wds_notification(client_mac, bssid);
+@@ -3435,12 +3582,21 @@ bool slave_thread::defer_mlo_client_disconnection(const sClientDisconnection &no
  
-         // notify master
-         if (!link_to_controller()) {
-@@ -5773,13 +5901,7 @@ bool slave_thread::agent_fsm()
+             auto db           = AgentDB::get();
+             const auto mld_it = db->associated_sta_mlds.find(client_mac);
++            std::string active_wds_iface;
+             if (mld_it != db->associated_sta_mlds.end()) {
+-            if (mld_it != db->associated_sta_mlds.end() && !mld_it->second.wds_iface_name.empty() &&
+-                network_utils::linux_iface_is_up_and_running(mld_it->second.wds_iface_name)) {
++                const auto active_wds_it =
++                    std::find_if(mld_it->second.wds_iface_names.begin(),
++                                 mld_it->second.wds_iface_names.end(), [](const auto &wds) {
++                                     return !wds.second.empty() &&
++                                            network_utils::linux_iface_is_up_and_running(wds.second);
++                                 });
++                if (active_wds_it != mld_it->second.wds_iface_names.end()) {
++                    active_wds_iface = active_wds_it->second;
++                }
++            }
++            if (!active_wds_iface.empty()) {
+                 LOG(INFO) << "Ignoring transient MLO parent disconnect for " << client_mac
+-                          << ", primary WDS iface remains active: "
+-                          << mld_it->second.wds_iface_name;
++                          << ", WDS iface remains active: " << active_wds_iface;
+                 return true;
+             }
+ 
+@@ -3516,10 +3672,7 @@ bool slave_thread::process_client_disconnection(const sClientDisconnection &noti
+         auto &mld_entry       = mld_it->second;
+         auto &affiliated_stas = mld_entry.affiliated_stas;
+ 
+-        // Remove the disconnecting link from affiliated_stas using the link BSSID.
+-        affiliated_stas.erase(std::remove_if(affiliated_stas.begin(), affiliated_stas.end(),
+-                                             [&](const auto &a) { return a.bssid == bssid; }),
+-                              affiliated_stas.end());
++        clear_mlo_client_wds_iface(mld_it->second, client_mac, network_utils::ZERO_MAC);
+ 
+         if (affiliated_stas.empty()) {
+             // All links gone - send MLD-level LEAVE and erase the entry.
+@@ -3533,6 +3686,7 @@ bool slave_thread::process_client_disconnection(const sClientDisconnection &noti
+             // client, as well as all WDS interfaces stored on the MLD record.
+             m_pending_wds_iface_notifications.erase(client_mac);
+             clear_mlo_client_wds_iface(mld_entry, client_mac, network_utils::ZERO_MAC);
++        } else {
+             // Some links still up - skip LEAVE, do NOT erase the MLD entry. Only the
+             // disconnected link's WDS trunk is cleared.
+             send_leave = false;
+@@ -3540,6 +3694,7 @@ bool slave_thread::process_client_disconnection(const sClientDisconnection &noti
+                        << " links still connected - skipping TOPOLOGY_NOTIFICATION"
+                        << " for MLD MAC=" << client_mac;
+             clear_mlo_client_wds_iface(mld_entry, client_mac, bssid);
++            erase_pending_wds_notification(client_mac, bssid);
+         }
+     } else if (affiliated_mld_it != db->associated_sta_mlds.end()) {
+         // Case B: notification MAC is a link MAC (search affiliated_stas).
+@@ -3695,9 +3850,27 @@ bool slave_thread::affiliated_link_add(AgentDB::sAssociatedStaMld &mld_info,
+                                        const sMacAddr &sta_mld_mac,
+                                        const sMacAddr &affiliated_sta_mac, const sMacAddr &bssid)
+ {
++    const auto handle_link_ready = [&]() {
++        refresh_backhaul_bss_enabled_and_retrigger_wds_ts(bssid);
++
++        auto pending_wds_it = m_pending_wds_iface_notifications.find(sta_mld_mac);
++        if (pending_wds_it == m_pending_wds_iface_notifications.end()) {
++            return;
++        }
++
++        const auto pending_link_it = pending_wds_it->second.find(bssid);
++        if (pending_link_it == pending_wds_it->second.end()) {
++            return;
++        }
++
++        set_mlo_client_wds_iface(mld_info, sta_mld_mac, bssid, pending_link_it->second);
++        erase_pending_wds_notification(sta_mld_mac, bssid);
++    };
++
+     for (const auto &link : mld_info.affiliated_stas) {
+         if (link.affiliated_sta_mac == affiliated_sta_mac && link.bssid == bssid) {
+             LOG(DEBUG) << "Affiliated link already exists, skipping ADD";
++            handle_link_ready();
+             return true;
+         }
+     }
+@@ -3708,6 +3881,7 @@ bool slave_thread::affiliated_link_add(AgentDB::sAssociatedStaMld &mld_info,
+     LOG(INFO) << "Affiliated link added - STA MLD: " << sta_mld_mac
+               << ", Affiliated MAC: " << affiliated_sta_mac << ", BSSID: " << bssid
+               << ", Total links: " << mld_info.affiliated_stas.size();
++    handle_link_ready();
+     return true;
+ }
+ 
+@@ -3716,17 +3890,29 @@ bool slave_thread::affiliated_link_remove(AgentDB::sAssociatedStaMld &mld_info,
+                                           const sMacAddr &affiliated_sta_mac, const sMacAddr &bssid)
+ {
+     const auto before = mld_info.affiliated_stas.size();
++    const auto existing_link_it =
++        std::find_if(mld_info.affiliated_stas.begin(), mld_info.affiliated_stas.end(),
++                         return link.affiliated_sta_mac == affiliated_sta_mac &&
++                                link.bssid == bssid;
++    clear_mlo_client_wds_iface(mld_info, sta_mld_mac, bssid);
++    erase_pending_wds_notification(sta_mld_mac, bssid);
++
++    if (existing_link_it == mld_info.affiliated_stas.end()) {
++        LOG(DEBUG) << "Affiliated link not found for removal (link cleanup is idempotent) - STA MLD: "
++                   << sta_mld_mac << ", Affiliated MAC: " << affiliated_sta_mac
++                   << ", BSSID: " << bssid;
++
+     auto it = std::remove_if(mld_info.affiliated_stas.begin(), mld_info.affiliated_stas.end(),
+                              [&](const AgentDB::sAssociatedStaMld::sAffiliatedSta &link) {
+                                  return link.affiliated_sta_mac == affiliated_sta_mac &&
+                                         link.bssid == bssid;
+                              });
+-    if (it == mld_info.affiliated_stas.end()) {
+-        LOG(WARNING) << "Affiliated link not found for removal - STA MLD: " << sta_mld_mac
+-                     << ", Affiliated MAC: " << affiliated_sta_mac << ", BSSID: " << bssid;
+-        return true;
+-    }
+     mld_info.affiliated_stas.erase(it, mld_info.affiliated_stas.end());
++    if (mld_info.primary_bssid == bssid) {
++        mld_info.primary_bssid = mld_info.wds_iface_names.empty()
++                                     ? network_utils::ZERO_MAC
++                                     : mld_info.wds_iface_names.begin()->first;
++    }
+     LOG(INFO) << "Affiliated link removed - STA MLD: " << sta_mld_mac
+               << ", Affiliated MAC: " << affiliated_sta_mac << ", BSSID: " << bssid
+               << ", Remaining links: " << mld_info.affiliated_stas.size();
+@@ -4703,10 +4889,19 @@ bool slave_thread::handle_cmdu_ap_manager_message(const std::string &fronthaul_i
+         if (mld_it != db->associated_sta_mlds.end()) {
+             const auto &mld_info = mld_it->second;
+             // WHM can briefly report the active MLO parent without APMLDMacAddress.
+-            same_mlo_parent = notification_in->is_mlo() ? bssid == mld_info.mld_config.ap_mld_mac
+-                                                        : bssid == mld_info.primary_bssid;
+-            if (same_mlo_parent && !mld_info.wds_iface_name.empty() &&
+-                network_utils::linux_iface_is_up_and_running(mld_info.wds_iface_name)) {
++            const bool is_affiliated_bssid =
++                std::any_of(mld_info.affiliated_stas.begin(), mld_info.affiliated_stas.end(),
++                            [&](const auto &link) { return link.bssid == bssid; });
++            same_mlo_parent = notification_in->is_mlo()
++                                  ? bssid == mld_info.mld_config.ap_mld_mac
++                                  : (bssid == mld_info.primary_bssid || is_affiliated_bssid);
++            const auto active_wds_it =
++                std::find_if(mld_info.wds_iface_names.begin(), mld_info.wds_iface_names.end(),
++                             [](const auto &wds) {
++                                 return !wds.second.empty() &&
++                                        network_utils::linux_iface_is_up_and_running(wds.second);
++                             });
++            if (same_mlo_parent && active_wds_it != mld_info.wds_iface_names.end()) {
+                 LOG(INFO) << "Ignoring duplicate parent connection for active MLO client "
+                           << client_mac << ", reported bssid=" << bssid
+                           << ", is_mlo=" << notification_in->is_mlo();
+@@ -4728,10 +4923,7 @@ bool slave_thread::handle_cmdu_ap_manager_message(const std::string &fronthaul_i
+ 
+         if (transient_legacy_mlo_reconnect) {
+             auto &mld_info = mld_it->second;
+-            if (!mld_info.wds_iface_name.empty() &&
+-                !network_utils::linux_iface_is_up_and_running(mld_info.wds_iface_name)) {
+-                clear_mlo_client_wds_iface(mld_info, client_mac, mld_info.primary_bssid);
+-            }
++            clear_mlo_client_wds_iface(mld_info, client_mac, network_utils::ZERO_MAC);
+             LOG(INFO) << "Ignoring transient legacy-looking reconnect for MLO client " << client_mac
+                       << ", bssid=" << bssid;
+             break;
+@@ -6336,13 +6528,7 @@ bool slave_thread::agent_fsm()
                  }
                  if (!radio_manager.fronthaul_started) {
                      // Start the fronthaul process. Before starting, kill the existing one.
@@ -446,26 +772,22 @@ index 35e6caa3c..4732f0380 100644
  
                      LOG(DEBUG) << "FRONTHAUL_IFACE - " << fronthaul_iface << " BASE: " << base_interface;
  
-@@ -7255,13 +7377,7 @@ bool slave_thread::update_vaps_info(const std::string &iface,
-         const auto previous_bssid        = bss.mac;
-         const std::string previous_iface_name = bss.iface_name;
- #ifdef USE_PRPLMESH_NLHAL
--        std::string base_interface = "";
--        size_t pos = iface.find("_link");
--        if (pos != std::string::npos) {
--            base_interface = iface.substr(0, pos);
--        } else {
--            base_interface = iface;
--        }
-+        std::string base_interface = net::strip_link_suffix(iface);
-         const bool is_enabled = has_bssid && !iface_name.empty() &&
-                                 network_utils::linux_iface_is_up_and_running(base_interface);
- #else
-@@ -7304,30 +7420,6 @@ bool slave_thread::update_vaps_info(const std::string &iface,
-             }
+@@ -7433,6 +7619,11 @@ bool slave_thread::handle_client_steering_request(ieee1905_1::CmduMessageRx &cmd
+             // STA is about to be kicked, remove it from db immediately. Otherwise, if a
+             // client association control message arrives right after this message, the STA
+             // still appears connected. This is a race condition situation.
++            auto mld_it = db->associated_sta_mlds.find(sta_mac);
++            if (mld_it != db->associated_sta_mlds.end()) {
++                clear_mlo_client_wds_iface(mld_it->second, sta_mac, network_utils::ZERO_MAC);
++                m_pending_wds_iface_notifications.erase(sta_mac);
++            }
+             db->erase_client(sta_mac, source_bssid);
+             return true;
+         }
+@@ -7886,30 +8077,7 @@ bool slave_thread::update_vaps_info(const std::string &iface,
          };
  
--        const auto retrigger_wds_ts = [&](const char *source) {
+         const auto retrigger_wds_ts = [&](const char *source) {
 -            for (const auto &client_kv : radio->associated_clients) {
 -                const auto &client = client_kv.second;
 -                if (client.bssid != bss.mac || client.wds_iface_name.empty()) {
@@ -488,24 +810,17 @@ index 35e6caa3c..4732f0380 100644
 -                                         ServicePrioritizationTask::eEvent::QOS_NEW_WDS_IFACE,
 -                                         client.wds_iface_name.c_str());
 -            }
--        };
+-
+-            update_mlo_wds_ifaces(bss.mac, source, true);
++            this->retrigger_wds_ts(*radio, bss, source);
+         };
  
          // Keep BSS identity as soon as a MAC is reported. Some startup VAP
-         // snapshots reach us before SSID is populated, and AP_ENABLED later
-@@ -7403,7 +7495,7 @@ bool slave_thread::update_vaps_info(const std::string &iface,
-             (disallow_profile1_was != bss.backhaul_bss_disallow_profile1_agent_association ||
-              disallow_profile2_was != bss.backhaul_bss_disallow_profile2_agent_association);
-         if (disallow_changed) {
--            retrigger_wds_ts("VAPS_LIST_UPDATE");
-+            retrigger_wds_ts(*radio, bss, "VAPS_LIST_UPDATE");
-         }
- 
-         for (auto &ap_mld_conf : db->ap_mld_configurations) {
 diff --git a/agent/src/beerocks/slave/son_slave_thread.h b/agent/src/beerocks/slave/son_slave_thread.h
-index fd3f228e7..f54b7a703 100644
+index 3b950f889..7a6143069 100644
 --- a/agent/src/beerocks/slave/son_slave_thread.h
 +++ b/agent/src/beerocks/slave/son_slave_thread.h
-@@ -549,12 +549,11 @@ private:
+@@ -588,12 +588,9 @@ private:
  
      logging &logger;
  
@@ -515,171 +830,271 @@ index fd3f228e7..f54b7a703 100644
 -    };
 -
 -    std::unordered_map<sMacAddr, sPendingWdsIfaceNotification> m_pending_wds_iface_notifications;
-+    // Outer key: client MAC. Inner key: bssid (affiliated link). Value: cached WDS iface name.
-+    // Keying by (client_mac, bssid) allows MLO clients with multiple affiliated links to each
-+    // have their own pending WDS iface notification without overwriting one another.
++    // Outer key: client MAC. Inner key: affiliated link BSSID. Value: WDS iface name.
 +    std::unordered_map<sMacAddr, std::unordered_map<sMacAddr, std::string>>
 +        m_pending_wds_iface_notifications;
  
-     /**
-      * @brief Reset a Fronthaul by disconnecting a socket to one of its threads.
-@@ -657,6 +656,41 @@ private:
+     using sClientDisconnection = beerocks_message::sClientDisconnectionParams;
+ 
+@@ -709,12 +706,16 @@ private:
              notification_in);
      bool set_client_wds_iface(AgentDB::sRadio &radio, const sMacAddr &client_mac,
                                const sMacAddr &bssid, const std::string &wds_iface_name);
-+
-+    /**
-+     * @brief Erase the pending WDS iface notification for (client_mac, bssid), removing the
-+     * outer map entry too if it becomes empty. No-op if no matching entry exists.
-+     *
-+     * @param client_mac Client MAC (outer map key).
-+     * @param bssid BSSID / affiliated link (inner map key).
-+     */
 +    void erase_pending_wds_notification(const sMacAddr &client_mac, const sMacAddr &bssid);
-+
-+    /**
-+     * @brief Re-trigger the WDS traffic separation flow (CLEAR then NEW WDS iface events)
-+     * for every currently associated client whose bssid matches bss, so that
-+     * fill_wds_trunk_from_db() re-evaluates the bss.enabled gate for their WDS ifaces.
-+     *
-+     * @param radio Radio containing the associated clients to scan.
-+     * @param bss BSS whose associated clients should be re-triggered.
-+     * @param source Short label identifying the caller, used only for logging.
-+     */
 +    void retrigger_wds_ts(AgentDB::sRadio &radio, const AgentDB::sRadio::sFront::sBssid &bss,
-+                         const char *source);
-+
-+    /**
-+     * @brief Re-check whether the backhaul BSS matching bssid is now operationally up,
-+     * even though it was frozen as disabled during the one-shot VAPS_LIST_UPDATE
-+     * autoconfiguration handshake (e.g. MLD/4addr backhaul BSS ifaces that come up late).
-+     * If the BSS transitions from disabled to enabled, re-triggers the WDS traffic
-+     * separation flow (via retrigger_wds_ts()) for all currently associated clients on
-+     * that BSS.
-+     *
-+     * @param radio Radio containing the BSS to re-check.
-+     * @param bssid BSSID of the BSS to re-check.
-+     */
-+    void refresh_backhaul_bss_enabled_and_retrigger_wds_ts(AgentDB::sRadio &radio,
-+                                                           const sMacAddr &bssid);
++                          const char *source);
++    void refresh_backhaul_bss_enabled_and_retrigger_wds_ts(const sMacAddr &bssid);
+     void notify_new_wds_iface(const std::string &wds_iface_name);
+     void notify_clear_wds_iface(const std::string &wds_iface_name);
+     void clear_mlo_client_wds_iface(AgentDB::sAssociatedStaMld &mld_info,
+-                                    const sMacAddr &sta_mld_mac, const sMacAddr &primary_bssid);
++                                    const sMacAddr &sta_mld_mac, const sMacAddr &bssid);
+     void set_mlo_client_wds_iface(AgentDB::sAssociatedStaMld &mld_info, const sMacAddr &sta_mld_mac,
+-                                  const sMacAddr &primary_bssid, const std::string &wds_iface_name);
++                                  const sMacAddr &bssid, const std::string &wds_iface_name);
      bool handle_client_wds_iface_notification(
          const std::shared_ptr<beerocks_message::cACTION_APMANAGER_WDS_IFACE_NOTIFICATION>
              notification_in);
 diff --git a/agent/src/beerocks/slave/tasks/traffic_separation_task.cpp b/agent/src/beerocks/slave/tasks/traffic_separation_task.cpp
-index 99088d39a..60052e0ce 100644
+index 299ab3b9c..986696129 100644
 --- a/agent/src/beerocks/slave/tasks/traffic_separation_task.cpp
 +++ b/agent/src/beerocks/slave/tasks/traffic_separation_task.cpp
-@@ -345,6 +345,16 @@ bool TrafficSeparationTask::reset()
+@@ -378,6 +378,9 @@ bool TrafficSeparationTask::reconcile()
      // traffic loss on the live trunk.
      if (m_mgr->is_applied() && matches_last_applied(cfg, trunks)) {
          LOG(DEBUG) << "TS config/ports unchanged since last apply, skipping rebuild";
-+        // Config/ports didn't change, but a BSS's vap_type classification may
-+        // have been resolved (e.g. GUEST) since the last apply - re-check
-+        // bridge membership even though the VLAN/trunk rebuild is skipped.
-+        if (db->device_conf.ts_bridge_mapping_enabled) {
-+            m_mgr->verify_and_fix_bridge_assignments();
-+        }
-+
-+        if (db->device_conf.ts_persistence_enabled) {
-+            m_mgr->persist_bridge_assignments();
-+        }
++        // BSS classification can become available after the last TS apply;
++        // refresh the corresponding bridge mapping and persisted state anyway.
++        m_mgr->reconcile_bridge_assignments();
          return true;
      }
  
+@@ -526,6 +529,20 @@ bool TrafficSeparationTask::restore_exact_ports_from_db()
+     bool success = true;
+     std::unordered_set<std::string> restored_fh_ifaces;
+     std::unordered_set<std::string> restored_wds_ifaces;
++    const auto has_associated_client = [&](const AgentDB::sRadio &radio, const sMacAddr &bssid) {
++        if (std::any_of(radio.associated_clients.begin(), radio.associated_clients.end(),
++                        [&](const auto &client_kv) { return client_kv.second.bssid == bssid; })) {
++            return true;
++        }
++
++        return std::any_of(
++            db->associated_sta_mlds.begin(), db->associated_sta_mlds.end(),
++            [&](const auto &mld_kv) {
++                return std::any_of(mld_kv.second.affiliated_stas.begin(),
++                                   mld_kv.second.affiliated_stas.end(),
++                                   [&](const auto &link) { return link.bssid == bssid; });
++            });
++    };
+ 
+     for (const auto *radio : db->get_radios_list()) {
+         if (!radio) {
+@@ -566,10 +583,7 @@ bool TrafficSeparationTask::restore_exact_ports_from_db()
+                 continue;
+             }
+ 
+-            const bool has_associated_client = std::any_of(
+-                radio->associated_clients.begin(), radio->associated_clients.end(),
+-                [&](const auto &client_kv) { return client_kv.second.bssid == bss.mac; });
+-            if (!has_associated_client) {
++            if (!has_associated_client(*radio, bss.mac)) {
+                 continue;
+             }
+ 
+@@ -597,13 +611,15 @@ bool TrafficSeparationTask::restore_exact_ports_from_db()
+     }
+ 
+     for (const auto &mld_kv : db->associated_sta_mlds) {
+-        const auto &wds_iface_name = mld_kv.second.wds_iface_name;
+-        if (wds_iface_name.empty() || !restored_wds_ifaces.emplace(wds_iface_name).second) {
+-            continue;
+-        }
++        for (const auto &wds_link : mld_kv.second.wds_iface_names) {
++            const auto &wds_iface_name = wds_link.second;
++            if (wds_iface_name.empty() || !restored_wds_ifaces.emplace(wds_iface_name).second) {
++                continue;
++            }
+ 
+-        if (!handle_new_wds_iface(wds_iface_name)) {
+-            success = false;
++            if (!handle_new_wds_iface(wds_iface_name)) {
++                success = false;
++            }
+         }
+     }
+ 
+@@ -676,6 +692,21 @@ bool TrafficSeparationTask::fill_wds_trunk_from_db(const std::string &iface_name
+         return true;
+     };
+ 
++    const auto has_associated_client = [&](const AgentDB::sRadio &radio, const sMacAddr &bssid) {
++        if (std::any_of(radio.associated_clients.begin(), radio.associated_clients.end(),
++                        [&](const auto &client_kv) { return client_kv.second.bssid == bssid; })) {
++            return true;
++        }
++
++        return std::any_of(
++            db->associated_sta_mlds.begin(), db->associated_sta_mlds.end(),
++            [&](const auto &mld_kv) {
++                return std::any_of(mld_kv.second.affiliated_stas.begin(),
++                                   mld_kv.second.affiliated_stas.end(),
++                                   [&](const auto &link) { return link.bssid == bssid; });
++            });
++    };
++
+     for (const auto *radio : db->get_radios_list()) {
+         if (!radio) {
+             continue;
+@@ -701,21 +732,23 @@ bool TrafficSeparationTask::fill_wds_trunk_from_db(const std::string &iface_name
+ 
+     for (const auto &mld_kv : db->associated_sta_mlds) {
+         const auto &mld_info = mld_kv.second;
+-        if (mld_info.wds_iface_name != iface_name) {
+-            continue;
+-        }
++        for (const auto &wds_link : mld_info.wds_iface_names) {
++            if (wds_link.second != iface_name) {
++                continue;
++            }
+ 
+-        auto radio = db->get_radio_by_mac(mld_info.primary_bssid, AgentDB::eMacType::BSSID);
+-        if (!radio) {
+-            continue;
+-        }
++            auto radio = db->get_radio_by_mac(wds_link.first, AgentDB::eMacType::BSSID);
++            if (!radio) {
++                continue;
++            }
+ 
+-        const auto bss_it = std::find_if(
+-            radio->front.bssids.begin(), radio->front.bssids.end(), [&](const auto &bss) {
+-                return bss.enabled && bss.backhaul_bss && (bss.mac == mld_info.primary_bssid);
+-            });
+-        if (bss_it != radio->front.bssids.end()) {
+-            return fill_trunk(*bss_it);
++            const auto bss_it = std::find_if(
++                radio->front.bssids.begin(), radio->front.bssids.end(), [&](const auto &bss) {
++                    return bss.enabled && bss.backhaul_bss && (bss.mac == wds_link.first);
++                });
++            if (bss_it != radio->front.bssids.end()) {
++                return fill_trunk(*bss_it);
++            }
+         }
+     }
+ 
+@@ -729,10 +762,7 @@ bool TrafficSeparationTask::fill_wds_trunk_from_db(const std::string &iface_name
+                 continue;
+             }
+ 
+-            const bool has_associated_client = std::any_of(
+-                radio->associated_clients.begin(), radio->associated_clients.end(),
+-                [&](const auto &client_kv) { return client_kv.second.bssid == bss.mac; });
+-            if (!has_associated_client) {
++            if (!has_associated_client(*radio, bss.mac)) {
+                 continue;
+             }
+ 
+diff --git a/agent/src/beerocks/slave/traffic_separation/traffic_separation_manager.cpp b/agent/src/beerocks/slave/traffic_separation/traffic_separation_manager.cpp
+index 99a2e3370..a69a21185 100644
+--- a/agent/src/beerocks/slave/traffic_separation/traffic_separation_manager.cpp
++++ b/agent/src/beerocks/slave/traffic_separation/traffic_separation_manager.cpp
+@@ -255,21 +255,21 @@ bool TrafficSeparationManager::apply_policies()
+ 
+     m_state = eTsManagerState::APPLIED;
+ 
+-    {
+-        auto db = beerocks::AgentDB::get();
+-        if (db->device_conf.ts_bridge_mapping_enabled) {
+-            verify_and_fix_bridge_assignments();
+-        }
+-    }
++    reconcile_bridge_assignments();
+ 
+-    {
+-        auto db = beerocks::AgentDB::get();
+-        if (db->device_conf.ts_persistence_enabled) {
+-            persist_bridge_assignments();
+-        }
++    return true;
++}
++
++void TrafficSeparationManager::reconcile_bridge_assignments()
++{
++    auto db = beerocks::AgentDB::get();
++    if (db->device_conf.ts_bridge_mapping_enabled) {
++        verify_and_fix_bridge_assignments();
+     }
+ 
+-    return true;
++    if (db->device_conf.ts_persistence_enabled) {
++        persist_bridge_assignments();
++    }
+ }
+ 
+ bool TrafficSeparationManager::reapply_config(const sTrafficSeparationConfig &cfg)
+@@ -320,19 +320,7 @@ bool TrafficSeparationManager::reapply_config(const sTrafficSeparationConfig &cf
+         return false;
+     }
+ 
+-    {
+-        auto db = beerocks::AgentDB::get();
+-        if (db->device_conf.ts_bridge_mapping_enabled) {
+-            verify_and_fix_bridge_assignments();
+-        }
+-    }
+-
+-    {
+-        auto db = beerocks::AgentDB::get();
+-        if (db->device_conf.ts_persistence_enabled) {
+-            persist_bridge_assignments();
+-        }
+-    }
++    reconcile_bridge_assignments();
+ 
+     LOG(DEBUG) << "config reapplied successfully on all managed ports";
+ 
 diff --git a/agent/src/beerocks/slave/traffic_separation/traffic_separation_manager.h b/agent/src/beerocks/slave/traffic_separation/traffic_separation_manager.h
-index cba355467..d784ebf3e 100644
+index 2e86ac298..eef5d4072 100644
 --- a/agent/src/beerocks/slave/traffic_separation/traffic_separation_manager.h
 +++ b/agent/src/beerocks/slave/traffic_separation/traffic_separation_manager.h
-@@ -127,16 +127,18 @@ public:
-     bool refresh_ports();
- 
-     /**
--     * @brief Return true when a TS configuration is loaded into the manager.
--     */
--    bool has_config() const { return m_state != eTsManagerState::NO_CONFIG; }
--
--    /**
--     * @brief Return true when TS policies are currently applied on managed ports.
-+     * @brief Verify that each active fronthaul-only BSS interface is in its correct bridge
-+     * and fix the assignment if it is wrong or missing.
-+     *
-+     * Reads BSS info from AgentDB and uses bss.vap_type to determine the expected bridge:
-+     *   eVapType::GUEST -> m_config.guest_bridge
-+     *   all others      -> m_config.private_bridge
-+     *
-+     * Safe to call repeatedly/idempotently; no-op if the interface is already
-+     * in its expected bridge.
+@@ -101,6 +101,12 @@ public:
       */
--    bool is_applied() const { return m_state == eTsManagerState::APPLIED; }
-+    void verify_and_fix_bridge_assignments();
- 
--private:
-     /**
-      * @brief Persist the current bridge assignments to /etc/config/network via uci.
-      *
-@@ -144,10 +146,22 @@ private:
-      * section for the expected bridge and adds the interface to its ports list.
-      * Commits the network package after all additions.
-      *
--     * Called from apply_policies() when ts_persistence_enabled is true.
-+     * Called from apply_policies()/reapply_config() when ts_persistence_enabled
-+     * is true.
-      */
-     void persist_bridge_assignments();
+     bool reapply_config(const sTrafficSeparationConfig &cfg);
  
 +    /**
-+     * @brief Return true when a TS configuration is loaded into the manager.
++     * @brief Reconcile bridge membership and persisted bridge assignments for the
++     * currently applied configuration without rebuilding VLAN plumbing.
 +     */
-+    bool has_config() const { return m_state != eTsManagerState::NO_CONFIG; }
++    void reconcile_bridge_assignments();
 +
-+    /**
-+     * @brief Return true when TS policies are currently applied on managed ports.
-+     */
-+    bool is_applied() const { return m_state == eTsManagerState::APPLIED; }
-+
-+private:
      /**
-      * @brief Reset persisted bridge assignments in UCI wireless config.
+      * @brief Rollback of the current configuration on all trunk and access ports.
       *
-@@ -159,19 +173,6 @@ private:
-      */
-     void reset_persistence();
- 
--    /**
--     * @brief Verify that each active fronthaul-only BSS interface is in its correct bridge
--     * and fix the assignment if it is wrong or missing.
--     *
--     * Reads BSS info and the ts_bridge_mapping_enabled flag from AgentDB.
--     * Uses bss.vap_type to determine the expected bridge:
--     *   eVapType::GUEST -> m_config.guest_bridge
--     *   all others      -> m_config.private_bridge
--     *
--     * Called from apply_policies() when ts_bridge_mapping_enabled is true.
--     */
--    void verify_and_fix_bridge_assignments();
--
- private:
-     bool has_any_ports() const
-     {
 diff --git a/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp b/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
-index 2fe4f68c7..7fddb5665 100644
+index 02dae4d6b..822fc65d3 100644
 --- a/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
 +++ b/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
-@@ -3333,6 +3333,13 @@ bool ap_wlan_hal_nl80211::update_vap_credentials(
+@@ -4323,6 +4323,18 @@ bool ap_wlan_hal_nl80211::update_vap_credentials(
                      bss_it.vap_type = uci_config.vap_type;
                      LOG(DEBUG) << "Read vap_type from UCI for " << new_vap_name
                                 << ": " << eVapType_str(bss_it.vap_type);
-+                } else if (beerocks::bpl::bpl_cfg_get_wifi_credentials_by_ssid(bss_it.ssid,
-+                                                                               uci_config)) {
-+                    // Fallback: newly created interface has no UCI section yet, look up by SSID
++                } else if (!bss_it.ssid.empty() &&
++                           m_radio_info.frequency_band != beerocks::eFreqType::FREQ_UNKNOWN &&
++                           beerocks::bpl::bpl_cfg_get_wifi_credentials_by_ssid_and_band(
++                               bss_it.ssid, m_radio_info.frequency_band, uci_config)) {
++                    // A newly created MLD link may not have its own UCI iface
++                    // section yet. Resolve classification using this radio's band
++                    // so an equal SSID on another band cannot select the wrong VAP.
 +                    bss_it.vap_type = uci_config.vap_type;
-+                    LOG(DEBUG) << "Read vap_type from UCI by SSID for " << new_vap_name
-+                               << " (ssid=" << bss_it.ssid << "): "
-+                               << eVapType_str(bss_it.vap_type);
++                    LOG(DEBUG) << "Read vap_type from UCI by SSID and band for " << new_vap_name
++                               << " (ssid=" << bss_it.ssid << ", band="
++                               << int(m_radio_info.frequency_band)
++                               << "): " << eVapType_str(bss_it.vap_type);
                  }
              }
  
-@@ -4681,6 +4688,22 @@ bool ap_wlan_hal_nl80211::process_nl80211_event(parsed_obj_map_t &parsed_obj)
+@@ -5699,6 +5711,22 @@ bool ap_wlan_hal_nl80211::process_nl80211_event(parsed_obj_map_t &parsed_obj)
  
      auto vap_id    = get_vap_id_with_bss(interface);
      auto iface_ids = beerocks::utils::get_ids_from_iface_string(interface);
@@ -702,83 +1117,38 @@ index 2fe4f68c7..7fddb5665 100644
      if ((vap_id < 0) && (iface_ids.vap_id != beerocks::IFACE_RADIO_ID)) {
          LOG(DEBUG) << "Unknown vap_id " << vap_id;
      }
+@@ -5927,6 +5955,7 @@ bool ap_wlan_hal_nl80211::process_nl80211_event(parsed_obj_map_t &parsed_obj)
+         }
+ 
+         auto selected_vap = m_radio_info.available_vaps.end();
++        if (vap_id >= 0) {
+             const auto source_vap = m_radio_info.available_vaps.find(vap_id);
+             if (source_vap != m_radio_info.available_vaps.end() && source_vap->second.backhaul) {
+                 selected_vap = source_vap;
 diff --git a/controller/src/beerocks/master/tasks/agent_monitoring_task.cpp b/controller/src/beerocks/master/tasks/agent_monitoring_task.cpp
-index 44d7cad3b..8e6ce9b24 100644
+index 63b7fdda7..71afb0de1 100644
 --- a/controller/src/beerocks/master/tasks/agent_monitoring_task.cpp
 +++ b/controller/src/beerocks/master/tasks/agent_monitoring_task.cpp
-@@ -895,6 +895,14 @@ bool agent_monitoring_task::add_traffic_separation_policy_tlv(db &database,
-         return false;
-     }
- 
-+    // If custom TS was turned off, drop any stale per-SSID VID mappings left over in the DB from
-+    // a previous enabled period (e.g. auto-derived custom config below, or a UCC-injected TS
-+    // policy) so the Agent receives an explicit disable signal below rather than a stale policy.
-+    if (!is_custom_ts_enabled && !traffic_separation_configs.empty()) {
-+        database.clear_traffic_separation_configurations(al_mac);
-+        traffic_separation_configs.clear();
-+    }
-+
-     // if traffic_separation_configs is empty -> check custom configuration
-     if (traffic_separation_configs.empty() && is_custom_ts_enabled) {
-         int private_vid = bpl::DEFAULT_PRIVATE_VLAN_ID;
-@@ -934,31 +942,35 @@ bool agent_monitoring_task::add_traffic_separation_policy_tlv(db &database,
-         }
-     }
- 
--    // Make TrafficSeparationPolicy TLV
--    if (!traffic_separation_configs.empty()) {
--        auto tlv_traffic_policy = cmdu_tx.addClass<wfa_map::tlvProfile2TrafficSeparationPolicy>();
--        if (!tlv_traffic_policy) {
--            LOG(ERROR) << "Failed adding tlvProfile2TrafficSeparationPolicy";
-+    // Make TrafficSeparationPolicy TLV.
-+    // Per EasyMesh spec section 19.1.3, an Agent treats a TLV-absent Policy Config Request the
-+    // same as one with the Number of SSIDs field set to zero ("not configured"). This Controller
-+    // sends only one Policy Config Request per invocation of this function, so the TLV must
-+    // always be included -- with zero SSIDs when TS is disabled/unconfigured -- to give the
-+    // Agent an unambiguous, explicit signal to disable traffic separation and tear down any
-+    // previously applied VLAN interfaces.
-+    auto tlv_traffic_policy = cmdu_tx.addClass<wfa_map::tlvProfile2TrafficSeparationPolicy>();
-+    if (!tlv_traffic_policy) {
-+        LOG(ERROR) << "Failed adding tlvProfile2TrafficSeparationPolicy";
-+        return false;
-+    }
-+    for (auto &config : traffic_separation_configs) {
-+        auto ssid_vlan_id_entry = tlv_traffic_policy->create_ssids_vlan_id_list();
-+        if (!ssid_vlan_id_entry) {
-+            LOG(ERROR) << "Failed creating ssid_vlan_id entry";
-             return false;
-         }
--        for (auto &config : traffic_separation_configs) {
--            auto ssid_vlan_id_entry = tlv_traffic_policy->create_ssids_vlan_id_list();
--            if (!ssid_vlan_id_entry) {
--                LOG(ERROR) << "Failed creating ssid_vlan_id entry";
--                return false;
--            }
--            if (!ssid_vlan_id_entry->set_ssid_name(config.ssid)) {
--                LOG(ERROR) << "Failed setting ssid";
--                return false;
--            }
--            ssid_vlan_id_entry->vlan_id() = config.vlan_id;
--            if (!tlv_traffic_policy->add_ssids_vlan_id_list(ssid_vlan_id_entry)) {
--                LOG(ERROR) << "Failed adding ssid_vlan_entry";
--                return false;
--            }
--
--            database.dm_set_device_ssid_to_vid_map(*agent, config);
-+        if (!ssid_vlan_id_entry->set_ssid_name(config.ssid)) {
-+            LOG(ERROR) << "Failed setting ssid";
-+            return false;
-         }
-+        ssid_vlan_id_entry->vlan_id() = config.vlan_id;
-+        if (!tlv_traffic_policy->add_ssids_vlan_id_list(ssid_vlan_id_entry)) {
-+            LOG(ERROR) << "Failed adding ssid_vlan_entry";
+@@ -724,14 +724,19 @@ bool agent_monitoring_task::send_multi_ap_policy_config_request(const sMacAddr &
+     const auto &traffic_separation_configs =
+         ts_override_reset_pending ? std::list<wireless_utils::sTrafficSeparationSsid>{}
+                                   : database.get_traffic_separation_configuration(dst_mac);
++    // Per EasyMesh 19.1.3 a Policy Config Request without the TrafficSeparationPolicy TLV is
++    // equivalent to zero SSIDs. Always include the TLV (with zero SSIDs when TS is disabled or
++    // unconfigured) so the Agent gets an explicit signal to tear down stale VLAN interfaces.
++    if (ts_override_reset_pending || num_bsss) {
++        if (!add_traffic_separation_policy_tlv(cmdu_tx, traffic_separation_configs)) {
 +            return false;
 +        }
-+
-+        database.dm_set_device_ssid_to_vid_map(*agent, config);
-     }
-     return true;
- }
--- 
-2.34.1
-
++    }
+     if (ts_override_reset_pending ||
+         (num_bsss && (!traffic_separation_configs.empty() || ts_override_enabled))) {
+         const auto default_8021q_config = ts_override_reset_pending
+                                               ? wireless_utils::s8021QSettings{}
+                                               : database.get_default_8021q_setting(dst_mac);
+-        if (!add_traffic_separation_policy_tlv(cmdu_tx, traffic_separation_configs)) {
+-            return false;
+-        }
+         if (!add_default_8021q_settings_tlv(database, cmdu_tx, dst_mac, default_8021q_config)) {
+             return false;
+         }

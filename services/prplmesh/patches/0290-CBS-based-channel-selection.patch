@@ -1,127 +1,11 @@
-From b979b2d617b84eea2bb927653898ecf48f64bcaf Mon Sep 17 00:00:00 2001
-From: Manoj Sekar <sekar@qti.qualcomm.com>
-Date: Sat, 25 Jul 2026 19:38:55 +0530
-Subject: [PATCH] [Channel Selection]: Add CBS based channel selection with
- preference-table cache
+From 8ec8f1cb367b6e795f3569a3ce1f025ab675a86e Mon Sep 17 00:00:00 2001
+From: Codex Patch Port <codex@example.invalid>
+Date: Thu, 19 Nov 2026 19:07:47 +0530
+Subject: [PATCH] Port 0290-CBS-based-channel-selection.patch
 
-Add CBS-rank-based channel selection: periodically trigger the QCA driver's Channel
-Busy Scan (CBS), parse the resulting "ACS show_report", cache it as a per-radio channel
-preference table, and on a Channel Selection Request pick the best (op-class, channel,
-bandwidth) from the controller-preferred set by driver rank and perform the channel
-switch. Everything is additive and gated behind a new, default-disabled config knob
-(cbs_based_chansel_enable); when it is off the existing channel-selection and ZWDFS flows
-are byte-for-byte unchanged.
-
-Config (default OFF, mutually exclusive with Active-ACS):
-- beerocks_agent.conf.in: add cbs_based_chansel_enable (0/1) and
-  cbs_trigger_periodic_interval (seconds, 0..86400; 0 = disabled).
-- beerocks_config_file.{h,cpp}: parse both keys into sConfigSlave.
-- agent_db.h (sDeviceConf): add cbs_based_chansel_enable (bool) and
-  cbs_trigger_periodic_interval (uint32).
-- beerocks_agent_main.cpp: populate/validate the knobs and enforce mutual exclusion --
-  if cbs_based_chansel_enable and active_acs_chansel_enable are both set, disable BOTH and
-  fall back to the original (controller + radio preference) logic, with an error logged.
-
-Periodic trigger transport (dedicated VS message, no flag round-trip through the HAL):
-The config knobs live in the backhaul/son_slave process (that is where beerocks_agent.conf
-is parsed into AgentDB), but the driver command must run in the separate ap_manager/HAL
-process whose AgentDB copy is NOT populated with those knobs. A HAL-side flag check would
-therefore always read false and never trigger. Instead the periodic decision is made where
-the config is valid (ChannelSelectionTask) and shipped down as a dedicated Vendor-Specific
-message, mirroring every other channel-selection action already in the codebase:
-- beerocks_message_action.yaml: add ACTION_BACKHAUL_HOSTAP_TRIGGER_CBS (91) and
-  ACTION_APMANAGER_HOSTAP_TRIGGER_CBS (92); bump the ENUM_END sentinels.
-- beerocks_message_backhaul.yaml / beerocks_message_apmanager.yaml + generated .h/.cpp:
-  add the two field-less classes cACTION_BACKHAUL_HOSTAP_TRIGGER_CBS and
-  cACTION_APMANAGER_HOSTAP_TRIGGER_CBS (radio identified via the beerocks action-header
-  radio_mac(), so no payload fields are needed).
-- ChannelSelectionTask::work(): the periodic timer (cbs_trigger_periodic_interval) now
-  sends cACTION_BACKHAUL_HOSTAP_TRIGGER_CBS per radio (gated on
-  enable_auto_chansel_handling && cbs_based_chansel_enable && !active_acs_chansel_enable
-  && interval>0).
-- son_slave_thread.cpp: forward ACTION_BACKHAUL_HOSTAP_TRIGGER_CBS to the owning radio's
-  ap_manager as ACTION_APMANAGER_HOSTAP_TRIGGER_CBS.
-- ap_manager.cpp: handle ACTION_APMANAGER_HOSTAP_TRIGGER_CBS by calling
-  ap_wlan_hal->trigger_cbs() unconditionally (the enable decision was already made on the
-  backhaul side). This backend-specific trigger is isolated behind ap_wlan_hal->trigger_cbs()
-  so a future pWHM/whm backend only needs to implement that one method; the timer, gating,
-  radio iteration and result-handling stay backend-agnostic.
-
-bwl HAL:
-- base_wlan_hal_types.h: add sAcsChannelRank { channel, center_chan, rank } to carry one
-  parsed ACS-report row out of the HAL; add hal_conf_t.cbs_based_chansel_enable (informational).
-- ap_wlan_hal.h / ap_wlan_hal_nl80211.{h,cpp}:
-  - read_acs_ranks(): send "ACS show_report" on the base radio hostapd control socket
-    (dedicated 32 KB reply buffer, since a 6GHz report overflows the shared 4096-byte
-    wpa_ctrl buffer) and parse the report table into sAcsChannelRank entries (isolated
-    parser: skips header/divider, stops at summary lines, extracts channel/center/rank
-    per row). Parsed rows are logged for verification.
-  - trigger_cbs(): send "CBS enable 1" on the base radio socket to run a one-shot CBS.
-  - read_acs_report(): now calls read_acs_ranks() and merges the ranks into
-    m_radio_info.channels_list[channel].bw_info_list[bw] (best/min positive rank kept),
-    resolving the specific 6GHz 320MHz variant (320-1/320-2) from the reported center
-    channel so the fronthaul-written slot matches the backhaul-read slot; the ranks then
-    reach the backhaul via the existing CHANNELS_LIST_RESPONSE (sSupportedBandwidth.rank)
-    with no new payload TLV.
-  - refresh_radio_info(): seed the per-(channel,bw) baseline rank to 0 (was 1) so an
-    unranked channel is not mistaken for "rank 1 = best"; non-CBS flows are unaffected
-    (all channels share the same baseline).
-  - Map "CBS-COMPLETED" and "DYNAMIC-ACS-EVENT-COMPLETED" driver events to the existing
-    ACS_Completed event so the report is read on completion.
-- base_wlan_hal_nl80211.{h,cpp}: add wpa_ctrl_send_msg_bufsize() (caller-sized temporary
-  reply buffer) used by read_acs_ranks().
-
-ap_manager on ACS/CBS completion:
-- hal_event_handler() ACS_Completed/CSA_Finished: run refresh_radio_info() BEFORE
-  read_acs_report() (refresh rebuilds channels_list and re-seeds ranks to the baseline, so
-  it must run first or it would wipe the parsed ranks). On ACS_Completed, proactively build
-  and push a CHANNELS_LIST_RESPONSE carrying the fresh ranks so the backhaul CBS cache is
-  refreshed immediately on completion (a CHANNEL_SELECTION_REQUEST arriving right after CBS
-  no longer races a stale rank-0 cache).
-
-AgentDB (agent_db.h, per-radio cache):
-- sRadio: add sPreferenceEntry { channel, operating_class, bandwidth, rank, preference,
-  reason } and sPreferenceTable { by_opclass_channel, valid, last_cbs_complete,
-  cbs_measurement_bw }, plus a per-radio cbs_preference_table.
-
-ChannelSelectionTask (channel_selection_task.{h,cpp}):
-- rank_to_preference(): rank<0 -> 0 (non-operable); rank==0 -> 1 (operable baseline);
-  rank>=1 -> clamp(16 - rank, 1, 15).
-- sChannelBwRank { channel, bandwidth, rank } and refresh_preference_table(radio_mac,
-  entries): builds cbs_preference_table directly from the already-known (channel, bandwidth,
-  rank) tuples (derives op-class via get_operating_class_by_channel; skips invalid combos
-  quietly), also updates sChannelInfo.supported_bw_list[bw].rank, overlays non-operable
-  states (unsupported/AWGN/DFS-unavailable -> preference 0), sets the cache validity bit on
-  success, and keeps the previous (stale) cache on empty input. Logged one entry per line
-  (a single multi-line log is truncated by the syslog transport).
-- build_preferred_channel_set(): shared helper turning the controller Channel Preference
-  map into the set of preferred channel numbers (op-classes with empty channel lists expand
-  to all channels; preference==0 entries are excluded).
-- select_best_channel_from_cbs(radio_mac, controller_preferences, out): rank-first selection
-  over the CBS cache intersected with the controller-preferred set. Only entries that are
-  operable (preference>0) AND preferred are considered; the best (lowest positive) driver
-  rank wins, tie-broken by wider bandwidth; if no preferred channel carries a positive rank
-  it returns false so the caller falls back to the legacy cumulative-score selection. The
-  winner is resolved to a beacon/primary channel and then upgraded to the radio's operating
-  (widest supported) bandwidth. All candidates and the final selection are logged.
-- handle_channel_selection_request(): common pre-selection rules (Rule 1: single preferred
-  channel -> direct switch at current bw; Rule 2a: current channel already preferred -> no
-  switch; Rule 2b: current not preferred -> approach-specific selection). When CBS is enabled
-  (and Active-ACS is not), use select_best_channel_from_cbs() to populate the outgoing request
-  and still build the block-list (all - preferred) for DCS safety; the pending-outgoing loop
-  performs a real send_channel_switch_request() for the CBS case (it explicitly does NOT call
-  send_acs_list_to_platform(), which would run "acs invoke 0" and override the chosen channel).
-  Falls back to the legacy cumulative-score selection when CBS selection is unavailable.
-- handle_vs_channels_list_response(): when CBS is enabled, rebuild the rank list from the
-  refreshed channels_list and call refresh_preference_table() (self-gated no-op otherwise),
-  with a diagnostic counting how many (chan,bw) entries carry a real positive driver rank.
-
-No functional behavior change when cbs_based_chansel_enable is disabled (the default).
-
-Signed-off-by: Manoj Sekar <sekar@qti.qualcomm.com>
 ---
  agent/config/beerocks_agent.conf.in           |  10 +
- .../ap_manager/ap_manager.cpp                 |  56 +-
+ .../ap_manager/ap_manager.cpp                 |  49 +-
  agent/src/beerocks/slave/agent_db.h           |  27 +
  .../beerocks/slave/beerocks_agent_main.cpp    |  41 +
  agent/src/beerocks/slave/son_slave_thread.cpp |  23 +
@@ -131,18 +15,18 @@ Signed-off-by: Manoj Sekar <sekar@qti.qualcomm.com>
  .../bcl/source/beerocks_config_file.cpp       |   3 +
  common/beerocks/bwl/include/bwl/ap_wlan_hal.h |  24 +
  .../bwl/include/bwl/base_wlan_hal_types.h     |  15 +
- .../bwl/nl80211/ap_wlan_hal_nl80211.cpp       | 336 +++++++-
+ .../bwl/nl80211/ap_wlan_hal_nl80211.cpp       | 342 +++++++-
  .../bwl/nl80211/ap_wlan_hal_nl80211.h         |   2 +
  .../bwl/nl80211/base_wlan_hal_nl80211.cpp     |  41 +
  .../bwl/nl80211/base_wlan_hal_nl80211.h       |  18 +
  common/beerocks/bwl/whm/ap_wlan_hal_whm.h     |  11 +
- .../tlvf/beerocks_message_action.yaml         |   6 +-
+ .../tlvf/beerocks_message_action.yaml         |   2 +-
  .../tlvf/beerocks_message_apmanager.yaml      |   6 +
  .../tlvf/beerocks_message_backhaul.yaml       |   7 +-
- 19 files changed, 1425 insertions(+), 11 deletions(-)
+ 19 files changed, 1421 insertions(+), 10 deletions(-)
 
 diff --git a/agent/config/beerocks_agent.conf.in b/agent/config/beerocks_agent.conf.in
-index 9254dfe..fd75f7c 100644
+index a5b40b8d6..8362bc327 100644
 --- a/agent/config/beerocks_agent.conf.in
 +++ b/agent/config/beerocks_agent.conf.in
 @@ -24,6 +24,16 @@ enable_auto_chansel_handling=0 # 0 - disabled
@@ -163,26 +47,10 @@ index 9254dfe..fd75f7c 100644
  
  # This variable is a workaround that turn on the profile_x_disallow flag when configuring the
 diff --git a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
-index 0fa4b53..d34ca9f 100644
+index 713fd0ee3..dce954da7 100644
 --- a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
 +++ b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
-@@ -411,8 +411,15 @@ bool ApManager::create_ap_wlan_hal()
-     // + acs invoke 0) instead of the stubbed no-op.
-     hal_conf.active_acs_chansel_enable =
-         beerocks::AgentDB::get()->device_conf.active_acs_chansel_enable;
-+    // CBS-based channel selection: propagate the AgentDB flag into the bwl HAL so the ap_manager
-+    // can decide to trigger a one-shot driver CBS ("CBS enable 1" via trigger_cbs()) on periodic
-+    // channels-list requests. (The ap_manager runs in a separate process whose AgentDB copy is
-+    // not fully populated, so the decision flag must travel through hal_conf.)
-+    hal_conf.cbs_based_chansel_enable =
-+        beerocks::AgentDB::get()->device_conf.cbs_based_chansel_enable;
-     LOG(DEBUG) << "[ACTIVE_ACS] create_ap_wlan_hal: iface=" << m_iface
-                << " active_acs_chansel_enable=" << hal_conf.active_acs_chansel_enable
-+               << " cbs_based_chansel_enable=" << hal_conf.cbs_based_chansel_enable
-                << " ap_acs_enabled=" << hal_conf.ap_acs_enabled;
- 
- #ifdef USE_PRPLMESH_NLHAL
-@@ -1951,6 +1958,24 @@ void ApManager::handle_cmdu(ieee1905_1::CmduMessageRx &cmdu_rx)
+@@ -1939,6 +1939,24 @@ void ApManager::handle_cmdu(ieee1905_1::CmduMessageRx &cmdu_rx)
          }
          break;
      }
@@ -207,7 +75,7 @@ index 0fa4b53..d34ca9f 100644
      case beerocks_message::ACTION_APMANAGER_CHANNELS_LIST_REQUEST: {
  
          // Read supported_channels (From Netlink HW Features)
-@@ -3182,8 +3207,14 @@ bool ApManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t event_ptr)
+@@ -3211,8 +3229,14 @@ bool ApManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t event_ptr)
      case Event::ACS_Completed:
      case Event::CSA_Finished: {
  
@@ -223,7 +91,7 @@ index 0fa4b53..d34ca9f 100644
  
          LOG(INFO) << ((event == Event::ACS_Completed) ? "ACS_Completed" : "CSA_Finished:")
                    << " channel = " << int(ap_wlan_hal->get_radio_info().channel)
-@@ -3196,6 +3227,29 @@ bool ApManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t event_ptr)
+@@ -3225,6 +3249,29 @@ bool ApManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t event_ptr)
                    << int(ap_wlan_hal->get_radio_info().last_csa_sw_reason);
  
          if (event == Event::ACS_Completed) {
@@ -254,10 +122,10 @@ index 0fa4b53..d34ca9f 100644
                  beerocks_message::cACTION_APMANAGER_HOSTAP_ACS_NOTIFICATION>(cmdu_tx);
              if (notification == nullptr) {
 diff --git a/agent/src/beerocks/slave/agent_db.h b/agent/src/beerocks/slave/agent_db.h
-index 5c40ea5..5eaad28 100644
+index 35676e9da..2f776a974 100644
 --- a/agent/src/beerocks/slave/agent_db.h
 +++ b/agent/src/beerocks/slave/agent_db.h
-@@ -193,6 +193,12 @@ public:
+@@ -204,6 +204,12 @@ public:
          // nl80211 start_platform_acs() drives the driver ACS: acs clear_block_chan_list +
          // acs set_block_chan_list <block> + acs invoke 0.
          bool active_acs_chansel_enable              = false;
@@ -270,7 +138,7 @@ index 5c40ea5..5eaad28 100644
          bool enable_smd                             = false;
          int8_t num_of_bands = 0;
          uint8_t beacon_11k_default_measurement_mode = 2; ///< Beacon measurement mode for regular (fronthaul) STAs. Default: TABLE (2).
-@@ -411,6 +417,27 @@ public:
+@@ -428,6 +434,27 @@ public:
  
          // Key: Channel
          std::unordered_map<uint8_t, sChannelInfo> channels_list;
@@ -299,10 +167,10 @@ index 5c40ea5..5eaad28 100644
  
          /**
 diff --git a/agent/src/beerocks/slave/beerocks_agent_main.cpp b/agent/src/beerocks/slave/beerocks_agent_main.cpp
-index b4723af..90cb3e6 100644
+index 600152cbe..f9cc9c5c0 100644
 --- a/agent/src/beerocks/slave/beerocks_agent_main.cpp
 +++ b/agent/src/beerocks/slave/beerocks_agent_main.cpp
-@@ -616,6 +616,47 @@ static int run_beerocks_slave(beerocks::config_file::sConfigSlave &beerocks_slav
+@@ -649,6 +649,47 @@ static int run_beerocks_slave(beerocks::config_file::sConfigSlave &beerocks_slav
                     << " active_acs_chansel_enable=" << db->device_conf.active_acs_chansel_enable
                     << " (raw active_acs_chansel_enable='"
                     << beerocks_slave_conf.active_acs_chansel_enable << "')";
@@ -351,10 +219,10 @@ index b4723af..90cb3e6 100644
  
          // Register SMD TLVs based on configuration (agent role)
 diff --git a/agent/src/beerocks/slave/son_slave_thread.cpp b/agent/src/beerocks/slave/son_slave_thread.cpp
-index 1a68df9..5424a6b 100644
+index e5ddcba5d..541d7fe64 100644
 --- a/agent/src/beerocks/slave/son_slave_thread.cpp
 +++ b/agent/src/beerocks/slave/son_slave_thread.cpp
-@@ -2096,6 +2096,29 @@ bool slave_thread::handle_cmdu_backhaul_manager_message(
+@@ -2332,6 +2332,29 @@ bool slave_thread::handle_cmdu_backhaul_manager_message(
          send_cmdu(radio_manager.ap_manager_fd, cmdu_tx);
          break;
      }
@@ -385,7 +253,7 @@ index 1a68df9..5424a6b 100644
          auto &radio_mac = beerocks_header->actionhdr()->radio_mac();
          auto db         = AgentDB::get();
 diff --git a/agent/src/beerocks/slave/tasks/channel_selection_task.cpp b/agent/src/beerocks/slave/tasks/channel_selection_task.cpp
-index 9058762..1e6d41d 100644
+index 8f7c92ba5..c74e585a9 100644
 --- a/agent/src/beerocks/slave/tasks/channel_selection_task.cpp
 +++ b/agent/src/beerocks/slave/tasks/channel_selection_task.cpp
 @@ -154,6 +154,511 @@ get_cumulative_preference(const AgentDB::sRadio *radio,
@@ -959,7 +827,7 @@ index 9058762..1e6d41d 100644
  }
  
  void ChannelSelectionTask::handle_event(uint8_t event_enum_value, const void *event_obj)
-@@ -391,7 +948,126 @@ void ChannelSelectionTask::handle_channel_selection_request(ieee1905_1::CmduMess
+@@ -427,7 +984,126 @@ void ChannelSelectionTask::handle_channel_selection_request(ieee1905_1::CmduMess
                  DECLINE_VIOLATES_MOST_RECENTLY_REPORTED_PREFERENCES;
              continue;
          }
@@ -1086,7 +954,7 @@ index 9058762..1e6d41d 100644
              if (!build_acs_list(radio_mac, radio_request)) {
                  LOG(ERROR) << "Failed to prepare ACS list";
                  continue;
-@@ -541,6 +1217,24 @@ void ChannelSelectionTask::handle_channel_selection_request(ieee1905_1::CmduMess
+@@ -570,6 +1246,24 @@ void ChannelSelectionTask::handle_channel_selection_request(ieee1905_1::CmduMess
                      request.chan_sel_state            = eRadioChanSwitchState::ACS_SENT;
                      m_pending_selection.last_chan_sel = std::chrono::steady_clock::now();
                  }
@@ -1111,7 +979,7 @@ index 9058762..1e6d41d 100644
              } else {
                  LOG(DEBUG) << "[ACTIVE_ACS] active_acs_chansel_enable=0 -> keeping existing behaviour"
                                " (platform ACS not driven) for radio "
-@@ -1066,6 +1760,42 @@ void ChannelSelectionTask::handle_vs_channels_list_response(
+@@ -1123,6 +1817,42 @@ void ChannelSelectionTask::handle_vs_channels_list_response(
      const auto &sender_iface_name = radio->front.iface_name;
      LOG(TRACE) << "received ACTION_APMANAGER_CHANNELS_LIST_RESPONSE from " << sender_iface_name;
  
@@ -1155,10 +1023,10 @@ index 9058762..1e6d41d 100644
      if (m_zwdfs_state == eZwdfsState::WAIT_FOR_CHANNELS_LIST) {
          ZWDFS_FSM_MOVE_STATE(eZwdfsState::CHOOSE_NEXT_BEST_CHANNEL);
 diff --git a/agent/src/beerocks/slave/tasks/channel_selection_task.h b/agent/src/beerocks/slave/tasks/channel_selection_task.h
-index 0f6a3c9..9fa7cc3 100644
+index 3b96f063a..7542a9cb2 100644
 --- a/agent/src/beerocks/slave/tasks/channel_selection_task.h
 +++ b/agent/src/beerocks/slave/tasks/channel_selection_task.h
-@@ -200,6 +200,78 @@ private:
+@@ -229,6 +229,78 @@ private:
      bool send_channel_switch_request(const sMacAddr &radio_mac,
                                       const sIncomingChannelSelectionRequest &request);
  
@@ -1237,7 +1105,7 @@ index 0f6a3c9..9fa7cc3 100644
      /* ZWDFS */
      static constexpr int8_t ZWDFS_FLOW_MAX_RETRIES                 = 5;
      static constexpr int16_t ZWDFS_FLOW_DELAY_BETWEEN_RETRIES_MSEC = 1000;
-@@ -265,6 +337,8 @@ private:
+@@ -294,6 +366,8 @@ private:
       */
      void abort_zwdfs_flow(bool external_channel_switch = true);
  
@@ -1247,7 +1115,7 @@ index 0f6a3c9..9fa7cc3 100644
      std::string m_zwdfs_primary_radio_iface;
      std::chrono::steady_clock::time_point m_zwdfs_fsm_timeout;
 diff --git a/common/beerocks/bcl/include/bcl/beerocks_config_file.h b/common/beerocks/bcl/include/bcl/beerocks_config_file.h
-index 5ab7446..abe1383 100644
+index 5ab7446fd..abe13839c 100644
 --- a/common/beerocks/bcl/include/bcl/beerocks_config_file.h
 +++ b/common/beerocks/bcl/include/bcl/beerocks_config_file.h
 @@ -122,6 +122,12 @@ public:
@@ -1264,7 +1132,7 @@ index 5ab7446..abe1383 100644
          std::string clients_unicast_measurements;
          std::string send_btm_to_non_11v_sta;
 diff --git a/common/beerocks/bcl/source/beerocks_config_file.cpp b/common/beerocks/bcl/source/beerocks_config_file.cpp
-index 21b7dcb..1b6fa5d 100644
+index 21b7dcb1d..1b6fa5dd9 100644
 --- a/common/beerocks/bcl/source/beerocks_config_file.cpp
 +++ b/common/beerocks/bcl/source/beerocks_config_file.cpp
 @@ -184,6 +184,9 @@ bool config_file::read_slave_config_file(const std::string &config_file_path, sC
@@ -1278,10 +1146,10 @@ index 21b7dcb..1b6fa5d 100644
              std::make_tuple("clients_unicast_measurements=", &conf.clients_unicast_measurements, 0),
              std::make_tuple("send_btm_to_non_11v_sta=", &conf.send_btm_to_non_11v_sta, 0),
 diff --git a/common/beerocks/bwl/include/bwl/ap_wlan_hal.h b/common/beerocks/bwl/include/bwl/ap_wlan_hal.h
-index e7d096d..d1fa7b5 100644
+index d8e874166..2763af8bb 100644
 --- a/common/beerocks/bwl/include/bwl/ap_wlan_hal.h
 +++ b/common/beerocks/bwl/include/bwl/ap_wlan_hal.h
-@@ -445,6 +445,30 @@ public:
+@@ -473,6 +473,30 @@ public:
       */
      virtual bool read_acs_report() = 0;
  
@@ -1313,7 +1181,7 @@ index e7d096d..d1fa7b5 100644
       * @brief Set Transmit Power Limit 
       *
 diff --git a/common/beerocks/bwl/include/bwl/base_wlan_hal_types.h b/common/beerocks/bwl/include/bwl/base_wlan_hal_types.h
-index b7597fc..3a88e3e 100644
+index 4ba8f9468..ca386f270 100644
 --- a/common/beerocks/bwl/include/bwl/base_wlan_hal_types.h
 +++ b/common/beerocks/bwl/include/bwl/base_wlan_hal_types.h
 @@ -191,6 +191,14 @@ struct sChannelInfo {
@@ -1331,7 +1199,7 @@ index b7597fc..3a88e3e 100644
  struct RadioInfo {
      std::string iface_name;
      IfaceType iface_type               = IfaceType::Unsupported;
-@@ -272,6 +280,13 @@ struct hal_conf_t {
+@@ -276,6 +284,13 @@ struct hal_conf_t {
      // When true, nl80211 start_platform_acs() drives the driver ACS:
      //   acs clear_block_chan_list + acs set_block_chan_list <block> + acs invoke 0.
      bool active_acs_chansel_enable = false;
@@ -1346,10 +1214,10 @@ index b7597fc..3a88e3e 100644
      std::set<std::string> monitored_BSSs;
      bool is_repeater         = false;
 diff --git a/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp b/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
-index 6704dc6..65ec8b6 100644
+index 5a9f65f71..d594d6612 100644
 --- a/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
 +++ b/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
-@@ -104,7 +104,7 @@ static ap_wlan_hal::Event nl80211_to_bwl_event(const std::string &opcode)
+@@ -107,7 +107,7 @@ static ap_wlan_hal::Event nl80211_to_bwl_event(const std::string &opcode)
          return ap_wlan_hal::Event::Interface_Disabled;
      } else if (opcode == "ACS-STARTED") {
          return ap_wlan_hal::Event::ACS_Started;
@@ -1358,7 +1226,7 @@ index 6704dc6..65ec8b6 100644
          return ap_wlan_hal::Event::ACS_Completed;
      } else if (opcode == "ACS-FAILED") {
          return ap_wlan_hal::Event::ACS_Failed;
-@@ -2228,8 +2228,13 @@ bool ap_wlan_hal_nl80211::refresh_radio_info()
+@@ -2229,8 +2229,13 @@ bool ap_wlan_hal_nl80211::refresh_radio_info()
                                           : beerocks::eDfsState::DFS_STATE_MAX;
  
              for (auto bw : supported_channel_info.supported_bandwidths) {
@@ -1374,7 +1242,9 @@ index 6704dc6..65ec8b6 100644
              }
          }
      } else {
-@@ -4231,10 +4236,333 @@ bool ap_wlan_hal_nl80211::read_acs_report()
+@@ -5260,12 +5265,335 @@ bool ap_wlan_hal_nl80211::restricted_channels_get(char *channel_list)
+ 
+ bool ap_wlan_hal_nl80211::read_acs_report()
  {
 +    // GATING: CBS is the only consumer of "ACS show_report". When disabled (default), keep the
 +    // original pre-CBS no-op so NOTHING runs here (not even the TRACE below) with all knobs off.
@@ -1713,7 +1583,7 @@ index 6704dc6..65ec8b6 100644
  }
  
 diff --git a/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.h b/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.h
-index 130b30c..951bab9 100644
+index 816a764c6..7e1751198 100644
 --- a/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.h
 +++ b/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.h
 @@ -83,6 +83,8 @@ public:
@@ -1726,7 +1596,7 @@ index 130b30c..951bab9 100644
  
      /**
 diff --git a/common/beerocks/bwl/nl80211/base_wlan_hal_nl80211.cpp b/common/beerocks/bwl/nl80211/base_wlan_hal_nl80211.cpp
-index 81692b1..e842e71 100644
+index 9d3201d7f..a1e284289 100644
 --- a/common/beerocks/bwl/nl80211/base_wlan_hal_nl80211.cpp
 +++ b/common/beerocks/bwl/nl80211/base_wlan_hal_nl80211.cpp
 @@ -709,6 +709,47 @@ bool base_wlan_hal_nl80211::wpa_ctrl_send_msg(const std::string &cmd, char **rep
@@ -1778,7 +1648,7 @@ index 81692b1..e842e71 100644
  {
      LOG(ERROR) << __func__ << "not implemented";
 diff --git a/common/beerocks/bwl/nl80211/base_wlan_hal_nl80211.h b/common/beerocks/bwl/nl80211/base_wlan_hal_nl80211.h
-index 614e809..11799c4 100644
+index 614e809ea..11799c460 100644
 --- a/common/beerocks/bwl/nl80211/base_wlan_hal_nl80211.h
 +++ b/common/beerocks/bwl/nl80211/base_wlan_hal_nl80211.h
 @@ -108,6 +108,24 @@ protected:
@@ -1807,10 +1677,10 @@ index 614e809..11799c4 100644
  
      /**
 diff --git a/common/beerocks/bwl/whm/ap_wlan_hal_whm.h b/common/beerocks/bwl/whm/ap_wlan_hal_whm.h
-index 168911a..5fa66ab 100644
+index 05e63dda4..15c24bd5e 100644
 --- a/common/beerocks/bwl/whm/ap_wlan_hal_whm.h
 +++ b/common/beerocks/bwl/whm/ap_wlan_hal_whm.h
-@@ -116,6 +116,17 @@ public:
+@@ -120,6 +120,17 @@ public:
       * @return true on success, fasle on failure
       */
      virtual bool read_acs_report() override;
@@ -1829,35 +1699,23 @@ index 168911a..5fa66ab 100644
  
      // Stub implementations for pure virtual functions from base classes
 diff --git a/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_action.yaml b/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_action.yaml
-index 58c9e09..fd74655 100755
+index 20d4e6622..580f5c90c 100755
 --- a/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_action.yaml
 +++ b/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_action.yaml
-@@ -160,8 +160,9 @@ eActionOp_BACKHAUL:
-   ACTION_BACKHAUL_FH_VAPS_STATE_NOTIFICATION: 88
-   ACTION_BACKHAUL_SUPPLICANT_RESTART: 89
-   ACTION_BACKHAUL_HOSTAP_AWGN_DETECTED_NOTIFICATION: 90
-+  ACTION_BACKHAUL_HOSTAP_TRIGGER_CBS: 91
+@@ -160,7 +160,7 @@ eActionOp_BACKHAUL:
+   ACTION_BACKHAUL_WIRED_CONTROLLER_DETECTED: 88
+   ACTION_BACKHAUL_HOSTAP_DFS_CHANNEL_AVAILABLE_NOTIFICATION: 89
  
 -  ACTION_BACKHAUL_ENUM_END: 91
 +  ACTION_BACKHAUL_ENUM_END: 92
  
  ####################################################
  ####################################################
-@@ -293,7 +294,8 @@ eActionOp_APMANAGER:
-   ACTION_APMANAGER_HOSTAP_AWGN_SIMULATE_RESPONSE: 90
-   ACTION_APMANAGER_SET_AP_METRICS_POLICY_REQUEST: 91
-   ACTION_APMANAGER_UPDATE_RSN_OVERRIDE_REQUEST: 92
--  ACTION_APMANAGER_ENUM_END: 93
-+  ACTION_APMANAGER_HOSTAP_TRIGGER_CBS: 93
-+  ACTION_APMANAGER_ENUM_END: 94
- 
- ####################################################
- ####################################################
 diff --git a/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_apmanager.yaml b/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_apmanager.yaml
-index ded3e42..e48c228 100755
+index a302f4956..98ec4bf4d 100755
 --- a/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_apmanager.yaml
 +++ b/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_apmanager.yaml
-@@ -458,3 +458,9 @@ cACTION_APMANAGER_HOSTAP_AWGN_SIMULATE_REQUEST:
+@@ -488,3 +488,9 @@ cACTION_APMANAGER_HOSTAP_AWGN_SIMULATE_REQUEST:
  cACTION_APMANAGER_HOSTAP_AWGN_SIMULATE_RESPONSE:
    _type: class
    success: uint8_t  # 1=success, 0=failure
@@ -1868,10 +1726,10 @@ index ded3e42..e48c228 100755
 +cACTION_APMANAGER_HOSTAP_TRIGGER_CBS:
 +  _type: class
 diff --git a/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_backhaul.yaml b/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_backhaul.yaml
-index 63116d4..bfc16e8 100755
+index 32ba8d46e..130e8099c 100755
 --- a/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_backhaul.yaml
 +++ b/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_backhaul.yaml
-@@ -88,6 +88,12 @@ cACTION_BACKHAUL_ZWDFS_RADIO_DETECTED:
+@@ -89,6 +89,12 @@ cACTION_BACKHAUL_ZWDFS_RADIO_DETECTED:
  cACTION_BACKHAUL_CHANNELS_LIST_REQUEST:
    _type: class
  
@@ -1884,10 +1742,8 @@ index 63116d4..bfc16e8 100755
  cACTION_BACKHAUL_CHANNELS_LIST_RESPONSE:
    _type: class
  
-@@ -259,4 +265,3 @@ cACTION_BACKHAUL_FH_VAPS_STATE_NOTIFICATION:
+@@ -271,4 +277,3 @@ cACTION_BACKHAUL_FH_VAPS_STATE_NOTIFICATION:
  
  cACTION_BACKHAUL_SUPPLICANT_RESTART:
    _type: class
 -
--- 
-2.34.1

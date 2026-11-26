@@ -1,7 +1,7 @@
-From ee63cf7c1891e8e1cfb9c621632797775fbff046 Mon Sep 17 00:00:00 2001
+From da20ce18ecfe533053d959f76b6e85c701ba8ba5 Mon Sep 17 00:00:00 2001
 From: Sureshkumar <suresure@qti.qualcomm.com>
 Date: Mon, 22 Jun 2026 22:32:35 +0530
-Subject: [PATCH] [prplmesh] fix beacon metrics query and improve debug logging
+Subject: [PATCH] fix beacon metrics query and improve debug logging
 
 1.Remove excessive noise logging that was flooding syslog during survey polling
   when noise data is unavailable.
@@ -30,52 +30,24 @@ Subject: [PATCH] [prplmesh] fix beacon metrics query and improve debug logging
 
 Signed-off-by: Sureshkumar <suresure@qti.qualcomm.com>
 ---
- agent/src/beerocks/slave/son_slave_thread.cpp |  36 +++-
+ agent/src/beerocks/slave/son_slave_thread.cpp |   7 +-
  .../bwl/shared/nl80211_client_impl.cpp        |   1 -
  controller/nbapi/odl/device.odl.in            |  10 ++
- controller/nbapi/on_action.cpp                |  71 +++++---
+ controller/nbapi/on_action.cpp                |  55 +++---
  controller/src/beerocks/master/controller.cpp | 161 ++++++++++++++++--
  controller/src/beerocks/master/controller.h   |   3 +-
  controller/src/beerocks/master/db/db.cpp      |  57 +++++--
  controller/src/beerocks/master/db/db.h        |   8 +-
  .../master/tasks/link_metrics_task.cpp        |   3 +-
  .../beerocks/master/tasks/topology_task.cpp   |  11 +-
- 10 files changed, 298 insertions(+), 63 deletions(-)
+ 10 files changed, 256 insertions(+), 60 deletions(-)
 
 diff --git a/agent/src/beerocks/slave/son_slave_thread.cpp b/agent/src/beerocks/slave/son_slave_thread.cpp
-index 17b16b7a0..2475c9fa3 100644
+index bbc4ee3ba..bf95aea7c 100644
 --- a/agent/src/beerocks/slave/son_slave_thread.cpp
 +++ b/agent/src/beerocks/slave/son_slave_thread.cpp
-@@ -4476,20 +4476,35 @@ bool slave_thread::handle_cmdu_monitor_message(const std::string &fronthaul_ifac
-         for (size_t count = 0; count < response_in->stations_list_length(); count++) {
-             beerocks_message::sUnassociatedStationStats &station_in =
-                 std::get<1>(response_in->stations_list(count));
-+
-+            // Always register the queried operating class so a response TLV is emitted
-+            // for it even when all its stations are filtered out (Multi-AP spec §10.3.2
-+            // and §17.2.26 require a response entry per queried operating class).
-             if (map_stations_per_operating_class.find(station_in.operating_class) ==
-                 map_stations_per_operating_class.end()) {
-                 map_stations_per_operating_class.insert(
-                     std::make_pair(station_in.operating_class, std::list<stations_stats>()));
-             }
+@@ -5455,12 +5455,7 @@ bool slave_thread::handle_cmdu_monitor_message(const std::string &fronthaul_ifac
  
-+            // Exclude stations whose measurement has not yet completed.
-+            // The driver zero-initialises signal_strength and time_stamp for
-+            // NonAssociatedDevices that have not been measured yet.  Including
-+            // them would produce an invalid RCPI (derived from 0) and a
-+            // uint32_t overflow in measurement_to_report_delta_msec
-+            // (now() - epoch(0001-01-01)).
-+            if (station_in.time_stamp == 0 || station_in.signal_strength == 0) {
-+                LOG(ERROR) << "Invalid measurement for station " << station_in.sta_mac
-+                           << " (signal_strength=" << station_in.signal_strength
-+                           << ", time_stamp=" << station_in.time_stamp << ")";
-+                continue;
-+            }
-+
-+            auto &stations_of_operating_class =
-+                map_stations_per_operating_class[station_in.operating_class];
-+
              stations_stats one_station_stats;
              one_station_stats.channel_number = station_in.channel;
 -            if (station_in.signal_strength == 0) {
@@ -88,34 +60,11 @@ index 17b16b7a0..2475c9fa3 100644
                  // WHM returns SignalStrength in dBm (e.g. -24).
                  // Convert RSSI (dBm) → RCPI using the standard formula: RCPI = 2*(RSSI+110).
                  // Then verify the round-trip by decoding RCPI back to RSSI.
-@@ -4522,8 +4537,7 @@ bool slave_thread::handle_cmdu_monitor_message(const std::string &fronthaul_ifac
-                        << " raw_signal_strength_dBm=" << station_in.signal_strength
-                        << " uplink_rcpi_dbm_enc=" << int(one_station_stats.uplink_rcpi_dbm_enc);
- 
--            map_stations_per_operating_class[station_in.operating_class].push_back(
--                one_station_stats);
-+            stations_of_operating_class.push_back(one_station_stats);
-         }
- 
-         //Now send a telemetries to the controller, each telemetry with only 1 operating_class
-@@ -4534,7 +4548,11 @@ bool slave_thread::handle_cmdu_monitor_message(const std::string &fronthaul_ifac
-                 return false;
-             }
-             response_out->operating_class_of_channel_list() = operating_class.first;
--            response_out->alloc_sta_list(operating_class.second.size());
-+            if (!response_out->alloc_sta_list(operating_class.second.size())) {
-+                LOG(ERROR) << "alloc_sta_list failed for operating_class="
-+                           << int(operating_class.first);
-+                return false;
-+            }
-             size_t count(0);
-             for (auto &station : operating_class.second) {
-                 auto &stats_out          = std::get<1>(response_out->sta_list(count++));
 diff --git a/common/beerocks/bwl/shared/nl80211_client_impl.cpp b/common/beerocks/bwl/shared/nl80211_client_impl.cpp
-index 63c72f87c..064e408ae 100644
+index c67e911d5..021dc9cb7 100644
 --- a/common/beerocks/bwl/shared/nl80211_client_impl.cpp
 +++ b/common/beerocks/bwl/shared/nl80211_client_impl.cpp
-@@ -1398,7 +1398,6 @@ bool nl80211_client_impl::get_survey_info(const std::string &interface_name,
+@@ -1405,7 +1405,6 @@ bool nl80211_client_impl::get_survey_info(const std::string &interface_name,
                  channel_survey_info.noise_dbm =
                      (int8_t)nla_get_u8(sinfo[NL80211_SURVEY_INFO_NOISE]);
              } else {
@@ -124,10 +73,10 @@ index 63c72f87c..064e408ae 100644
  
              if (sinfo[NL80211_SURVEY_INFO_CHANNEL_TIME]) {
 diff --git a/controller/nbapi/odl/device.odl.in b/controller/nbapi/odl/device.odl.in
-index 5130fac05..f6adca5cc 100644
+index ced2448b7..e0023f6e1 100644
 --- a/controller/nbapi/odl/device.odl.in
 +++ b/controller/nbapi/odl/device.odl.in
-@@ -144,6 +144,16 @@
+@@ -157,6 +157,16 @@
                  %read-only string BackhaulMACAddress = "";
                  %read-only string BackhaulDeviceID = "";
                  %read-only string MACAddress = "";
@@ -145,10 +94,10 @@ index 5130fac05..f6adca5cc 100644
                      %read-only uint64 BytesSent = 0;
                      %read-only uint64 BytesReceived = 0;
 diff --git a/controller/nbapi/on_action.cpp b/controller/nbapi/on_action.cpp
-index 802b60ea6..567222d0d 100644
+index 964f2a483..e9349447c 100644
 --- a/controller/nbapi/on_action.cpp
 +++ b/controller/nbapi/on_action.cpp
-@@ -1420,29 +1420,32 @@ amxd_status_t unassoc_sta_rcpi_query(amxd_object_t *object, amxd_function_t *fun
+@@ -1793,29 +1793,32 @@ amxd_status_t unassoc_sta_rcpi_query(amxd_object_t *object, amxd_function_t *fun
                  continue;
              }
  
@@ -199,40 +148,24 @@ index 802b60ea6..567222d0d 100644
                          continue;
                      }
                  }
-@@ -1971,8 +1974,38 @@ amxd_status_t send_beacon_metrics_query(amxd_object_t *object, amxd_function_t *
+@@ -2453,8 +2456,22 @@ amxd_status_t send_beacon_metrics_query(amxd_object_t *object, amxd_function_t *
      sMacAddr sta_mac   = tlvf::mac_from_string(sta_mac_str);
      sMacAddr bssid     = tlvf::mac_from_string(bssid_str);
  
-+    /* Parse optional ap_channel_reports parameter.
-+     * Expected format: list of htable objects, each with "op_class" and "channel" keys.
-+     * Example: [{"op_class":115,"channel":36},{"op_class":81,"channel":6}]
-+     * When provided, channel=255 is used in the TLV and the agent paces the 802.11k
-+     * BeaconRequests internally, returning a single BEACON_METRICS_RESPONSE with all
-+     * measurements — ensuring a single dialog_token so the controller does not clear
-+     * previous MeasurementReport instances when the second channel's response arrives. */
-+    std::vector<std::pair<uint8_t,uint8_t>> ap_channel_reports;
 +    {
 +        amxc_var_t *ap_ch_list = GET_ARG(args, "ap_channel_reports");
 +        if (ap_ch_list && amxc_var_type_of(ap_ch_list) == AMXC_VAR_ID_LIST) {
-+            amxc_var_t *entry = nullptr;
-+            amxc_llist_for_each(it, amxc_var_constcast(amxc_llist_t, ap_ch_list)) {
-+                entry = amxc_var_from_llist_it(it);
-+                if (!entry) continue;
-+                uint32_t oc  = amxc_var_dyncast(uint32_t, GET_ARG(entry, "op_class"));
-+                uint32_t ch  = amxc_var_dyncast(uint32_t, GET_ARG(entry, "channel"));
-+                if (oc > 255 || ch > 255) {
-+                    LOG(WARNING) << "SendBeaconMetricsQuery: ap_channel_reports entry out of range"
-+                                 << " op_class=" << oc << " channel=" << ch << " — skipping";
 +                    continue;
 +                }
-+                ap_channel_reports.emplace_back(static_cast<uint8_t>(oc),
-+                                                static_cast<uint8_t>(ch));
-+                LOG(DEBUG) << "SendBeaconMetricsQuery: ap_channel_reports entry"
-+                           << " op_class=" << oc << " channel=" << ch;
++                uint32_t oc = amxc_var_dyncast(uint32_t, GET_ARG(entry, "op_class"));
++                uint32_t ch = amxc_var_dyncast(uint32_t, GET_ARG(entry, "channel"));
++                if (oc > 255 || ch > 255) {
++                    LOG(WARNING) << "SendBeaconMetricsQuery: ap_channel_reports entry out of range"
++                    continue;
++                }
 +            }
 +        }
 +    }
-+
      if (!controller_ctx->send_beacon_metrics_query(agent_mac, sta_mac, operating_class, channel,
 -                                                   bssid, ssid)) {
 +                                                   bssid, ssid, ap_channel_reports)) {
@@ -240,10 +173,10 @@ index 802b60ea6..567222d0d 100644
          return amxd_status_unknown_error;
      }
 diff --git a/controller/src/beerocks/master/controller.cpp b/controller/src/beerocks/master/controller.cpp
-index b2a0132b4..0943182d6 100755
+index b705636db..b6add2810 100644
 --- a/controller/src/beerocks/master/controller.cpp
 +++ b/controller/src/beerocks/master/controller.cpp
-@@ -3221,8 +3221,6 @@ bool Controller::handle_cmdu_1905_beacon_response(const sMacAddr &src_mac,
+@@ -3410,8 +3410,6 @@ bool Controller::handle_cmdu_1905_beacon_response(const sMacAddr &src_mac,
      auto beacon_response_tlv = cmdu_rx.getClass<wfa_map::tlvBeaconMetricsResponse>();
      if (beacon_response_tlv) {
          auto sta_mac = beacon_response_tlv->associated_sta_mac();
@@ -252,7 +185,7 @@ index b2a0132b4..0943182d6 100755
  
          // Use the message ID as a proxy for the dialog token so that back-to-back
          // queries (each with a different mid) cause stale MeasurementReport instances
-@@ -3235,6 +3233,52 @@ bool Controller::handle_cmdu_1905_beacon_response(const sMacAddr &src_mac,
+@@ -3424,6 +3422,52 @@ bool Controller::handle_cmdu_1905_beacon_response(const sMacAddr &src_mac,
              dialog_token = 0xFF;
          }
  
@@ -305,7 +238,7 @@ index b2a0132b4..0943182d6 100755
          // Process each measurement report
          for (size_t i = 0; i < beacon_response_tlv->measurement_report_list_length(); i++) {
              auto report_tuple = beacon_response_tlv->measurement_report_list(i);
-@@ -3245,14 +3289,14 @@ bool Controller::handle_cmdu_1905_beacon_response(const sMacAddr &src_mac,
+@@ -3434,14 +3478,14 @@ bool Controller::handle_cmdu_1905_beacon_response(const sMacAddr &src_mac,
  
              auto &report = std::get<1>(report_tuple);
  
@@ -328,7 +261,7 @@ index b2a0132b4..0943182d6 100755
  
              // Store beacon measurement in the data model
              beerocks_message::sBeaconResponse11k beacon = {};
-@@ -3273,6 +3317,20 @@ bool Controller::handle_cmdu_1905_beacon_response(const sMacAddr &src_mac,
+@@ -3462,6 +3506,20 @@ bool Controller::handle_cmdu_1905_beacon_response(const sMacAddr &src_mac,
              // a new query and clear stale MeasurementReport instances.
              beacon.dialog_token      = dialog_token;
  
@@ -349,7 +282,7 @@ index b2a0132b4..0943182d6 100755
              if (!database.dm_add_sta_beacon_measurement(beacon)) {
                  LOG(ERROR) << "Failed to store beacon measurement in DM for STA " << sta_mac;
              }
-@@ -5427,7 +5485,8 @@ bool Controller::send_policy_config_request(const sMacAddr &agent_mac)
+@@ -5648,7 +5706,8 @@ bool Controller::send_policy_config_request(const sMacAddr &agent_mac)
  
  bool Controller::send_beacon_metrics_query(const sMacAddr &agent_mac, const sMacAddr &sta_mac,
                                             uint8_t operating_class, uint8_t channel,
@@ -359,7 +292,7 @@ index b2a0132b4..0943182d6 100755
  {
      LOG(DEBUG) << "NBAPI SendBeaconMetricsQuery for agent " << agent_mac << " sta " << sta_mac;
  
-@@ -5521,13 +5580,82 @@ bool Controller::send_beacon_metrics_query(const sMacAddr &agent_mac, const sMac
+@@ -5734,13 +5793,82 @@ bool Controller::send_beacon_metrics_query(const sMacAddr &agent_mac, const sMac
                     << " — sending query as-is";
      }
  
@@ -444,7 +377,7 @@ index b2a0132b4..0943182d6 100755
      auto beacon_metrics_query_tlv = cmdu_tx.addClass<wfa_map::tlvBeaconMetricsQuery>();
      if (!beacon_metrics_query_tlv) {
          LOG(ERROR) << "Failed to add tlvBeaconMetricsQuery TLV";
-@@ -5539,8 +5667,8 @@ bool Controller::send_beacon_metrics_query(const sMacAddr &agent_mac, const sMac
+@@ -5752,8 +5880,8 @@ bool Controller::send_beacon_metrics_query(const sMacAddr &agent_mac, const sMac
      beacon_metrics_query_tlv->channel_number()         = channel;
      beacon_metrics_query_tlv->bssid()                  = target_bssid;
      beacon_metrics_query_tlv->reporting_detail_value() = 0;
@@ -454,7 +387,7 @@ index b2a0132b4..0943182d6 100755
      if (!ssid.empty()) {
          if (!beacon_metrics_query_tlv->alloc_ssid(ssid.length())) {
              LOG(ERROR) << "Failed to allocate SSID buffer";
-@@ -5552,11 +5680,10 @@ bool Controller::send_beacon_metrics_query(const sMacAddr &agent_mac, const sMac
+@@ -5765,11 +5893,10 @@ bool Controller::send_beacon_metrics_query(const sMacAddr &agent_mac, const sMac
          beacon_metrics_query_tlv->ssid_length() = 0;
      }
  
@@ -469,10 +402,10 @@ index b2a0132b4..0943182d6 100755
          LOG(ERROR) << "Failed to send Beacon Metrics Query to agent: " << agent_mac;
          return false;
 diff --git a/controller/src/beerocks/master/controller.h b/controller/src/beerocks/master/controller.h
-index b387c2452..0f7697161 100644
+index dc04a58f3..45b0e541a 100644
 --- a/controller/src/beerocks/master/controller.h
 +++ b/controller/src/beerocks/master/controller.h
-@@ -140,7 +140,8 @@ public:
+@@ -144,7 +144,8 @@ public:
       */
      bool send_beacon_metrics_query(const sMacAddr &agent_mac, const sMacAddr &sta_mac,
                                     uint8_t operating_class, uint8_t channel, const sMacAddr &bssid,
@@ -483,10 +416,10 @@ index b387c2452..0f7697161 100644
      /**
       * @brief Trigger channel scan initiated by NBAPI.
 diff --git a/controller/src/beerocks/master/db/db.cpp b/controller/src/beerocks/master/db/db.cpp
-index f243a1f51..813f1cd0e 100644
+index 5941e9d02..cbf201a70 100644
 --- a/controller/src/beerocks/master/db/db.cpp
 +++ b/controller/src/beerocks/master/db/db.cpp
-@@ -491,6 +491,12 @@ bool db::dm_add_sta_beacon_measurement(const beerocks_message::sBeaconResponse11
+@@ -688,6 +688,12 @@ bool db::dm_add_sta_beacon_measurement(const beerocks_message::sBeaconResponse11
      // handle_cmdu_1905_beacon_response, so it changes with every new query.
      // m_dialog_tokens defaults to 0 for new entries; the controller ensures
      // dialog_token is never 0, so the first response always triggers a clear.
@@ -499,7 +432,7 @@ index f243a1f51..813f1cd0e 100644
      if (m_dialog_tokens[beacon.sta_mac] != beacon.dialog_token) {
          LOG(DEBUG) << "dm_add_sta_beacon_measurement: new query detected for STA "
                     << beacon.sta_mac << " (token " << int(m_dialog_tokens[beacon.sta_mac])
-@@ -8694,6 +8700,10 @@ bool db::dm_set_device_multi_ap_backhaul(const Agent &agent)
+@@ -9259,6 +9265,10 @@ bool db::dm_set_device_multi_ap_backhaul(const Agent &agent)
              m_ambiorix_datamodel->set(multiap_backhaul_path, "BackhaulMACAddress", std::string{});
          ret_val &=
              m_ambiorix_datamodel->set(multiap_backhaul_path, "BackhaulDeviceID", std::string{});
@@ -510,7 +443,7 @@ index f243a1f51..813f1cd0e 100644
          return ret_val;
      }
  
-@@ -8720,6 +8730,19 @@ bool db::dm_set_device_multi_ap_backhaul(const Agent &agent)
+@@ -9285,6 +9295,19 @@ bool db::dm_set_device_multi_ap_backhaul(const Agent &agent)
      ret_val &= m_ambiorix_datamodel->set(multiap_backhaul_path, "BackhaulMACAddress",
                                           agent.backhaul.parent_interface);
  
@@ -530,7 +463,7 @@ index f243a1f51..813f1cd0e 100644
      auto parent_agent = agent.backhaul.parent_agent.lock();
      if (!parent_agent &&
          agent.backhaul.parent_interface != beerocks::net::network_utils::ZERO_MAC) {
-@@ -10148,7 +10171,9 @@ const beerocks::mac_map<UnassociatedStation> &db::get_unassociated_stations() co
+@@ -10799,7 +10822,9 @@ const beerocks::mac_map<UnassociatedStation> &db::get_unassociated_stations() co
  
  void db::update_unassociated_station_stats(const sMacAddr &mac_address,
                                             UnassociatedStation::Stats &new_stats,
@@ -541,7 +474,7 @@ index f243a1f51..813f1cd0e 100644
  {
      auto station = m_unassociated_stations.find(mac_address);
      if (station != m_unassociated_stations.end()) {
-@@ -10193,17 +10218,25 @@ void db::update_unassociated_station_stats(const sMacAddr &mac_address,
+@@ -10844,17 +10869,25 @@ void db::update_unassociated_station_stats(const sMacAddr &mac_address,
                         << "SignalStrength: " << new_stats.uplink_rcpi_dbm_enc << " TimeStamp"
                         << new_stats.time_stamp;
  
@@ -579,10 +512,10 @@ index f243a1f51..813f1cd0e 100644
          }
      }
 diff --git a/controller/src/beerocks/master/db/db.h b/controller/src/beerocks/master/db/db.h
-index 4401b92d2..d700acda8 100644
+index a54b22f45..8fbe2a779 100644
 --- a/controller/src/beerocks/master/db/db.h
 +++ b/controller/src/beerocks/master/db/db.h
-@@ -2714,6 +2714,8 @@ public:
+@@ -3176,6 +3176,8 @@ public:
       * BackhaulMACAddress -> Parent Backhaul MAC Address (Parent's BH BSS, or ETH MAC)
       * BackhaulDeviceID -> Parent Device ID (AL_MAC)
       * MACAddress -> Current Device's Backhaul Interface MAC (BH STA or ETH MAC)
@@ -591,7 +524,7 @@ index 4401b92d2..d700acda8 100644
       *
       * DM path : "Device.WiFi.DataElements.Network.Device.{i}.MultiAPDevice.Backhaul"
       *
-@@ -3367,7 +3369,11 @@ public:
+@@ -3877,7 +3879,11 @@ public:
       */
      void update_unassociated_station_stats(const sMacAddr &mac_address,
                                             UnassociatedStation::Stats &new_stats,
@@ -619,10 +552,10 @@ index 369b9bca7..ee2486d06 100644
      }
      return true;
 diff --git a/controller/src/beerocks/master/tasks/topology_task.cpp b/controller/src/beerocks/master/tasks/topology_task.cpp
-index 67c18ced5..0d746f862 100644
+index 05d62a7d1..c1ddd3c85 100644
 --- a/controller/src/beerocks/master/tasks/topology_task.cpp
 +++ b/controller/src/beerocks/master/tasks/topology_task.cpp
-@@ -256,8 +256,13 @@ bool topology_task::handle_topology_response(const sMacAddr &src_mac,
+@@ -257,8 +257,13 @@ bool topology_task::handle_topology_response(const sMacAddr &src_mac,
          }
      }
  
@@ -638,7 +571,7 @@ index 67c18ced5..0d746f862 100644
          database.dm_set_device_multi_ap_backhaul(*agent);
      }
  
-@@ -1043,6 +1048,8 @@ bool topology_task::handle_topology_notification(const sMacAddr &src_mac,
+@@ -1085,6 +1090,8 @@ bool topology_task::handle_topology_notification(const sMacAddr &src_mac,
                              child_agent_ptr->backhaul.backhaul_iface_type =
                                  beerocks::IFACE_TYPE_WIFI_UNSPECIFIED;
                              child_agent_ptr->backhaul.parent_interface = bssid;
@@ -647,6 +580,3 @@ index 67c18ced5..0d746f862 100644
                              if (!database.dm_set_device_multi_ap_backhaul(*child_agent_ptr)) {
                                  LOG(ERROR)
                                      << "Failed to update backhaul DM for agent "
--- 
-2.34.1
-

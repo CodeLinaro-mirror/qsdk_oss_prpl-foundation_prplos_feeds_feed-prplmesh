@@ -1,4 +1,4 @@
-From 20eb4f4f29ee2296d1141a2036a6f8c5a6989c59 Mon Sep 17 00:00:00 2001
+From c087b5b0dc0740576b9e11b02a9faba7a85389ec Mon Sep 17 00:00:00 2001
 From: Girija P <gpandiya@qti.qualcomm.com>
 Date: Thu, 8 Oct 2026 09:31:45 +0530
 Subject: [PATCH] Fix powersave recovery ordering and MLD BSSID allocation
@@ -11,7 +11,7 @@ Subject: [PATCH] Fix powersave recovery ordering and MLD BSSID allocation
 
 Signed-off-by: Girija P <gpandiya@qti.qualcomm.com>
 ---
- .../ap_manager/ap_manager.cpp                 |  62 +-
+ .../ap_manager/ap_manager.cpp                 |  58 +-
  .../fronthaul_manager/ap_manager/ap_manager.h |  15 +
  .../fronthaul_manager_main.cpp                |   6 +-
  .../fronthaul_manager/monitor/monitor.cpp     |  25 +-
@@ -35,20 +35,20 @@ Signed-off-by: Girija P <gpandiya@qti.qualcomm.com>
  .../src/beerocks/cli/beerocks_cli_socket.cpp  |   8 +-
  .../src/beerocks/cli/beerocks_cli_socket.h    |   4 +-
  .../src/beerocks/master/son_management.cpp    |  42 +-
- .../platform/bpl/cfg/dm/bpl_cfg_wifi.cpp      |   5 +
+ .../platform/bpl/cfg/dm/bpl_cfg_wifi.cpp      |   1 +
  .../platform/bpl/cfg/linux/bpl_cfg_wifi.cpp   |   5 +
  framework/platform/bpl/cfg/rdk/bpl_cfg.cpp    |   5 +
  .../platform/bpl/cfg/uci/bpl_cfg_wifi.cpp     |  28 +
  framework/platform/bpl/include/bpl/bpl_cfg.h  |   8 +
- 29 files changed, 1751 insertions(+), 194 deletions(-)
+ 29 files changed, 1743 insertions(+), 194 deletions(-)
  create mode 100644 common/beerocks/bwl/nl80211/bssid_pool_registry.cpp
  create mode 100644 common/beerocks/bwl/nl80211/bssid_pool_registry.h
 
 diff --git a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
-index 147ad1462..af817b496 100644
+index 2f25f4a5a..46c10dfb8 100644
 --- a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
 +++ b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
-@@ -77,6 +77,15 @@ constexpr auto vbss_deauth_unknown_stas_grace_period = std::chrono::milliseconds
+@@ -78,6 +78,15 @@ constexpr auto vbss_deauth_unknown_stas_grace_period = std::chrono::milliseconds
  
  constexpr auto wait_for_vaps_enable_timeout_sec = std::chrono::seconds(30);
  
@@ -64,7 +64,7 @@ index 147ad1462..af817b496 100644
  #define SELECT_TIMEOUT_MSC 1000
  #define ACS_READ_SLEEP_USC 1000
  #define READ_ACS_ATTEMPT_MAX 5
-@@ -2429,17 +2438,6 @@ void ApManager::handle_cmdu(ieee1905_1::CmduMessageRx &cmdu_rx)
+@@ -2412,17 +2421,6 @@ void ApManager::handle_cmdu(ieee1905_1::CmduMessageRx &cmdu_rx)
  
          std::string bridge_name = request->bridge_ifname_str();
  
@@ -80,12 +80,12 @@ index 147ad1462..af817b496 100644
 -#endif
 -
          LOG(DEBUG) << "handle ACTION_APMANAGER_WIFI_CREDENTIALS_UPDATE_REQUEST";
-         std::list<son::wireless_utils::sBssInfoConf> bss_info_conf_list;
-         auto wifi_credentials_size = request->wifi_credentials_size();
-@@ -2684,6 +2682,35 @@ void ApManager::handle_cmdu(ieee1905_1::CmduMessageRx &cmdu_rx)
-             bss_info_conf_list.push_back(bss_info_conf);
-         }
- 
+         const bool report_teardown_completion = request->report_teardown_completion();
+         const auto request_id                 = beerocks_header->id();
+@@ -2711,6 +2709,32 @@ void ApManager::handle_cmdu(ieee1905_1::CmduMessageRx &cmdu_rx)
+                            << " vap_type=" << eVapType_str(bss.vap_type)
+                            << " backhaul=" << bss.backhaul
+                            << " effective_bridge=" << bss.effective_bridge;
 +        // Keep the monitor from interpreting the intentionally empty authoritative hostapd
 +        // config as a permanent no-VAP/disabled state while a valid M2 re-enable is waiting for
 +        // the powersave settle interval or is being applied.  Teardown-only updates do not set
@@ -112,16 +112,14 @@ index 147ad1462..af817b496 100644
 +                      << " ms before applying M2 VAP credentials after powersave-disable";
 +            UTILS_SLEEP_MSEC(static_cast<unsigned int>(wait_ms.count()));
 +            m_powersave_disable_wait_until = {};
-+        }
-+#endif
-+
-         // Resolve the hostapd bridge per BSS. An empty effective_bridge means that
-         // classification is still unknown; existing hostapd configuration should then
-         // be preserved, while new BSS creation will use bridge_name as a safe fallback.
-@@ -5553,6 +5580,19 @@ void ApManager::handle_hostapd_attached()
+         if (report_teardown_completion) {
+             // Agent-initiated teardown has its own completion response. Do not wait for
+             // VAPs to become enabled, or send an autoconfiguration-complete response.
+@@ -5622,6 +5646,18 @@ void ApManager::handle_hostapd_attached()
+         LOG(ERROR) << "Failed to refresh radio information before JOINED_NOTIFICATION";
          return;
      }
- 
++
 +    // The RUID is copied into AgentDB by JOINED_NOTIFICATION and is then used for
 +    // controller discovery. Validate it before constructing the notification so a
 +    // collision with the local bSTA MLD/link namespace cannot strand this radio in
@@ -130,16 +128,14 @@ index 147ad1462..af817b496 100644
 +        LOG(ERROR) << "Failed to validate radio MAC before JOINED_NOTIFICATION";
 +        return;
 +    }
-+
 +    // A previous attach may have cached the old identity. Re-read it after validation
 +    // so a replacement persisted by the HAL is also the identity sent to AgentDB.
 +    m_radio_iface_mac.clear();
-+
-     if (acs_enabled) {
+     if (ap_wlan_hal->get_hal_conf().ap_acs_enabled) {
          LOG(DEBUG) << "retrieving ACS report";
          int read_acs_attempt = 0;
 diff --git a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.h b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.h
-index 82523666f..11a551f64 100644
+index 7361cb497..370108e7d 100644
 --- a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.h
 +++ b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.h
 @@ -24,6 +24,7 @@
@@ -150,7 +146,7 @@ index 82523666f..11a551f64 100644
  #include <list>
  #include <map>
  #include <memory>
-@@ -83,6 +84,18 @@ public:
+@@ -97,6 +98,18 @@ public:
       */
      bool is_radio_disabled() const { return m_radio_disable; }
  
@@ -169,7 +165,7 @@ index 82523666f..11a551f64 100644
  private:
      /**
       * @brief Sends given CMDU message to the slave.
-@@ -273,6 +286,8 @@ private:
+@@ -293,6 +306,8 @@ private:
      bool m_ap_support_zwdfs;
      bool m_local_gw    = false;
      bool m_radio_disable = false;
@@ -179,10 +175,10 @@ index 82523666f..11a551f64 100644
          wfa_map::tlvProfile2MultiApProfile::eMultiApProfile::PRPLMESH_PROFILE_UNKNOWN;
  
 diff --git a/agent/src/beerocks/fronthaul_manager/fronthaul_manager_main.cpp b/agent/src/beerocks/fronthaul_manager/fronthaul_manager_main.cpp
-index c29ce92be..b76ff7049 100644
+index 0ce7342d6..371089666 100644
 --- a/agent/src/beerocks/fronthaul_manager/fronthaul_manager_main.cpp
 +++ b/agent/src/beerocks/fronthaul_manager/fronthaul_manager_main.cpp
-@@ -341,7 +341,8 @@ int main(int argc, char *argv[])
+@@ -369,7 +369,8 @@ int main(int argc, char *argv[])
                      e.monitor = std::make_unique<son::Monitor>(e.iface, beerocks_slave_conf,
                                                                 *e.logger_monitor,
                                                                 e.ap_manager->is_radio_disabled(),
@@ -192,7 +188,7 @@ index c29ce92be..b76ff7049 100644
                  }
                  if (e.monitor_is_running || e.ap_manager->zwdfs_ap()) {
                      if (!e.monitor->is_running()) {
-@@ -475,7 +476,8 @@ int main(int argc, char *argv[])
+@@ -504,7 +505,8 @@ int main(int argc, char *argv[])
                  monitor = std::make_unique<son::Monitor>(fronthaul_iface, beerocks_slave_conf,
                                                           *g_logger_monitor,
                                                           ap_manager.is_radio_disabled(),
@@ -203,10 +199,10 @@ index c29ce92be..b76ff7049 100644
              // Keep the Monitor thread's radio-disable state in sync with the AP manager's live
              // state, so Monitor stops querying hostapd as soon as a disable is requested and
 diff --git a/agent/src/beerocks/fronthaul_manager/monitor/monitor.cpp b/agent/src/beerocks/fronthaul_manager/monitor/monitor.cpp
-index 0ce04467d..064d07ed1 100644
+index a250b635d..a24114aed 100644
 --- a/agent/src/beerocks/fronthaul_manager/monitor/monitor.cpp
 +++ b/agent/src/beerocks/fronthaul_manager/monitor/monitor.cpp
-@@ -58,14 +58,17 @@ static constexpr uint8_t ap_metrics_channel_utilization_measurement_period_s = 1
+@@ -60,14 +60,17 @@ static constexpr uint8_t ap_metrics_channel_utilization_measurement_period_s = 1
  Monitor::Monitor(const std::string &monitor_iface_,
                   beerocks::config_file::sConfigSlave &beerocks_slave_conf_,
                   beerocks::logging &logger_, bool radio_disable_,
@@ -226,7 +222,7 @@ index 0ce04467d..064d07ed1 100644
  {
      /**
       * Get the MAC address of the radio interface that this monitor instance operates on.
-@@ -1390,6 +1393,15 @@ bool Monitor::update_ap_stats()
+@@ -1407,6 +1410,15 @@ bool Monitor::update_ap_stats()
  
              std::string updated_iface;
              if (!mon_wlan_hal->get_hostapd_conf_iface_name(updated_iface)) {
@@ -242,7 +238,7 @@ index 0ce04467d..064d07ed1 100644
                  LOG(ERROR) << "No interface found in hostapd conf file for this radio - "
                            << "treating as no-VAP mode and marking radio_disable";
                  // Keep both the Monitor FSM and the HAL in no-VAP mode. Updating only the HAL
-@@ -2173,6 +2185,15 @@ void Monitor::handle_cmdu_vs_message(ieee1905_1::CmduMessageRx &cmdu_rx)
+@@ -2190,6 +2202,15 @@ void Monitor::handle_cmdu_vs_message(ieee1905_1::CmduMessageRx &cmdu_rx)
  
          std::string hostapd_iface;
          if (!mon_wlan_hal->get_hostapd_conf_iface_name(hostapd_iface)) {
@@ -259,7 +255,7 @@ index 0ce04467d..064d07ed1 100644
                        << "treating as no-VAP mode and marking radio_disable";
              set_radio_disable(true);
 diff --git a/agent/src/beerocks/fronthaul_manager/monitor/monitor.h b/agent/src/beerocks/fronthaul_manager/monitor/monitor.h
-index 3902b0f9d..fd9fb5742 100644
+index 1bbb1d1b0..2c26c4d4a 100644
 --- a/agent/src/beerocks/fronthaul_manager/monitor/monitor.h
 +++ b/agent/src/beerocks/fronthaul_manager/monitor/monitor.h
 @@ -37,7 +37,8 @@ public:
@@ -271,8 +267,8 @@ index 3902b0f9d..fd9fb5742 100644
 +            std::shared_ptr<std::atomic<bool>> vap_configuration_pending = {});
  
      /**
-      * @brief Initialize monitor.
-@@ -222,6 +223,7 @@ private:
+      * @brief Start the monitor with Agent-provided configuration.
+@@ -232,6 +233,7 @@ private:
      std::shared_ptr<bwl::mon_wlan_hal> mon_wlan_hal;
      bool mon_hal_attached           = false;
      std::atomic<bool> m_radio_disable{false};
@@ -281,10 +277,10 @@ index 3902b0f9d..fd9fb5742 100644
  
      /**
 diff --git a/agent/src/beerocks/slave/agent_db.cpp b/agent/src/beerocks/slave/agent_db.cpp
-index afc71e805..163624e20 100644
+index 5be7dbcf9..642396146 100644
 --- a/agent/src/beerocks/slave/agent_db.cpp
 +++ b/agent/src/beerocks/slave/agent_db.cpp
-@@ -83,9 +83,26 @@ void AgentDB::remove_radio_from_radios_list(const std::string &iface_name)
+@@ -140,9 +140,26 @@ void AgentDB::remove_radio_from_radios_list(const std::string &iface_name)
  AgentDB::sRadio *AgentDB::get_radio_by_mac(const sMacAddr &mac, eMacType mac_type_hint)
  {
      bool all_mac_types = mac_type_hint == eMacType::ALL;
@@ -313,7 +309,7 @@ index afc71e805..163624e20 100644
                  return true;
              }
          }
-@@ -112,9 +129,23 @@ AgentDB::sRadio *AgentDB::get_radio_by_mac(const sMacAddr &mac, eMacType mac_typ
+@@ -169,9 +186,23 @@ AgentDB::sRadio *AgentDB::get_radio_by_mac(const sMacAddr &mac, eMacType mac_typ
  const AgentDB::sRadio *AgentDB::get_radio_by_mac(const sMacAddr &mac, eMacType mac_type_hint) const
  {
      bool all_mac_types = mac_type_hint == eMacType::ALL;
@@ -340,10 +336,10 @@ index afc71e805..163624e20 100644
              }
          }
 diff --git a/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.cpp b/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.cpp
-index 698846ef4..b148097de 100644
+index b433ac4eb..3b9bb6b03 100644
 --- a/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.cpp
 +++ b/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.cpp
-@@ -1333,7 +1333,7 @@ bool BackhaulManager::backhaul_fsm_main(bool &skip_select)
+@@ -2253,7 +2253,7 @@ bool BackhaulManager::backhaul_fsm_main(bool &skip_select)
              }
  
  #if defined(USE_PRPLMESH_WHM) || defined(USE_PRPLMESH_NLHAL)
@@ -352,7 +348,7 @@ index 698846ef4..b148097de 100644
                  schedule_wired_teardown_powersave_enable();
              }
              // Backend-generic backhaul-loss recovery cycle: if there's no backhaul
-@@ -1437,11 +1437,29 @@ bool BackhaulManager::backhaul_fsm_main(bool &skip_select)
+@@ -2357,11 +2357,29 @@ bool BackhaulManager::backhaul_fsm_main(bool &skip_select)
                      }
  
                      if (should_reconnect_sta) {
@@ -382,7 +378,7 @@ index 698846ef4..b148097de 100644
                                  LOG(INFO) << "Reconnecting STA interface " << radio_info->sta_iface
                                           << " after ethernet backhaul disconnection";
  
-@@ -1484,13 +1502,28 @@ bool BackhaulManager::backhaul_fsm_main(bool &skip_select)
+@@ -2404,13 +2422,28 @@ bool BackhaulManager::backhaul_fsm_main(bool &skip_select)
                                  }
                              }
                          }
@@ -416,7 +412,7 @@ index 698846ef4..b148097de 100644
                      }
                  }
  
-@@ -2838,12 +2871,6 @@ bool BackhaulManager::handle_slave_backhaul_message(int fd, ieee1905_1::CmduMess
+@@ -3778,12 +3811,6 @@ bool BackhaulManager::handle_slave_backhaul_message(int fd, ieee1905_1::CmduMess
                     << radio_mac << ", disable=" << disable;
  
          auto db = AgentDB::get();
@@ -429,7 +425,7 @@ index 698846ef4..b148097de 100644
  
          bool matched = false;
          for (auto &radio_info : m_radios_info) {
-@@ -2870,7 +2897,9 @@ bool BackhaulManager::handle_slave_backhaul_message(int fd, ieee1905_1::CmduMess
+@@ -3810,7 +3837,9 @@ bool BackhaulManager::handle_slave_backhaul_message(int fd, ieee1905_1::CmduMess
                  }
                  radio_info->powersave_disable_endpoint_wait_until = {};
  #endif
@@ -440,7 +436,7 @@ index 698846ef4..b148097de 100644
              } else {
  #if defined(USE_PRPLMESH_WHM) || defined(USE_PRPLMESH_NLHAL)
                  if (m_wired_teardown_powersave_enabled) {
-@@ -2911,6 +2940,10 @@ bool BackhaulManager::handle_slave_backhaul_message(int fd, ieee1905_1::CmduMess
+@@ -3851,6 +3880,10 @@ bool BackhaulManager::handle_slave_backhaul_message(int fd, ieee1905_1::CmduMess
  #endif
                  handle_backhaul_radio_enabled(radio_info);
              }
@@ -451,7 +447,7 @@ index 698846ef4..b148097de 100644
          }
          if (!matched) {
              LOG(DEBUG) << "No matching radio_info found for radio_mac=" << radio_mac
-@@ -2948,7 +2981,7 @@ bool BackhaulManager::handle_slave_backhaul_message(int fd, ieee1905_1::CmduMess
+@@ -3888,7 +3921,7 @@ bool BackhaulManager::handle_slave_backhaul_message(int fd, ieee1905_1::CmduMess
              LOG(INFO) << "backhaul_manager vaps_teardown_confirmed=" << disable
                        << " for radio " << radio_mac;
  
@@ -460,7 +456,7 @@ index 698846ef4..b148097de 100644
                  schedule_wired_teardown_powersave_enable();
              }
              maybe_start_backhaul_recovery_cycle_if_ready();
-@@ -4975,6 +5008,19 @@ bool BackhaulManager::all_radios_teardown_confirmed()
+@@ -6065,6 +6098,19 @@ bool BackhaulManager::all_radios_teardown_confirmed()
                         });
  }
  
@@ -480,7 +476,7 @@ index 698846ef4..b148097de 100644
  void BackhaulManager::maybe_start_backhaul_recovery_cycle_if_ready()
  {
      LOG(DEBUG) << "Recovery readiness: all_radios_disabled=" << all_radios_disabled()
-@@ -5086,7 +5132,7 @@ void BackhaulManager::schedule_wired_teardown_powersave_enable()
+@@ -6176,7 +6222,7 @@ void BackhaulManager::schedule_wired_teardown_powersave_enable()
      // AP Manager's per-radio teardown confirmation. A teardown-flagged credentials update
      // can be discarded when the radio-disable request arrives first, so the teardown
      // confirmation is not guaranteed to arrive.
@@ -489,7 +485,7 @@ index 698846ef4..b148097de 100644
          return;
      }
  
-@@ -5095,15 +5141,16 @@ void BackhaulManager::schedule_wired_teardown_powersave_enable()
+@@ -6185,15 +6231,16 @@ void BackhaulManager::schedule_wired_teardown_powersave_enable()
          return;
      }
  
@@ -510,7 +506,7 @@ index 698846ef4..b148097de 100644
                  return true;
              }
  
-@@ -5121,9 +5168,10 @@ void BackhaulManager::schedule_wired_teardown_powersave_enable()
+@@ -6211,9 +6258,10 @@ void BackhaulManager::schedule_wired_teardown_powersave_enable()
                          m_timer_manager->remove_timer(secondary_fd);
                          m_wired_teardown_powersave_timer =
                              beerocks::net::FileDescriptor::invalid_descriptor;
@@ -523,7 +519,7 @@ index 698846ef4..b148097de 100644
                                           "conditions changed";
                              return true;
                          }
-@@ -5779,8 +5827,22 @@ void BackhaulManager::handle_backhaul_radio_enabled(std::shared_ptr<sRadioInfo>
+@@ -6869,8 +6917,22 @@ void BackhaulManager::handle_backhaul_radio_enabled(std::shared_ptr<sRadioInfo>
      }
  #endif
  
@@ -548,10 +544,10 @@ index 698846ef4..b148097de 100644
                    << " not active on radio_enable - enabling/reconnecting";
          if (radio_info->sta_wlan_hal) {
 diff --git a/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.h b/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.h
-index 5e111d55a..955a7012c 100644
+index f71218fb1..25068a1d5 100644
 --- a/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.h
 +++ b/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.h
-@@ -308,6 +308,8 @@ private:
+@@ -313,6 +313,8 @@ private:
      /** @brief true if m_radios_info is non-empty and every radio's radio_disabled flag is set. */
      bool all_radios_disabled();
      bool all_radios_teardown_confirmed();
@@ -561,10 +557,10 @@ index 5e111d55a..955a7012c 100644
      void send_powersave_request(eFreqType freq, bool enable);
      /** @brief Send powersave request for the selected radio band. */
 diff --git a/agent/src/beerocks/slave/son_slave_thread.cpp b/agent/src/beerocks/slave/son_slave_thread.cpp
-index 3db123618..426684aad 100644
+index e9b09ce16..f85873eec 100644
 --- a/agent/src/beerocks/slave/son_slave_thread.cpp
 +++ b/agent/src/beerocks/slave/son_slave_thread.cpp
-@@ -3078,7 +3078,7 @@ bool slave_thread::handle_cmdu_backhaul_manager_message(
+@@ -3301,7 +3301,7 @@ bool slave_thread::handle_cmdu_backhaul_manager_message(
          }
          break;
      }
@@ -574,10 +570,10 @@ index 3db123618..426684aad 100644
          auto request_in = beerocks_header->addClass<
              beerocks_message::cACTION_BACKHAUL_CLI_RADIO_POWERSAVE_REQUEST>();
 diff --git a/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp b/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp
-index 1d78dbe7a..d01c90a7f 100644
+index 694ec1b50..d72be7ed3 100644
 --- a/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp
 +++ b/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp
-@@ -945,7 +945,7 @@ void ApAutoConfigurationTask::handle_event(uint8_t event_enum_value, const void
+@@ -1002,7 +1002,7 @@ void ApAutoConfigurationTask::handle_event(uint8_t event_enum_value, const void
                    << " security_ies_len=" << config->security_ies.size();
          break;
      }
@@ -586,7 +582,7 @@ index 1d78dbe7a..d01c90a7f 100644
      case static_cast<uint8_t>(eEvent::RESTART_AUTOCONFIG_ALL_RADIOS): {
          LOG(INFO) << "RESTART_AUTOCONFIG_ALL_RADIOS: re-onboarding all radios after backhaul "
                       "recovery";
-@@ -1800,7 +1800,13 @@ bool ApAutoConfigurationTask::send_ap_autoconfiguration_wsc_m1_message(
+@@ -1857,7 +1857,13 @@ bool ApAutoConfigurationTask::send_ap_autoconfiguration_wsc_m1_message(
      }
  
      if (db->backhaul.connection_type == AgentDB::sBackhaul::eConnectionType::Wireless) {
@@ -602,10 +598,10 @@ index 1d78dbe7a..d01c90a7f 100644
          notification->backhaul_params().backhaul_channel =
              wireless_bh_radio->wifi_channel.get_channel();
 diff --git a/common/beerocks/bwl/include/bwl/ap_wlan_hal.h b/common/beerocks/bwl/include/bwl/ap_wlan_hal.h
-index 519ac6557..0fa3afe14 100644
+index 87d4e1ab3..800674692 100644
 --- a/common/beerocks/bwl/include/bwl/ap_wlan_hal.h
 +++ b/common/beerocks/bwl/include/bwl/ap_wlan_hal.h
-@@ -125,6 +125,15 @@ public:
+@@ -127,6 +127,15 @@ public:
       */
      virtual bool disable() = 0;
  
@@ -622,7 +618,7 @@ index 519ac6557..0fa3afe14 100644
       * @brief Put the radio into powersave mode.
       * @param force Issue the operation even when the local HAL state is unchanged.
 diff --git a/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp b/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
-index 5cc9756e6..2a1677e26 100644
+index 00e126aa7..2e19fc38b 100644
 --- a/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
 +++ b/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
 @@ -7,9 +7,11 @@
@@ -653,7 +649,7 @@ index 5cc9756e6..2a1677e26 100644
  #include <type_traits>
  #include <dirent.h>
  #include <fstream>
-@@ -79,6 +83,103 @@ static constexpr char MLD_RECONFIG_LOCK_PATH[] =
+@@ -80,6 +84,103 @@ static constexpr char MLD_RECONFIG_LOCK_PATH[] =
  static constexpr const char *VAP_CREDENTIALS_LOCK_PATH =
      "/var/lock/prplmesh-update-vap-credentials.lock";
  
@@ -757,7 +753,7 @@ index 5cc9756e6..2a1677e26 100644
  class vap_credentials_lock_guard {
  public:
      explicit vap_credentials_lock_guard(const char *path)
-@@ -155,9 +256,9 @@ int ap_wlan_hal_nl80211::wait_for_added_bss_ready(const std::string &ifname)
+@@ -156,9 +257,9 @@ int ap_wlan_hal_nl80211::wait_for_added_bss_ready(const std::string &ifname)
          const auto ifindex = if_nametoindex(kernel_ifname.c_str());
  
          if (ifindex != 0) {
@@ -770,7 +766,7 @@ index 5cc9756e6..2a1677e26 100644
              if (fd >= 0) {
                  parsed_obj_map_t status;
  
-@@ -3113,6 +3214,15 @@ bool ap_wlan_hal_nl80211::set_channel(int chan, beerocks::eWiFiBandwidth bw, int
+@@ -3114,6 +3215,15 @@ bool ap_wlan_hal_nl80211::set_channel(int chan, beerocks::eWiFiBandwidth bw, int
          return false;
      }
  
@@ -786,7 +782,7 @@ index 5cc9756e6..2a1677e26 100644
      // ACS is triggered in BackhaulManager::send_slaves_enable() on radio which does not have BH link
      if (chan == 0) {
          LOG(INFO) << "ACS is not supported";
-@@ -5032,7 +5142,7 @@ bool ap_wlan_hal_nl80211::handle_wifi_compat_mode(
+@@ -5033,7 +5143,7 @@ bool ap_wlan_hal_nl80211::handle_wifi_compat_mode(
               // Register the new SLO interface control socket before releasing the reconfig lock,
               // so a sibling radio cannot immediately issue a conflicting hostapd reconfig command
               // while this BSS is still settling.
@@ -795,7 +791,7 @@ index 5cc9756e6..2a1677e26 100644
               if (fd < 0) {
                   LOG(WARNING) << "handle_wifi_compat_mode: failed to register new BSS interface "
                                << new_bss_name;
-@@ -5613,7 +5723,9 @@ bool ap_wlan_hal_nl80211::update_vap_credentials(
+@@ -5614,7 +5724,9 @@ bool ap_wlan_hal_nl80211::update_vap_credentials(
      // restarted once CAC completes successfully.
      {
          parsed_obj_map_t status_result;
@@ -806,7 +802,7 @@ index 5cc9756e6..2a1677e26 100644
              auto state_it = status_result.find("state");
              if (state_it != status_result.end() && state_it->second != "ENABLED") {
                  LOG(WARNING) << "update_vap_credentials: hostapd state='"
-@@ -5697,8 +5809,11 @@ bool ap_wlan_hal_nl80211::update_vap_credentials(
+@@ -5698,8 +5810,11 @@ bool ap_wlan_hal_nl80211::update_vap_credentials(
  
      m_radio_info.hostapd_radio_config = base_conf.get_hostapd_radio_config();
  
@@ -820,7 +816,7 @@ index 5cc9756e6..2a1677e26 100644
          ap_wlan_hal_nl80211::generate_bssid_pool();
      }
  
-@@ -5746,6 +5861,14 @@ bool ap_wlan_hal_nl80211::update_vap_credentials(
+@@ -5747,6 +5862,14 @@ bool ap_wlan_hal_nl80211::update_vap_credentials(
      bool new_radio_iface_name_updated = false;
      bool prpl_config_update = false;
  
@@ -835,7 +831,7 @@ index 5cc9756e6..2a1677e26 100644
      //Exacting radio name to get only the base interface
      std::string base_radio_iface_name;
      extractLinkBaseInterface(m_radio_info.iface_name, base_radio_iface_name);
-@@ -5994,6 +6117,8 @@ bool ap_wlan_hal_nl80211::update_vap_credentials(
+@@ -6000,6 +6123,8 @@ bool ap_wlan_hal_nl80211::update_vap_credentials(
                  }
              }
  
@@ -844,7 +840,7 @@ index 5cc9756e6..2a1677e26 100644
              prplmesh::hostapd::Configuration updated_base_conf = load_hostapd_config(m_radio_info.iface_name,"");
              // Add new bss configuration to default hostapd_config file
              if (!m_radio_info.hostapd_new_bss_config.empty()) {
-@@ -6733,6 +6858,12 @@ bool ap_wlan_hal_nl80211::update_vap_credentials(
+@@ -6739,6 +6864,12 @@ bool ap_wlan_hal_nl80211::update_vap_credentials(
          abort = true;
      }
  
@@ -857,7 +853,7 @@ index 5cc9756e6..2a1677e26 100644
      if (new_radio_iface_name_update_req != 0 && !new_radio_iface_name.empty() && (prpl_config_update != true)) {
  	    // Extract the suffix from the original iface name
  
-@@ -9584,6 +9715,29 @@ bool ap_wlan_hal_nl80211::remove_mld_link(std::string &link_iface_name, sMacAddr
+@@ -9573,6 +9704,29 @@ bool ap_wlan_hal_nl80211::remove_mld_link(std::string &link_iface_name, sMacAddr
          for (const auto &family_iface : family) {
              base_wlan_hal_nl80211::remove_interface(family_iface);
          }
@@ -887,7 +883,7 @@ index 5cc9756e6..2a1677e26 100644
      } else {
          base_wlan_hal_nl80211::remove_interface(link_iface_name);
          family.push_back(link_iface_name);
-@@ -9687,7 +9841,7 @@ bool ap_wlan_hal_nl80211::add_mld_link(std::string &new_iface,std::string &prev_
+@@ -9676,7 +9830,7 @@ bool ap_wlan_hal_nl80211::add_mld_link(std::string &new_iface,std::string &prev_
              beerocks::os_utils::wpa_ctrl_skt_exists(target_ctrl_path)) {
              // Re-register here so a socket initially registered against global is rebound
              // to the dedicated interface socket once hostapd has created it.
@@ -896,7 +892,7 @@ index 5cc9756e6..2a1677e26 100644
                  parsed_obj_map_t status;
                  if (wpa_ctrl_send_msg("STATUS", status, new_iface)) {
                      auto state_it = status.find("state");
-@@ -10537,37 +10691,173 @@ bool ap_wlan_hal_nl80211::update_mld_unit(std::string ssid_alias, int8_t mld_uni
+@@ -10526,37 +10680,173 @@ bool ap_wlan_hal_nl80211::update_mld_unit(std::string ssid_alias, int8_t mld_uni
      return false;
  }
  
@@ -1083,7 +1079,7 @@ index 5cc9756e6..2a1677e26 100644
          // Try reading values of base bss mac
          vap_element.mac  = reply["bssid[" + std::to_string(0) + "]"];
  
-@@ -10594,7 +10884,24 @@ void ap_wlan_hal_nl80211::generate_bssid_pool()
+@@ -10583,7 +10873,24 @@ void ap_wlan_hal_nl80211::generate_bssid_pool()
          // allocator hands this same address to the next VAP as its BSSID and hostapd
          // rejects it ("may not have BSSID set to the MAC address of the radio").
  
@@ -1109,7 +1105,7 @@ index 5cc9756e6..2a1677e26 100644
          // Every non-primary BSSID generated below (the "b5" branch) has the
          // locally-administered bit forced on to satisfy hostapd's MBSSID prefix
          // requirement (all group members must share the same bits outside the
-@@ -10604,79 +10911,114 @@ void ap_wlan_hal_nl80211::generate_bssid_pool()
+@@ -10593,79 +10900,114 @@ void ap_wlan_hal_nl80211::generate_bssid_pool()
          // on that bit and hostapd rejects every secondary with "doesn't satisfy
          // prefix requirement for the MBSSID groups".
          base_mac.oct[0] |= 2;
@@ -1285,7 +1281,7 @@ index 5cc9756e6..2a1677e26 100644
      }
  
      // check for STA vap bssid in radio
-@@ -10718,14 +11060,29 @@ void ap_wlan_hal_nl80211::generate_bssid_pool()
+@@ -10707,14 +11049,29 @@ void ap_wlan_hal_nl80211::generate_bssid_pool()
  bool ap_wlan_hal_nl80211::generate_new_bssid(sMacAddr &new_bssid)
  {
      bool found = false;
@@ -1316,7 +1312,7 @@ index 5cc9756e6..2a1677e26 100644
              }
          }
      } else {
-@@ -10738,9 +11095,20 @@ bool ap_wlan_hal_nl80211::reload_all_ap_vaps()
+@@ -10727,9 +11084,20 @@ bool ap_wlan_hal_nl80211::reload_all_ap_vaps()
  {
      LOG(TRACE) << __func__;
  
@@ -1338,7 +1334,7 @@ index 5cc9756e6..2a1677e26 100644
      if (!beerocks::net::network_utils::linux_iface_is_up_and_running(base_interface)) {
          LOG(ERROR) << "iface " << base_interface << " is not in up state, trigger reload";
          if (!wpa_ctrl_send_msg("RELOAD")) {
-@@ -11484,7 +11852,7 @@ bool ap_wlan_hal_nl80211::handle_mld_reconfig(std::string target_ssid, int8_t ml
+@@ -11473,7 +11841,7 @@ bool ap_wlan_hal_nl80211::handle_mld_reconfig(std::string target_ssid, int8_t ml
                                    << " after clearing stale state";
                      }
  
@@ -1347,7 +1343,7 @@ index 5cc9756e6..2a1677e26 100644
                      if (fd < 0) {
                          LOG(DEBUG) << "Failed to register and connect the new BSS interface!";
                          return false;
-@@ -11659,7 +12027,7 @@ bool ap_wlan_hal_nl80211::handle_mld_reconfig(std::string target_ssid, int8_t ml
+@@ -11648,7 +12016,7 @@ bool ap_wlan_hal_nl80211::handle_mld_reconfig(std::string target_ssid, int8_t ml
                  m_radio_info.hostapd_new_bss_config = new_conf.get_hostapd_bss_config();
              }
              // Create a WPA control socket for the existing interface where a new link is being added
@@ -1356,7 +1352,7 @@ index 5cc9756e6..2a1677e26 100644
              if (fd < 0) {
                  LOG(ERROR) << "Failed to register and connect the new BSS interface!";
                  return false;
-@@ -11702,7 +12070,7 @@ bool ap_wlan_hal_nl80211::handle_mld_reconfig(std::string target_ssid, int8_t ml
+@@ -11691,7 +12059,7 @@ bool ap_wlan_hal_nl80211::handle_mld_reconfig(std::string target_ssid, int8_t ml
  
                  LOG(INFO) << "link_id updated to: " << link_id;
                  LOG(INFO) << "bss updated to: " << new_bss_link;
@@ -1366,7 +1362,7 @@ index 5cc9756e6..2a1677e26 100644
                      LOG(ERROR) << "Failed to register and connect the Link of new BSS interface!";
                      return false;
 diff --git a/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.h b/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.h
-index 4c2fbefd8..c0f5ed434 100644
+index 2e12f39c9..472ef80dc 100644
 --- a/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.h
 +++ b/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.h
 @@ -67,6 +67,7 @@ public:
@@ -2757,26 +2753,22 @@ index 5fa618ab9..04774b2f1 100644
          if (!sent_to_agent) {
              LOG(ERROR) << "Failed sending radio powersave request for PHY " << phy_name;
 diff --git a/framework/platform/bpl/cfg/dm/bpl_cfg_wifi.cpp b/framework/platform/bpl/cfg/dm/bpl_cfg_wifi.cpp
-index a6d0bfd9b..7e285b57e 100644
+index 9e0f56af4..38272d76f 100644
 --- a/framework/platform/bpl/cfg/dm/bpl_cfg_wifi.cpp
 +++ b/framework/platform/bpl/cfg/dm/bpl_cfg_wifi.cpp
-@@ -735,6 +735,11 @@ bool bpl_cfg_get_radio_mac_by_phy(const std::string & /*phy_name*/, std::string
-     return false;
- }
+@@ -587,6 +587,7 @@ bool bpl_cfg_get_radio_htmode(const std::string &iface, std::string &htmode)
+     htmode.clear();
+     auto radio_obj = get_object_via_common_socket(wbapi_utils::search_path_radio_by_iface(iface));
+     if (!radio_obj) {
++        return false;
+     }
  
-+bool bpl_cfg_set_radio_mac_by_phy(const std::string & /*phy_name*/, const std::string & /*mac*/)
-+{
-+    return false;
-+}
-+
- bool bpl_cfg_get_freq_band_by_phy(const std::string & /*phy_name*/, std::string & /*freq_band*/)
- {
-     return false;
+     // 802.11bn (Wi-Fi 8 / UHR) is advertised through the radio OperatingStandards list.
 diff --git a/framework/platform/bpl/cfg/linux/bpl_cfg_wifi.cpp b/framework/platform/bpl/cfg/linux/bpl_cfg_wifi.cpp
-index 4f233ffa4..40c10be31 100644
+index 6703e8926..cd649eb9a 100644
 --- a/framework/platform/bpl/cfg/linux/bpl_cfg_wifi.cpp
 +++ b/framework/platform/bpl/cfg/linux/bpl_cfg_wifi.cpp
-@@ -309,6 +309,11 @@ bool bpl_cfg_get_radio_mac_by_phy(const std::string & /*phy_name*/, std::string
+@@ -283,6 +283,11 @@ bool bpl_cfg_get_radio_mac_by_phy(const std::string & /*phy_name*/, std::string
      return false;
  }
  
@@ -2805,10 +2797,10 @@ index 38a5f020c..e31e651f9 100644
  {
      return false;
 diff --git a/framework/platform/bpl/cfg/uci/bpl_cfg_wifi.cpp b/framework/platform/bpl/cfg/uci/bpl_cfg_wifi.cpp
-index 44576cec7..9ad8d4314 100644
+index c4bd4dfb1..4016d5961 100644
 --- a/framework/platform/bpl/cfg/uci/bpl_cfg_wifi.cpp
 +++ b/framework/platform/bpl/cfg/uci/bpl_cfg_wifi.cpp
-@@ -2386,6 +2386,34 @@ bool bpl_cfg_get_radio_mac_by_phy(const std::string &phy_name, std::string &mac)
+@@ -2393,6 +2393,34 @@ bool bpl_cfg_get_radio_mac_by_phy(const std::string &phy_name, std::string &mac)
      return true;
  }
  
@@ -2844,10 +2836,10 @@ index 44576cec7..9ad8d4314 100644
  {
      std::string section_name;
 diff --git a/framework/platform/bpl/include/bpl/bpl_cfg.h b/framework/platform/bpl/include/bpl/bpl_cfg.h
-index cf9887cd7..bbb445a1d 100644
+index 222c82684..24ce5e04a 100644
 --- a/framework/platform/bpl/include/bpl/bpl_cfg.h
 +++ b/framework/platform/bpl/include/bpl/bpl_cfg.h
-@@ -993,6 +993,14 @@ bool bpl_cfg_get_radio_htmode(const std::string &iface, std::string &htmode);
+@@ -1033,6 +1033,14 @@ bool bpl_cfg_get_radio_htmode(const std::string &iface, std::string &htmode);
   */
  bool bpl_cfg_get_radio_mac_by_phy(const std::string &phy_name, std::string &mac);
  
@@ -2862,6 +2854,3 @@ index cf9887cd7..bbb445a1d 100644
  /**
   * @brief Returns the phy_name configured in the prplmesh UCI wifi-device section that owns the
   * given Linux interface name (matched against either its "hostap_iface" or "sta_iface" option).
--- 
-2.34.1
-
