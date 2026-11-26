@@ -1,0 +1,276 @@
+From 6de11e48190a72253bfe5f2f2594fac5389aea73 Mon Sep 17 00:00:00 2001
+From: Sudharsan Eswaran <eswaran@qti.qualcomm.com>
+Date: Thu, 26 Nov 2026 14:28:04 +0530
+Subject: [PATCH] Retain 6GHz AWGN preference reason for two minutes and dont
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Record a detection timestamp for each AWGN-affected 6 GHz channel while
+preserving the existing immediate Channel Preference Report with preference
+1 and reason code 14.
+
+Expire each AWGN reason independently after two minutes. Clear the channel’s
+local AWGN state and refresh the in-memory preference data without sending a
+report to the controller. Restrict expiry processing to 6 GHz radios and
+disarm the timer when no AWGN reasons remain; a later detection starts it
+again.
+
+Signed-off-by: Sudharsan Eswaran <eswaran@qti.qualcomm.com>
+---
+ agent/src/beerocks/slave/agent_db.h           |   2 +
+ .../slave/tasks/channel_selection_task.cpp    | 138 +++++++++++++++++-
+ .../slave/tasks/channel_selection_task.h      |  10 +-
+ 3 files changed, 141 insertions(+), 9 deletions(-)
+
+diff --git a/agent/src/beerocks/slave/agent_db.h b/agent/src/beerocks/slave/agent_db.h
+index 024a8f048..193dfe979 100644
+--- a/agent/src/beerocks/slave/agent_db.h
++++ b/agent/src/beerocks/slave/agent_db.h
+@@ -27,6 +27,7 @@
+ #include <tlvf/wfa_map/tlvProfile2MultiApProfile.h>
+ #include <tlvf/wfa_map/tlvServicePrioritizationRule.h>
+ 
++#include <chrono>
+ #include <cstdint>
+ #include <memory>
+ #include <mutex>
+@@ -655,6 +656,7 @@ public:
+             std::vector<beerocks_message::sSupportedBandwidth> supported_bw_list;
+             beerocks_message::eDfsState dfs_state;
+             bool awgn_detected = false;
++            std::chrono::steady_clock::time_point awgn_detection_timestamp{};
+         };
+ 
+         son::wireless_utils::sSpatialReuseParams spatial_reuse_params;
+diff --git a/agent/src/beerocks/slave/tasks/channel_selection_task.cpp b/agent/src/beerocks/slave/tasks/channel_selection_task.cpp
+index d6822fee0..f3b2078de 100644
+--- a/agent/src/beerocks/slave/tasks/channel_selection_task.cpp
++++ b/agent/src/beerocks/slave/tasks/channel_selection_task.cpp
+@@ -42,6 +42,7 @@ constexpr int8_t ChannelSelectionTask::ZWDFS_FLOW_MAX_RETRIES;
+ constexpr int16_t ChannelSelectionTask::ZWDFS_FLOW_DELAY_BETWEEN_RETRIES_MSEC;
+ 
+ constexpr std::chrono::milliseconds timeout_op_chan_rep_on_chan_sel(5500);
++constexpr auto AWGN_REASON_VALID_DURATION = std::chrono::minutes(2);
+ // see /documentation/images/plantuml/agent/channel_selection_request/channel_selection_request.svg
+ // for value justification (need to cover spatial reuse config procedure)
+ 
+@@ -593,8 +594,8 @@ bool ChannelSelectionTask::refresh_preference_table(const sMacAddr &radio_mac,
+         }
+     }
+ 
+-    // Now overlay the non-operable states from the channels_list (DFS, AWGN, unsupported)
+-    // and write the ranks into supported_bw_list[bw].rank.
++    // Now overlay non-operable states (DFS, unsupported) and the low-preference AWGN state from
++    // channels_list, and write the ranks into supported_bw_list[bw].rank.
+     //
+     // NOTE: the cache is now 3-level (op_class -> chan -> bw -> entry). Iterate the extra bw
+     // dimension so the overlay is applied to EACH (op_class, chan, bw) entry (this matters for
+@@ -636,7 +637,8 @@ bool ChannelSelectionTask::refresh_preference_table(const sMacAddr &radio_mac,
+ 
+                 // Overlay AWGN
+                 if (ch_info.awgn_detected) {
+-                    entry.preference = 0;
++                    entry.preference = static_cast<uint8_t>(
++                        wfa_map::cPreferenceOperatingClasses::ePreference::PREFERRED1);
+                     entry.reason = wfa_map::cPreferenceOperatingClasses::eReasonCode::AWGN_DETECTED;
+                     continue;
+                 }
+@@ -1309,6 +1311,8 @@ bool ChannelSelectionTask::issue_cbs_trigger(const sMacAddr &radio_mac)
+ 
+ void ChannelSelectionTask::work()
+ {
++    expire_awgn_preference_reasons();
++
+     if (zwdfs_in_process()) {
+         zwdfs_fsm();
+     }
+@@ -2553,7 +2557,17 @@ void ChannelSelectionTask::handle_vs_awgn_detected_notification(
+     auto channel_it = radio->channels_list.find(channel);
+     if (channel_it != radio->channels_list.end()) {
+         channel_it->second.awgn_detected = true;
++        channel_it->second.awgn_detection_timestamp = std::chrono::steady_clock::now();
+         LOG(INFO) << "Marked channel " << int(channel) << " as AWGN detected in Agent DB";
++
++        // Keep a single task timer armed for the earliest channel expiry. Later detections are
++        // still tracked by their own timestamps and will be scheduled when this one expires.
++        const auto channel_expiry =
++            channel_it->second.awgn_detection_timestamp + AWGN_REASON_VALID_DURATION;
++        if (m_awgn_reason_timer_expiry == std::chrono::steady_clock::time_point::min() ||
++            channel_expiry < m_awgn_reason_timer_expiry) {
++            m_awgn_reason_timer_expiry = channel_expiry;
++        }
+     } else {
+         LOG(WARNING) << "Channel " << int(channel) << " not found in channels list for radio "
+                      << sender_iface_name;
+@@ -3207,7 +3221,114 @@ void ChannelSelectionTask::handle_ap_enable_event(const std::string &iface)
+     }
+ }
+ 
+-bool ChannelSelectionTask::build_channel_preference_report(const sMacAddr &radio_mac)
++void ChannelSelectionTask::expire_awgn_preference_reasons()
++{
++    const auto now = std::chrono::steady_clock::now();
++    if (m_awgn_reason_timer_expiry == std::chrono::steady_clock::time_point::min() ||
++        now < m_awgn_reason_timer_expiry) {
++        return;
++    }
++
++    std::vector<sMacAddr> radios_to_rebuild;
++    {
++        auto db = AgentDB::get();
++        auto next_expiry = std::chrono::steady_clock::time_point::max();
++
++        for (const auto radio : db->get_radios_list()) {
++            if (!radio) {
++                continue;
++            }
++
++            if (radio->wifi_channel.get_freq_type() != beerocks::eFreqType::FREQ_6G) {
++                continue;
++            }
++
++            bool radio_changed = false;
++            const auto freq_type = radio->wifi_channel.get_freq_type();
++            for (auto &channel_entry : radio->channels_list) {
++                const auto channel = channel_entry.first;
++                auto &channel_info = channel_entry.second;
++                auto &timestamp    = channel_info.awgn_detection_timestamp;
++
++                if (!channel_info.awgn_detected) {
++                    timestamp = {};
++                    continue;
++                }
++
++                // Every AWGN detection should have a timestamp. Recover conservatively if a
++                // legacy or partially initialized entry is found, giving it a full 2 minutes.
++                if (timestamp == std::chrono::steady_clock::time_point{}) {
++                    timestamp = now;
++                    LOG(WARNING) << "AWGN status for channel " << int(channel)
++                                 << " has no detection timestamp; starting its 2-minute timeout";
++                }
++
++                if (now < timestamp || now - timestamp < AWGN_REASON_VALID_DURATION) {
++                    const auto expiry = timestamp + AWGN_REASON_VALID_DURATION;
++                    if (expiry < next_expiry) {
++                        next_expiry = expiry;
++                    }
++                    continue;
++                }
++
++                LOG(INFO) << "AWGN preference reason expired for radio " << radio->front.iface_mac
++                          << ", channel " << int(channel) << " (active for "
++                          << std::chrono::duration_cast<std::chrono::seconds>(
++                                 now - timestamp)
++                                 .count()
++                          << " seconds)";
++                channel_info.awgn_detected = false;
++                timestamp                 = {};
++                radio_changed             = true;
++
++                // Restore the CBS cache to the baseline preference now that the AWGN overlay is
++                // gone. multiap_preference retains that baseline value.
++                for (const auto &bw_info : channel_info.supported_bw_list) {
++                    const auto operating_class = son::wireless_utils::get_operating_class_by_channel(
++                        beerocks::WifiChannel(channel, freq_type, bw_info.bandwidth));
++                    auto opclass_it =
++                        radio->cbs_preference_table.by_opclass_channel.find(operating_class);
++                    if (opclass_it == radio->cbs_preference_table.by_opclass_channel.end()) {
++                        continue;
++                    }
++                    auto channel_it = opclass_it->second.find(channel);
++                    if (channel_it == opclass_it->second.end()) {
++                        continue;
++                    }
++                    auto bw_it = channel_it->second.find(bw_info.bandwidth);
++                    if (bw_it == channel_it->second.end()) {
++                        continue;
++                    }
++
++                    bw_it->second.preference = bw_info.multiap_preference;
++                    bw_it->second.reason =
++                        wfa_map::cPreferenceOperatingClasses::eReasonCode::UNSPECIFIED;
++                }
++            }
++
++            if (radio_changed) {
++                radios_to_rebuild.push_back(radio->front.iface_mac);
++            }
++        }
++
++        m_awgn_reason_timer_expiry =
++            next_expiry == std::chrono::steady_clock::time_point::max()
++                ? std::chrono::steady_clock::time_point::min()
++                : next_expiry;
++    }
++
++    // Refresh the in-memory report map but deliberately do not send a report to the controller
++    // when the 2-minute reason expires. The next normal report/query will use the cleared state.
++    for (const auto &radio_mac : radios_to_rebuild) {
++        if (!build_channel_preference_report(radio_mac, false)) {
++            LOG(ERROR) << "Failed to rebuild channel preference map after AWGN expiry for radio "
++                       << radio_mac;
++        }
++    }
++}
++
++bool ChannelSelectionTask::build_channel_preference_report(const sMacAddr &radio_mac,
++                                                           bool update_pending_preference)
+ {
+     auto db    = AgentDB::get();
+     auto radio = db->get_radio_by_mac(radio_mac, AgentDB::eMacType::RADIO);
+@@ -3253,10 +3374,9 @@ bool ChannelSelectionTask::build_channel_preference_report(const sMacAddr &radio
+         // Check for AWGN detection info
+         if (supported_channel_info.awgn_detected) {
+             LOG(DEBUG) << "Channel " << int(channel) << " in operating class " << int(operating_class)
+-                       << " is NON_OPERABLE due to AWGN detection";
++                       << " has lowest preference due to AWGN detection";
+             return AgentDB::sChannelPreference(
+-                operating_class,
+-                wfa_map::cPreferenceOperatingClasses::ePreference::NON_OPERABLE,
++                operating_class, wfa_map::cPreferenceOperatingClasses::ePreference::PREFERRED1,
+                 wfa_map::cPreferenceOperatingClasses::eReasonCode::AWGN_DETECTED);
+         }
+ 
+@@ -3347,7 +3467,9 @@ bool ChannelSelectionTask::build_channel_preference_report(const sMacAddr &radio
+         }
+     }
+ 
+-    m_pending_preference.preference_ready[radio_mac] = true;
++    if (update_pending_preference) {
++        m_pending_preference.preference_ready[radio_mac] = true;
++    }
+     return true;
+ }
+ 
+diff --git a/agent/src/beerocks/slave/tasks/channel_selection_task.h b/agent/src/beerocks/slave/tasks/channel_selection_task.h
+index 94f4ef040..0bced6919 100644
+--- a/agent/src/beerocks/slave/tasks/channel_selection_task.h
++++ b/agent/src/beerocks/slave/tasks/channel_selection_task.h
+@@ -162,7 +162,10 @@ private:
+ 
+     void handle_ap_enable_event(const std::string &iface);
+ 
+-    bool build_channel_preference_report(const sMacAddr &radio_mac);
++    bool build_channel_preference_report(const sMacAddr &radio_mac,
++                                         bool update_pending_preference = true);
++
++    void expire_awgn_preference_reasons();
+ 
+     bool channel_preference_report_ready();
+ 
+@@ -502,6 +505,11 @@ private:
+      */
+     bool m_send_preference_report_after_awgn_event = false;
+ 
++    // Deadline of the earliest outstanding per-channel AWGN preference expiry. The scan in work()
++    // clears expired reasons locally and cancels this timer when no AWGN reasons remain.
++    std::chrono::steady_clock::time_point m_awgn_reason_timer_expiry =
++        std::chrono::steady_clock::time_point::min();
++
+     /* Class members */
+ 
+     sPendingChannelSelection m_pending_selection;
+-- 
+2.34.1
+
