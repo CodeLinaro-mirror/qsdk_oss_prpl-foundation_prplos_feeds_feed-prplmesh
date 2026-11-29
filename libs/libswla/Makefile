@@ -3,13 +3,14 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=libswla
-PKG_VERSION:=v3.15.0
+PKG_VERSION:=dev_PPM-4117
 SHORT_DESCRIPTION:=Shared Wifi Library using amx
 
-PKG_SOURCE:=libswla-v3.15.0.tar.gz
-PKG_SOURCE_URL:=https://gitlab.com/prpl-foundation/prplmesh/pwhm/libraries/libswla/-/archive/v3.15.0
-PKG_HASH:=d5cc2f0244d51761c6aa42a517d023f5cbe7ce3073d320980efdfef0ce3807d5
-PKG_BUILD_DIR:=$(BUILD_DIR)/libswla-v3.15.0
+PKG_SOURCE_PROTO:=git
+PKG_SOURCE_VERSION:=dev_PPM-4117
+PKG_SOURCE_URL:=https://gitlab.com/prpl-foundation/prplmesh/pwhm/libraries/libswla.git
+PKG_MIRROR_HASH:=skip
+PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
 PKG_MAINTAINER:=Soft At Home <support.opensource@softathome.com>
 PKG_LICENSE:=BSD-2-Clause-Patent
 PKG_LICENSE_FILES:=LICENSE
