@@ -1,0 +1,620 @@
+From ad31565e098b2c59a0e7bd461c20d65bce80b655 Mon Sep 17 00:00:00 2001
+From: Sureshkumar <suresure@qti.qualcomm.com>
+Date: Sun, 29 Nov 2026 14:34:52 +0530
+Subject: [PATCH] prplmesh: WHM/pWHM functional fixes for MLO metrics and
+ station handling
+
+Station event handling:
+- Fix a race where a station that authenticates immediately after its
+  data model instance is created could be silently missed. The platform
+  event subsystem may coalesce or drop the authentication state change
+  notification on a freshly-created associated device instance. On
+  instance-added, pull the current authentication state directly from
+  the data model instead of waiting for a change notification that may
+  never arrive.
+
+Unassociated station link metric query:
+- Check the return value of the acknowledgement response send for an
+  unassociated station link metric query request and emit an error log
+  on failure.
+- Move the local station MAC, operating class, and channel variables
+  before the response send so they are available in the error log and
+  in the subsequent query event.
+
+MLO per-link station metrics (agent side):
+- Handle the case where a single associated station link metric entry
+  carries multiple per-link BSSID records for a multi-link station.
+  Previously such entries were rejected entirely; they are now accepted
+  and expanded into one record per affiliated link, with the correct
+  affiliated station MAC resolved from the multi-link station registry.
+
+Beacon measurement mode selection:
+- Read the station's RRM capability from the platform data model before
+  issuing a beacon measurement request to the station.
+- Downgrade active or passive measurement mode to table mode when the
+  station's reported capabilities do not include the requested
+  measurement type, rather than forwarding a request the station cannot
+  satisfy.
+- Fail open: if the capability field cannot be read (station not found,
+  field absent), proceed with the originally requested mode unchanged.
+
+Affiliated AP metrics (controller side):
+- Fix the BSSID field population for affiliated AP metrics: use the
+  BSSID carried in the received metric entry instead of leaving the
+  field at its zero-initialised value.
+
+Per-link affiliated station metrics (agent side):
+- Rewrite affiliated station metric collection to emit one record per
+  affiliated link with the correct per-link station MAC address.
+  Previously the multi-link station MAC was duplicated across all
+  affiliated link records, resulting in duplicate entries and incorrect
+  per-link attribution in the data model.
+
+Association frame lifecycle (WHM HAL):
+- Persist the raw association frame for a station on successful
+  connection so that it is available for capability-based decisions
+  throughout the station's association lifetime.
+- Clear the persisted frame on disassociation to avoid stale data
+  being used for a subsequent association of the same or a different
+  station.
+
+Code maintenance:
+- Remove stale comments in the link metrics task that described a
+  deferred implementation no longer reflected in the code.
+
+Signed-off-by: Sureshkumar <suresure@qti.qualcomm.com>
+---
+ .../fronthaul_manager/monitor/monitor.cpp     | 11 +++
+ .../monitor/monitor_stats.cpp                 | 94 +++++++------------
+ .../tasks/link_metrics_collection_task.cpp    | 49 +++++++++-
+ common/beerocks/bwl/whm/ap_wlan_hal_whm.cpp   | 18 ++++
+ common/beerocks/bwl/whm/base_wlan_hal_whm.cpp | 59 ++++++++++++
+ common/beerocks/bwl/whm/mon_wlan_hal_whm.cpp  | 37 +++++++-
+ controller/src/beerocks/master/controller.cpp |  2 +
+ .../src/beerocks/master/son_management.cpp    |  7 +-
+ .../master/tasks/link_metrics_task.cpp        | 29 ++----
+ .../beerocks/master/tasks/link_metrics_task.h | 13 ++-
+ 10 files changed, 225 insertions(+), 94 deletions(-)
+
+diff --git a/agent/src/beerocks/fronthaul_manager/monitor/monitor.cpp b/agent/src/beerocks/fronthaul_manager/monitor/monitor.cpp
+index 29e3f2699..cfa41a805 100644
+--- a/agent/src/beerocks/fronthaul_manager/monitor/monitor.cpp
++++ b/agent/src/beerocks/fronthaul_manager/monitor/monitor.cpp
+@@ -1176,11 +1176,22 @@ bool Monitor::create_ap_metrics_response(uint16_t mid, const std::vector<sMacAdd
+ 
+         auto reporting_info = radio_node->ap_metrics_reporting_info();
+ 
++        // For explicit AP_METRICS_QUERY responses (mid != 0), always include per-STA TLVs
++        // (0x96 Associated STA Link Metrics, 0xa2 Associated STA Traffic Stats, Wi-Fi 6 status)
++        // regardless of the Multi-AP Policy Config flags.  The controller explicitly requested
++        // full metrics, so omitting these TLVs just because a policy config has not yet been
++        // received (or was sent with the bits = 0) silently breaks EasyMesh metrics.
++        // For threshold-triggered proactive reports (mid == 0), respect the policy flags as
++        // intended by the Multi-AP Policy Config Metric Reporting Policy TLV.
++        const bool query_triggered = (mid != 0);
+         auto include_sta_traffic_stats_tlv =
++            query_triggered ||
+             reporting_info.include_associated_sta_traffic_stats_tlv_in_ap_metrics_response;
+         auto include_sta_link_metrics_tlv =
++            query_triggered ||
+             reporting_info.include_associated_sta_link_metrics_tlv_in_ap_metrics_response;
+         auto include_wifi_6_sta_status_report_tlv =
++            query_triggered ||
+             reporting_info.include_associated_wifi_6_sta_status_report_tlv_in_ap_metrics_response;
+ 
+         if (include_sta_traffic_stats_tlv || include_sta_link_metrics_tlv ||
+diff --git a/agent/src/beerocks/fronthaul_manager/monitor/monitor_stats.cpp b/agent/src/beerocks/fronthaul_manager/monitor/monitor_stats.cpp
+index f5070f0ee..ee69bce6a 100644
+--- a/agent/src/beerocks/fronthaul_manager/monitor/monitor_stats.cpp
++++ b/agent/src/beerocks/fronthaul_manager/monitor/monitor_stats.cpp
+@@ -179,7 +179,9 @@ void monitor_stats::send_associated_sta_link_metrics(const sMeasurementsRequest
+                             });
+ 
+     if (sta == mon_db->sta_end()) {
+-        LOG(ERROR) << "Could not find STA for ASSOCIATED_STA_LINK_METRIC_RESPONSE";
++        LOG(ERROR) << "Could not find STA " << request.mac
++                   << " in mon_db for ASSOCIATED_STA_LINK_METRIC_RESPONSE (mid="
++                   << request.message_id << ") — no response will be sent to the controller";
+         return;
+     }
+ 
+@@ -245,24 +247,17 @@ void monitor_stats::process(bool instant_handling)
+     bool send_activity_mode_notification = false;
+ 
+     if (eApActiveMode == beerocks::eApActiveMode::AP_ACTIVE_MODE) {
+-        // LOG(DEBUG) << "radio_stats.hal_stats.rx_bytes = " << uint32_t(radio_stats.hal_stats.rx_bytes)
+-        //             << " radio_stats.hal_stats.tx_bytes = " << uint32_t(radio_stats.hal_stats.tx_bytes)
+-        //             << " conf_ap_idle_threshold_B = " << uint32_t(conf_ap_idle_threshold_B)
+-        //             << " conf_ap_active_threshold_B = " << uint32_t(conf_ap_active_threshold_B);
+         if ((radio_stats.hal_stats.rx_bytes + radio_stats.hal_stats.tx_bytes) <
+             (2 * conf_ap_idle_threshold_B) /*2*(AP_IDLE_BYTES_THRESHOLD)*/) {
+             if (idle_timer > conf_ap_idle_stable_time_sec /*AP_IDLE_TIME_SEC_THRESHOLD*/) {
+                 eApActiveMode                   = beerocks::eApActiveMode::AP_IDLE_MODE;
+                 send_activity_mode_notification = true;
+-                //LOG(DEBUG) << "->AP_IDLE_MODE - send notification to slave , idle_timer" << int(idle_timer);
+             } else {
+-                //update idle timer
+                 idle_timer += (!idle_timer)
+                                   ? 1
+                                   : std::chrono::duration_cast<std::chrono::seconds>(
+                                         std::chrono::steady_clock::now() - idle_prev_timestamp)
+                                         .count();
+-                //LOG(DEBUG) << "AP_ACTIVE_MODE - idle_timer = " << int(idle_timer) << " conf_ap_idle_stable_time_sec = " << int(conf_ap_idle_stable_time_sec);
+             }
+             idle_prev_timestamp = std::chrono::steady_clock::now();
+         }
+@@ -290,7 +285,6 @@ void monitor_stats::process(bool instant_handling)
+     //send response
+     if (!requests_list.empty()) {
+         auto request = requests_list.front();
+-        // LOG(TRACE) << "Serving reqeust: mid = " << request.message_id << " MAC = " << request.mac;
+         if (request.mac == beerocks::net::network_utils::ZERO_MAC) {
+             send_hostap_measurements(request, radio_stats);
+         } else {
+@@ -329,11 +323,6 @@ void monitor_stats::process(bool instant_handling)
+         }
+ 
+         calculate_client_load(sta_node, radio_node, conf_active_client_th);
+-        // LOG(DEBUG) << "STATS_MEASUREMENT sta_mac=" << sta_mac << " tx_phy_rate= " << sta_node->get_load_tx_phy_rate() <<
+-        //                       " , tx_load = " << sta_node->get_load_tx_percentage() << "[%]" <<
+-        //                       " , tx_packets = " << sta_node->get_stats().tx_packets <<
+-        //                       " , tx_bytes = " << sta_node->get_stats().tx_bytes << std::endl;
+-        //" , tx_bit_rate = " << sta_node->get_stats().tx_bit_rate() <<
+     }
+ 
+     if (radio_stats.client_tx_load_tot_curr > 100) {
+@@ -356,10 +345,6 @@ void monitor_stats::process(bool instant_handling)
+ 
+     //send notifications
+     bool send_notification = false;
+-    /*
+-    *    channel load
+-    */
+-    //check if channel load passed monitor_channel_load_notification_th_percent
+     if ((radio_stats.channel_load_tot_curr >= conf_total_ch_load_notification_hi_th_percent) &&
+         (!radio_stats.channel_load_tot_is_above_hi_th)) {
+         radio_stats.channel_load_tot_is_above_hi_th = true;
+@@ -374,7 +359,6 @@ void monitor_stats::process(bool instant_handling)
+         LOG(DEBUG) << "LOAD_NOTIFICATION, Th down, channel_load="
+                    << int(radio_stats.channel_load_tot_curr);
+     }
+-    //check if current channel load delta passed monitor_channel_load_notification_delta_th_percent
+     if (radio_stats.channel_load_tot_is_above_hi_th) {
+         delta_val = abs(radio_stats.channel_load_tot_prev - radio_stats.channel_load_tot_curr);
+         if (delta_val >= conf_total_ch_load_notification_delta_th_percent) {
+@@ -383,10 +367,6 @@ void monitor_stats::process(bool instant_handling)
+         }
+     }
+ 
+-    /*
+-    *    radio_stats active STA count
+-    */
+-    //check if current number of active STAs passed min_active_sta_count
+     if ((radio_stats.active_client_count_curr < conf_min_active_client_count) &&
+         (radio_stats.active_client_count_is_above_th)) {
+         radio_stats.active_client_count_is_above_th = false;
+@@ -403,7 +383,6 @@ void monitor_stats::process(bool instant_handling)
+                (!radio_stats.active_client_count_is_above_th)) {
+         send_notification = false;
+     }
+-    //check if new active_sta was added
+     if (radio_stats.active_client_count_is_above_th) {
+         delta_val = radio_stats.active_client_count_curr - radio_stats.active_client_count_prev;
+         if (delta_val > 0) {
+@@ -413,10 +392,6 @@ void monitor_stats::process(bool instant_handling)
+         }
+     }
+ 
+-    /*
+-    *    active STA tx/rx load
+-    */
+-    //check if STAs load delta passed sta_load_notification_delta_th_percent
+     if (radio_stats.active_client_count_is_above_th) {
+         delta_val =
+             abs((radio_stats.client_tx_load_tot_prev + radio_stats.client_rx_load_tot_prev) -
+@@ -652,33 +627,36 @@ bool monitor_stats::add_ap_assoc_wifi_6_sta_status_report(ieee1905_1::CmduMessag
+ bool monitor_stats::add_affiliated_sta_metrics(ieee1905_1::CmduMessageTx &cmdu_tx,
+                                                const monitor_sta_node &sta_node)
+ {
+-    auto affiliated_sta_metrics_tlv = cmdu_tx.addClass<wfa_map::tlvAffiliatedStaMetrics>();
+-    if (!affiliated_sta_metrics_tlv) {
+-        LOG(ERROR) << "Couldn't addClass affiliated_sta_metrics_tlv";
+-        return false;
++    const auto &link_stats = sta_node.get_stats().hal_stats.link_stats;
++    if (link_stats.empty()) {
++        return true;
++    }
++
++    /* One TLV per affiliated link, keyed by that link's own MAC. Using the
++     * MLD MAC instead would make every affiliated link's TLV carry the same
++     * (wrong) key, so the controller's per-link lookup in
++     * db::dm_set_affiliated_sta_metrics() (matching against
++     * affiliated_sta.affiliated_sta_mac) would never find the link's DM path
++     * and silently drop the metrics update.
++     *
++     * Byte counters are sent as raw bytes (not through recalculate_byte_units())
++     * since pwhm reports per-link counters in raw bytes, unlike BSS-level stats
++     * which the driver reports in KB. Applying recalculate_byte_units() would
++     * divide by 1024, and the controller would then multiply by 1024 again,
++     * producing DM values that are 1024× larger than the actual driver counters. */
++    for (const auto &link : link_stats) {
++        auto affiliated_sta_metrics_tlv = cmdu_tx.addClass<wfa_map::tlvAffiliatedStaMetrics>();
++        if (!affiliated_sta_metrics_tlv) {
++            LOG(ERROR) << "Couldn't addClass affiliated_sta_metrics_tlv";
++            return false;
++        }
++        affiliated_sta_metrics_tlv->sta_mac_addr()        = link.link_mac;
++        affiliated_sta_metrics_tlv->bytes_sent()          = link.tx_bytes_cnt;
++        affiliated_sta_metrics_tlv->bytes_received()      = link.rx_bytes_cnt;
++        affiliated_sta_metrics_tlv->packets_sent()        = link.tx_packets_cnt;
++        affiliated_sta_metrics_tlv->packets_received()    = link.rx_packets_cnt;
++        affiliated_sta_metrics_tlv->packets_sent_errors() = link.tx_errors_cnt;
+     }
+-    auto affiliated_sta_stats = sta_node.get_stats().hal_stats.affiliated_sta_stats;
+-    /* sta_mac_addr identifies WHICH affiliated link these per-link counters
+-     * belong to. The caller (monitor.cpp) only invokes this function once per
+-     * affiliated link's own sta_node, so sta_node.get_mac() is already that
+-     * link's MAC — using the MLD MAC here instead would make every affiliated
+-     * link's TLV carry the same (wrong) key, so the controller's per-link
+-     * lookup in db::dm_set_affiliated_sta_metrics() (matching against
+-     * affiliated_sta.affiliated_sta_mac) never finds the link's DM path and
+-     * silently drops the metrics update. */
+-    affiliated_sta_metrics_tlv->sta_mac_addr() = tlvf::mac_from_string(sta_node.get_mac());
+-    /* affiliated_sta_stats.bytes_sent/bytes_received are per-link driver counters
+-     * reported in raw bytes (not KB), unlike the BSS-level stats which the driver
+-     * reports in KB and which go through recalculate_byte_units().  Applying
+-     * recalculate_byte_units() here would divide by 1024 (KIBIBYTES path), and the
+-     * controller would then multiply by 1024 again, producing DM values that are
+-     * 1024× larger than the actual driver counters.  Send the raw byte values so
+-     * the controller stores them directly without any unit conversion. */
+-    affiliated_sta_metrics_tlv->bytes_sent()     = affiliated_sta_stats.bytes_sent;
+-    affiliated_sta_metrics_tlv->bytes_received() = affiliated_sta_stats.bytes_received;
+-    affiliated_sta_metrics_tlv->packets_sent()        = affiliated_sta_stats.packets_sent;
+-    affiliated_sta_metrics_tlv->packets_received()    = affiliated_sta_stats.packets_received;
+-    affiliated_sta_metrics_tlv->packets_sent_errors() = affiliated_sta_stats.packets_sent_errors;
+ 
+     return true;
+ }
+diff --git a/agent/src/beerocks/slave/tasks/link_metrics_collection_task.cpp b/agent/src/beerocks/slave/tasks/link_metrics_collection_task.cpp
+index 16acd054c..72ed7913a 100644
+--- a/agent/src/beerocks/slave/tasks/link_metrics_collection_task.cpp
++++ b/agent/src/beerocks/slave/tasks/link_metrics_collection_task.cpp
+@@ -1546,7 +1546,54 @@ void LinkMetricsCollectionTask::handle_ap_metrics_response(ieee1905_1::CmduMessa
+                 LOG(ERROR) << "Failed getClassList<wfa_map::tlvAssociatedStaLinkMetrics>";
+                 continue;
+             }
+-            if (sta_link_metric->bssid_info_list_length() != 1) {
++            const uint8_t bssid_info_count = sta_link_metric->bssid_info_list_length();
++
++            /* Monitor already emits one TLV with multiple bssid_info entries for MLO STAs —
++             * one per affiliated link, each carrying the correct per-link bssid and RCPI/rates.
++             * Trust that data directly instead of rejecting it. */
++            if (bssid_info_count > 1) {
++                const sMacAddr &sta_mac = sta_link_metric->sta_mac();
++
++                bool concerns_current_bss = false;
++                for (uint8_t i = 0; i < bssid_info_count; i++) {
++                    if (std::get<1>(sta_link_metric->bssid_info_list(i)).bssid ==
++                        metric.bssid) {
++                        concerns_current_bss = true;
++                        break;
++                    }
++                }
++                if (!concerns_current_bss) {
++                    continue;
++                }
++
++                auto mld_it = mac_to_mld.find(sta_mac);
++                const AgentDB::sAssociatedStaMld *mld_info_ptr =
++                    (mld_it != mac_to_mld.end()) ? mld_it->second : nullptr;
++
++                for (uint8_t i = 0; i < bssid_info_count; i++) {
++                    const auto &bssid_info = std::get<1>(sta_link_metric->bssid_info_list(i));
++
++                    sMacAddr link_sta_mac = sta_mac;
++                    if (mld_info_ptr) {
++                        for (const auto &aff_sta : mld_info_ptr->affiliated_stas) {
++                            if (aff_sta.bssid == bssid_info.bssid) {
++                                link_sta_mac = aff_sta.affiliated_sta_mac;
++                                break;
++                            }
++                        }
++                    }
++
++                    if (collected_link_sta_macs.count(link_sta_mac)) {
++                        continue;
++                    }
++
++                    link_metrics_response.push_back({link_sta_mac, bssid_info});
++                    collected_link_sta_macs.insert(link_sta_mac);
++                }
++                continue;
++            }
++
++            if (bssid_info_count != 1) {
+                 LOG(ERROR) << "sta_link_metric->bssid_info_list_length() should be equal to 1";
+                 continue;
+             }
+diff --git a/common/beerocks/bwl/whm/ap_wlan_hal_whm.cpp b/common/beerocks/bwl/whm/ap_wlan_hal_whm.cpp
+index 35f76a9a8..58bd33268 100644
+--- a/common/beerocks/bwl/whm/ap_wlan_hal_whm.cpp
++++ b/common/beerocks/bwl/whm/ap_wlan_hal_whm.cpp
+@@ -11,6 +11,7 @@
+ #include <bpl/bpl_cfg.h>
+ #include <algorithm>
+ #include <bcl/beerocks_defines.h>
++#include <bwl/assoc_frame_db.h>
+ #include <bcl/beerocks_os_utils.h>
+ #include <bcl/beerocks_string_utils.h>
+ #include <bcl/beerocks_utils.h>
+@@ -2685,6 +2686,12 @@ bool ap_wlan_hal_whm::generate_connected_clients_events(
+                         assoc_frame_type = assoc_frame::AssocReqFrame::REASSOCIATION_REQUEST;
+                     }
+ 
++                    // Persist to the shared DB so capability_reporting_task's
++                    // SLO-preferred-source and MLO race-fallback lookups
++                    // (bwl::restore_assoc_frame_from_db[_by_mld_mac]) find a frame
++                    // instead of always missing on WHM.
++                    bwl::persist_assoc_frame(mac_addr, frame_body);
++
+                     auto assoc_frame = assoc_frame::AssocReqFrame::parse(
+                         msg->params.association_frame, msg->params.association_frame_length,
+                         assoc_frame_type);
+@@ -3355,6 +3362,14 @@ bool ap_wlan_hal_whm::process_sta_connected_event(
+                         assoc_frame_type = assoc_frame::AssocReqFrame::REASSOCIATION_REQUEST;
+                     }
+ 
++                    // Persist to the shared DB so capability_reporting_task's
++                    // SLO-preferred-source and MLO race-fallback lookups
++                    // (bwl::restore_assoc_frame_from_db[_by_mld_mac]) find a frame
++                    // instead of always missing on WHM. sta_mac holds the per-link
++                    // AssociatedDevice MAC for this BSS — the key the agent's MLO
++                    // affiliated-link lookup expects.
++                    bwl::persist_assoc_frame(sta_mac, frame_body);
++
+                     auto assoc_frame = assoc_frame::AssocReqFrame::parse(
+                         msg->params.association_frame, msg->params.association_frame_length,
+                         assoc_frame_type);
+@@ -3438,6 +3453,9 @@ bool ap_wlan_hal_whm::process_sta_disassoc_event(const std::string &interface,
+ 
+     event_queue_push(Event::STA_Disconnected, msg_buff);
+ 
++    // Remove the entry from the shared assoc frame DB.
++    bwl::remove_assoc_frame(sta_mac);
++
+     return true;
+ }
+ 
+diff --git a/common/beerocks/bwl/whm/base_wlan_hal_whm.cpp b/common/beerocks/bwl/whm/base_wlan_hal_whm.cpp
+index a5396c26a..7490e260c 100644
+--- a/common/beerocks/bwl/whm/base_wlan_hal_whm.cpp
++++ b/common/beerocks/bwl/whm/base_wlan_hal_whm.cpp
+@@ -537,6 +537,65 @@ void base_wlan_hal_whm::subscribe_to_sta_events()
+     m_ambiorix_cl.subscribe_to_object_event(wbapi_utils::search_path_ap(), sta_del_event_handler,
+                                             filter);
+ 
++    // Safety net for the broad AccessPoint.-rooted subscription above: libamxb may drop or
++    // coalesce the AuthenticationState change event on a newly-added AssociatedDevice instance
++    // (see TODO on the wifi_ad_path subscription). On instance-added, pull the current
++    // AuthenticationState directly instead of waiting for a change notification that may never
++    // arrive, so an already-authenticated STA is not missed.
++    auto sta_add_event_handler        = std::make_shared<sAmbiorixEventHandler>();
++    sta_add_event_handler->event_type = AMX_CL_INSTANCE_ADDED_EVT;
++
++    sta_add_event_handler->callback_fn = [this](AmbiorixVariant &event_data) -> void {
++        std::string sta_templ_path;
++        uint32_t sta_index;
++        if (!event_data.read_child(sta_templ_path, "path") || sta_templ_path.empty() ||
++            !event_data.read_child(sta_index, "index") || !sta_index) {
++            return;
++        }
++        std::string sta_path = sta_templ_path + std::to_string(sta_index) + ".";
++
++        std::string ap_path = wbapi_utils::get_path_ap_of_assocDev(sta_path);
++        auto vap_it =
++            std::find_if(m_vapsExtInfo.begin(), m_vapsExtInfo.end(),
++                         [&](const auto &element) { return element.second.path == ap_path; });
++        if (vap_it == m_vapsExtInfo.end()) {
++            return;
++        }
++
++        std::string sta_mac;
++        if (!m_ambiorix_cl.get_param<>(sta_mac, sta_path, "MACAddress") || sta_mac.empty()) {
++            LOG(WARNING) << "unknown sta path " << sta_path;
++            return;
++        }
++
++        auto sta_it = m_stations.find(sta_path);
++        if (sta_it != m_stations.end()) {
++            sta_it->second.mac = sta_mac;
++        } else {
++            m_stations.emplace(sta_path, sStationInfo(sta_path, sta_mac));
++        }
++
++        auto auth_state = m_ambiorix_cl.get_param(sta_path, "AuthenticationState");
++        if (!auth_state || auth_state->empty()) {
++            return;
++        }
++        bool connected = false;
++        if (!auth_state->get(connected) || !connected) {
++            return;
++        }
++
++        process_sta_connected_event(vap_it->first, sta_mac, "AuthenticationState",
++                                    auth_state.get(), sta_path, vap_it->second.path);
++    };
++
++    filter = "(path matches '" + wifi_ad_path +
++             "$')"
++             " && (notification == '" +
++             AMX_CL_INSTANCE_ADDED_EVT + "')";
++
++    m_ambiorix_cl.subscribe_to_object_event(wbapi_utils::search_path_ap(), sta_add_event_handler,
++                                            filter);
++
+     auto disasoc_event_handler         = std::make_shared<sAmbiorixEventHandler>();
+     disasoc_event_handler->event_type  = AMX_CL_DISASSOC_EVT;
+     disasoc_event_handler->callback_fn = [this](AmbiorixVariant &event_data) -> void {
+diff --git a/common/beerocks/bwl/whm/mon_wlan_hal_whm.cpp b/common/beerocks/bwl/whm/mon_wlan_hal_whm.cpp
+index 5e8963d96..70c42e726 100644
+--- a/common/beerocks/bwl/whm/mon_wlan_hal_whm.cpp
++++ b/common/beerocks/bwl/whm/mon_wlan_hal_whm.cpp
+@@ -10,6 +10,7 @@
+ #include <bwl/mon_wlan_hal_types.h>
+ 
+ #include <amxd/amxd_object.h>
++#include <bcl/beerocks_string_utils.h>
+ #include <bcl/beerocks_utils.h>
+ #include <bcl/network/network_utils.h>
+ #include <bwl/key_value_parser.h>
+@@ -578,6 +579,40 @@ bool mon_wlan_hal_whm::sta_beacon_11k_request(const std::string &vap_iface_name,
+         // Do NOT return false here - the API may still work even if the DM flag is not set
+     }
+ 
++    // Per-STA RRM capability check — read directly from pwhm's own TR-181 DM
++    // instead of parsing a persisted raw association frame. pwhm already decodes
++    // the RRM Enabled Capabilities IE from the STA's (re)association frame into
++    // AssociatedDevice.{i}.RrmCapabilities (comma-separated tokens). WHM doesn't
++    // need bwl::persist_assoc_frame since pwhm exposes the decoded capability.
++    // Fail-open (keep original mode) if the STA or the field can't be read.
++    // Measurement modes: 0=passive, 1=active, 2=table
++    uint8_t measurement_mode = req.measurement_mode;
++    if (measurement_mode == 1 /* ACTIVE */ || measurement_mode == 0 /* PASSIVE */) {
++        std::string sta_mac_str = tlvf::mac_to_string(req.sta_mac.oct);
++        std::string assoc_device_path =
++            wbapi_utils::search_path_assocDev_by_mac(vap_iface_name, sta_mac_str);
++        AmbiorixVariantSmartPtr assoc_device_obj = m_ambiorix_cl.get_object(assoc_device_path);
++        std::string rrm_caps;
++        if (assoc_device_obj && assoc_device_obj->read_child(rrm_caps, "RrmCapabilities")) {
++            const auto rrm_caps_vec = string_utils::str_split(rrm_caps, ',');
++            const std::string required_cap = (measurement_mode == 1 /* ACTIVE */)
++                                                 ? "BEACON_ACTIVE"
++                                                 : "BEACON_PASSIVE";
++            bool capable = std::find(rrm_caps_vec.begin(), rrm_caps_vec.end(), required_cap)
++                           != rrm_caps_vec.end();
++            if (!capable) {
++                LOG(DEBUG) << "sta_beacon_11k_request: STA " << sta_mac_str
++                           << " does not support beacon measurement mode="
++                           << int(measurement_mode) << " (RrmCapabilities=\"" << rrm_caps
++                           << "\") — downgrading to Table mode";
++                measurement_mode = 2; // TABLE
++            }
++        } else {
++            LOG(DEBUG) << "sta_beacon_11k_request: could not read RrmCapabilities for STA "
++                       << sta_mac_str << " — proceeding with mode=" << int(measurement_mode);
++        }
++    }
++
+     // Build args matching the PWHM sendRemoteMeasumentRequest API:
+     //   mac, bssid, class, channel, mode, timeout  (all required)
+     //   ssid, neighbor, duration, optionalElements  (optional)
+@@ -587,7 +622,7 @@ bool mon_wlan_hal_whm::sta_beacon_11k_request(const std::string &vap_iface_name,
+     args.add_child("bssid",   tlvf::mac_to_string(req.bssid.oct));
+     args.add_child("class",   uint8_t(req.op_class));   // operating class (e.g. 128 for 80MHz 5GHz)
+     args.add_child("channel", uint8_t(req.channel));
+-    args.add_child("mode",    int(req.measurement_mode)); // 0=passive, 1=active, 2=table
++    args.add_child("mode",    int(measurement_mode)); // 0=passive, 1=active, 2=table (after capability check)
+     args.add_child("timeout", 3000);                    // ms to wait for STA response
+ 
+     // Optional: ssid (empty = wildcard), neighbor, duration
+diff --git a/controller/src/beerocks/master/controller.cpp b/controller/src/beerocks/master/controller.cpp
+index 387c56890..601bcc905 100755
+--- a/controller/src/beerocks/master/controller.cpp
++++ b/controller/src/beerocks/master/controller.cpp
+@@ -4010,6 +4010,8 @@ bool Controller::handle_tlv_affiliated_ap_metrics(const sMacAddr &src_mac,
+ 
+         db::sAffiliatedApMetrics affl_ap_metrics;
+ 
++        affl_ap_metrics.bssid = affiliated_ap_metrics->bssid();
++
+         // Recalculate counters according to Agent Byte Units.
+         affl_ap_metrics.packets_sent       = affiliated_ap_metrics->packets_sent();
+         affl_ap_metrics.packets_received   = affiliated_ap_metrics->packets_received();
+diff --git a/controller/src/beerocks/master/son_management.cpp b/controller/src/beerocks/master/son_management.cpp
+index 90c64fcbb..38314b50f 100644
+--- a/controller/src/beerocks/master/son_management.cpp
++++ b/controller/src/beerocks/master/son_management.cpp
+@@ -3256,12 +3256,13 @@ void son_management::handle_bml_message(int sd, std::shared_ptr<beerocks_header>
+         }
+         response->op_error_code() = uint8_t(eUnAssocStaLinkMetricErrCode::SUCCESS);
+ 
+-        //send response to bml
+-        controller_ctx->send_cmdu(sd, cmdu_tx);
+-
+         auto sta_mac = request->sta_mac();
+         auto opclass = request->opclass();
+         auto channel = request->channel();
++        //send response to bml
++        if (!controller_ctx->send_cmdu(sd, cmdu_tx)) {
++            LOG(ERROR) << "Failed to send ACK for unassoc query sta=" << sta_mac;
++        }
+         LOG(DEBUG) << "request for unassociated sta_mac: " << sta_mac;
+         LinkMetricsTask::sUnAssociatedLinkMetricsQueryEvent new_event;
+         new_event.channel         = channel;
+diff --git a/controller/src/beerocks/master/tasks/link_metrics_task.cpp b/controller/src/beerocks/master/tasks/link_metrics_task.cpp
+index c8973a610..54cb61c7d 100644
+--- a/controller/src/beerocks/master/tasks/link_metrics_task.cpp
++++ b/controller/src/beerocks/master/tasks/link_metrics_task.cpp
+@@ -244,26 +244,15 @@ bool LinkMetricsTask::handle_cmdu_1905_ap_metrics_response(const sMacAddr &src_m
+         }
+     }
+ 
+-    /* TLV 0x64 — Affiliated STA Metrics (EasyMesh R6 §17.2.95)
+-     * Deferred: tlvAffiliatedStaMetrics is not yet auto-generated in this tlvf tree.
+-     * The topology task's handle_ap_metrics_response_message() handles this TLV
+-     * and calls db::dm_set_affiliated_sta_metrics() once the class is available. */
+-    LOG(DEBUG) << "AP_METRICS_RESPONSE: TLV 0x64 (AffiliatedStaMetrics) parsing deferred "
+-                  "to topology task (tlvAffiliatedStaMetrics not yet generated)";
+-
+-    /* -----------------------------------------------------------------------
+-     * TLV 0xE2 — Associated STA MLD Configuration Report (EasyMesh R6 §17.2.96)
+-     * Written to STAMLD.{k}.{MLDMACAddress,STAMLDConfig.*,AffiliatedSTA[]}
+-     * and fires QCOM_Vendor.AssocStaMldConfigReport vendor event.
+-     *
+-     * NOTE: tlvAssocStaMldConfigReport is not yet auto-generated in this tlvf
+-     * tree.  The topology task's handle_topology_response() already calls
+-     * update_assoc_sta_mld() when it processes the Associated STA MLD
+-     * Configuration Report TLV from the Topology Response message.
+-     * This handler is a placeholder for when the TLV arrives in AP_METRICS_RESPONSE.
+-     * ----------------------------------------------------------------------- */
+-    LOG(DEBUG) << "AP_METRICS_RESPONSE: TLV 0xE2 (AssocStaMldConfigReport) parsing deferred "
+-                  "to topology task (tlvAssocStaMldConfigReport not yet generated)";
++    /* TLV 0x64/0xE4 — Affiliated STA Metrics (EasyMesh R6 §17.2.95) is parsed
++     * and written to the DM by Controller::handle_tlv_affiliated_sta_metrics(),
++     * dispatched alongside this handler from handle_cmdu_1905_ap_metrics_response()
++     * in controller.cpp. No action needed here. */
++
++    /* TLV 0xE2 — Associated STA MLD Configuration Report (EasyMesh R6 §17.2.96)
++     * does not arrive in AP_METRICS_RESPONSE; it is reported in TOPOLOGY_RESPONSE
++     * and handled by topology_task's handle_topology_response() via
++     * database.update_assoc_sta_mld(). No action needed here. */
+ 
+     return true;
+ }
+diff --git a/controller/src/beerocks/master/tasks/link_metrics_task.h b/controller/src/beerocks/master/tasks/link_metrics_task.h
+index 45b8ab4bc..e83f785c1 100644
+--- a/controller/src/beerocks/master/tasks/link_metrics_task.h
++++ b/controller/src/beerocks/master/tasks/link_metrics_task.h
+@@ -58,13 +58,12 @@ public:
+      * Processes the following TLVs from the AP_METRICS_RESPONSE_MESSAGE:
+      *   - TLV 0xa2 (Associated STA Traffic Stats): writes to BSS.STA.* DM and fires
+      *     QCOM_Vendor.AssocStaTrafficStats vendor event.
+-     *   - TLV 0x64 (Affiliated STA Metrics, EasyMesh R6): writes to
+-     *     STAMLD.{k}.AffiliatedSTA.{l}.* DM and fires QCOM_Vendor.AffiliatedStaMetrics
+-     *     vendor event. (Deferred pending tlvAffiliatedStaMetrics auto-generation.)
+-     *   - TLV 0xE2 (Associated STA MLD Configuration Report, EasyMesh R6): writes to
+-     *     STAMLD.{k}.{STAMLDConfig,AffiliatedSTA[]} DM and fires
+-     *     QCOM_Vendor.AssocStaMldConfigReport vendor event. (Deferred pending
+-     *     tlvAssocStaMldConfigReport auto-generation.)
++     *   - TLV 0x64/0xE4 (Affiliated STA Metrics, EasyMesh R6): handled separately by
++     *     Controller::handle_tlv_affiliated_sta_metrics(), dispatched alongside this
++     *     function from handle_cmdu_1905_ap_metrics_response() in controller.cpp.
++     *   - TLV 0xE2 (Associated STA MLD Configuration Report, EasyMesh R6) does not
++     *     arrive in AP_METRICS_RESPONSE; it is reported in TOPOLOGY_RESPONSE and
++     *     handled by topology_task via database.update_assoc_sta_mld().
+      *
+      * @param src_mac Source MAC address (agent AL-MAC).
+      * @param cmdu_rx Received CMDU to be handled.
+-- 
+2.34.1
+
