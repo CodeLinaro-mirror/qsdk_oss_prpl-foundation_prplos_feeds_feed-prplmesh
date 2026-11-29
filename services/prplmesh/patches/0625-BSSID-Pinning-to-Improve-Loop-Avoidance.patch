@@ -1,0 +1,1089 @@
+From 86237dbc04ca358d2ca54c05f052c011f16ad810 Mon Sep 17 00:00:00 2001
+From: Tharunkumar Dhanasekaran <tdhanase@qti.qualcomm.com>
+Date: Wed, 18 Nov 2026 16:48:34 +0530
+Subject: [PATCH] BSSID Pinning to Improve Loop Avoidance
+
+Signed-off-by: Tharunkumar Dhanasekaran <tdhanase@qti.qualcomm.com>
+---
+ agent/src/beerocks/slave/agent_db.h           |   2 +
+ .../backhaul_manager/backhaul_manager.cpp     | 361 +++++++++++++++++-
+ .../slave/backhaul_manager/backhaul_manager.h |  11 +
+ .../src/beerocks/slave/nbapi/odl/agent.odl.in |  12 +
+ .../defaults.d/00_slave_configuration.odl.in  |   1 +
+ agent/src/beerocks/slave/son_slave_thread.cpp |  10 +
+ .../bwl/nl80211/sta_wlan_hal_nl80211.cpp      |  28 +-
+ documentation/prplMesh-configuration.md       |  14 +
+ framework/platform/bpl/cfg/dm/bpl_cfg.cpp     |  32 ++
+ framework/platform/bpl/cfg/linux/bpl_cfg.cpp  |  14 +
+ framework/platform/bpl/cfg/rdk/bpl_cfg.cpp    |  14 +
+ framework/platform/bpl/cfg/uci/bpl_cfg.cpp    |  41 ++
+ .../platform/bpl/cfg/uci/bpl_cfg_wifi.cpp     | 184 +++++++++
+ framework/platform/bpl/include/bpl/bpl_cfg.h  |  55 +++
+ 14 files changed, 769 insertions(+), 10 deletions(-)
+
+diff --git a/agent/src/beerocks/slave/agent_db.h b/agent/src/beerocks/slave/agent_db.h
+index 50ab0a1728..1a7f7bc697 100644
+--- a/agent/src/beerocks/slave/agent_db.h
++++ b/agent/src/beerocks/slave/agent_db.h
+@@ -174,6 +174,8 @@ public:
+         std::chrono::seconds controller_message_timeout_seconds;
+         std::chrono::seconds controller_heartbeat_state_timeout_seconds;
+         uint32_t indirect_controller_probe_miss_threshold;
++        uint32_t bssid_pin_hold_seconds;
++        uint32_t backhaul_reconnect_timeout_seconds;
+ 
+         int zwdfs_flag;
+         uint32_t best_channel_rank_threshold;
+diff --git a/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.cpp b/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.cpp
+index f47290b3f4..f18f858860 100644
+--- a/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.cpp
++++ b/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.cpp
+@@ -216,6 +216,9 @@ BackhaulManager::BackhaulManager(const config_file::sConfigSlave &config,
+ 
+ BackhaulManager::~BackhaulManager()
+ {
++    for (auto &radio_info : m_radios_info) {
++        cancel_bssid_pin_expiry_timer(radio_info);
++    }
+ #if defined(USE_PRPLMESH_WHM) || defined(USE_PRPLMESH_NLHAL)
+     if (m_timer_manager &&
+         m_wired_teardown_powersave_timer != beerocks::net::FileDescriptor::invalid_descriptor) {
+@@ -235,6 +238,88 @@ BackhaulManager::~BackhaulManager()
+     }
+ }
+ 
++void BackhaulManager::cancel_bssid_pin_expiry_timer(
++    const std::shared_ptr<sRadioInfo> &radio_info)
++{
++    if (!radio_info) {
++        return;
++    }
++
++    auto timer_owner = radio_info;
++    if (!radio_info->sta_iface.empty()) {
++        auto shared_iface_owner = get_radio_info_by_iface(radio_info->sta_iface);
++        if (shared_iface_owner) {
++            timer_owner = shared_iface_owner;
++        }
++    }
++
++    ++timer_owner->bssid_pin_timer_generation;
++    auto timer_fd = timer_owner->bssid_pin_expiry_timer_fd;
++    timer_owner->bssid_pin_expiry_timer_fd = beerocks::net::FileDescriptor::invalid_descriptor;
++    if (timer_fd != beerocks::net::FileDescriptor::invalid_descriptor && m_timer_manager &&
++        !m_timer_manager->remove_timer(timer_fd)) {
++        LOG(DEBUG) << "BSSID pin expiry timer was already removed for " << timer_owner->sta_iface;
++    }
++}
++
++bool BackhaulManager::start_bssid_pin_expiry_timer(
++    const std::shared_ptr<sRadioInfo> &radio_info, std::chrono::seconds delay)
++{
++    if (!radio_info || !m_timer_manager) {
++        return false;
++    }
++
++    auto timer_owner = radio_info;
++    if (!radio_info->sta_iface.empty()) {
++        auto shared_iface_owner = get_radio_info_by_iface(radio_info->sta_iface);
++        if (shared_iface_owner) {
++            timer_owner = shared_iface_owner;
++        }
++    }
++
++    const auto generation = timer_owner->bssid_pin_timer_generation + 1;
++    const auto timer_fd    = m_timer_manager->add_timer(
++        "Backhaul BSSID pin expiry", delay, std::chrono::milliseconds::zero(),
++        [this, timer_owner, generation](int fd, beerocks::EventLoop &) {
++            if (timer_owner->bssid_pin_timer_generation != generation ||
++                timer_owner->bssid_pin_expiry_timer_fd != fd) {
++                return true;
++            }
++
++            m_timer_manager->remove_timer(fd);
++            timer_owner->bssid_pin_expiry_timer_fd =
++                beerocks::net::FileDescriptor::invalid_descriptor;
++            if (!timer_owner->sta_wlan_hal || !timer_owner->sta_wlan_hal->unpin_bssid()) {
++                LOG(ERROR) << "BSSID pin hold expired but unpin failed on "
++                           << timer_owner->sta_iface << "; retrying in 1 second";
++                if (!start_bssid_pin_expiry_timer(timer_owner, std::chrono::seconds(1))) {
++                    LOG(ERROR) << "Failed to schedule BSSID unpin retry on "
++                               << timer_owner->sta_iface
++                               << "; BSSID may remain pinned until a later cleanup attempt";
++                }
++            }
++            return true;
++        });
++
++    if (timer_fd == beerocks::net::FileDescriptor::invalid_descriptor) {
++        LOG(ERROR) << "Failed to create BSSID pin expiry timer on " << timer_owner->sta_iface;
++        return false;
++    }
++
++    const auto previous_timer_fd = timer_owner->bssid_pin_expiry_timer_fd;
++    timer_owner->bssid_pin_timer_generation = generation;
++    timer_owner->bssid_pin_expiry_timer_fd  = timer_fd;
++    if (previous_timer_fd != beerocks::net::FileDescriptor::invalid_descriptor) {
++        auto old_timer_fd = previous_timer_fd;
++        if (!m_timer_manager->remove_timer(old_timer_fd)) {
++            LOG(DEBUG) << "Previous BSSID pin expiry timer was already removed for "
++                       << timer_owner->sta_iface;
++        }
++    }
++
++    return true;
++}
++
+ bool BackhaulManager::thread_init()
+ {
+     // Create UDS address where the server socket will listen for incoming connection requests.
+@@ -1930,6 +2015,70 @@ bool BackhaulManager::backhaul_fsm_wireless(bool &skip_select)
+             break;
+         }
+ 
++#ifdef USE_PRPLMESH_NLHAL
++        // UCI restores mesh-owned BSSID pins in wpa_supplicant at boot, but the hold timer is
++        // in-memory. Restart it for a disconnected STA so a stale pin cannot survive reboot.
++        for (auto &radio_info : m_radios_info) {
++            if (radio_info->sta_iface.empty() || !radio_info->sta_hal_initialized ||
++                !radio_info->sta_wlan_hal) {
++                continue;
++            }
++            // Multiple radio records can refer to links on the same MLD STA interface. Restore
++            // its mesh-owned pin and hold timer once, through the canonical interface owner.
++            if (get_radio_info_by_iface(radio_info->sta_iface) != radio_info) {
++                continue;
++            }
++
++            const auto radio_band = beerocks::utils::freq_type_to_radio_band_name(
++                radio_info->sta_wlan_hal->get_radio_info().frequency_band);
++            bool is_mesh_bssid_pin = false;
++            if (!beerocks::bpl::bpl_cfg_get_sta_vap_bh_bssid_pin(
++                    radio_info->sta_iface, radio_band, is_mesh_bssid_pin)) {
++                LOG(WARNING) << "Unable to check persisted BSSID pin for " << radio_info->sta_iface;
++                continue;
++            }
++            if (!is_mesh_bssid_pin) {
++                continue;
++            }
++
++            if (!radio_info->sta_wlan_hal->update_status()) {
++                LOG(WARNING) << "Unable to refresh STA status before restoring BSSID pin hold for "
++                             << radio_info->sta_iface;
++                continue;
++            }
++            if (radio_info->sta_wlan_hal->is_connected()) {
++                continue;
++            }
++
++            const auto pin_hold =
++                std::chrono::seconds(db->device_conf.backhaul_reconnect_timeout_seconds);
++            if (pin_hold == std::chrono::seconds::zero()) {
++                cancel_bssid_pin_expiry_timer(radio_info);
++                if (!radio_info->sta_wlan_hal->unpin_bssid() &&
++                    !start_bssid_pin_expiry_timer(radio_info, std::chrono::seconds(1))) {
++                    LOG(ERROR) << "Failed to immediately unpin persisted BSSID on "
++                               << radio_info->sta_iface
++                               << " or schedule cleanup retry; BSSID may remain pinned";
++                }
++                continue;
++            }
++
++            if (start_bssid_pin_expiry_timer(radio_info, pin_hold)) {
++                LOG(INFO) << "Restarted persisted BSSID pin hold for " << radio_info->sta_iface
++                          << " for " << pin_hold.count() << " seconds after startup";
++                continue;
++            }
++
++            LOG(ERROR) << "Failed to restart persisted BSSID pin hold for "
++                       << radio_info->sta_iface << "; attempting immediate unpin";
++            if (!radio_info->sta_wlan_hal->unpin_bssid() &&
++                !start_bssid_pin_expiry_timer(radio_info, std::chrono::seconds(1))) {
++                LOG(ERROR) << "Failed to unpin or schedule cleanup for persisted BSSID on "
++                           << radio_info->sta_iface;
++            }
++        }
++#endif
++
+         state_attempts = 0;     // for next state
+         reassociation  = false; // allow one reassociate() call in WAIT_WPS
+ 
+@@ -2814,10 +2963,38 @@ bool BackhaulManager::handle_slave_backhaul_message(int fd, ieee1905_1::CmduMess
+         LOG(DEBUG) << "ACTION_BACKHAUL_RECONNECT_COMMAND is received, when active state is "
+                    << FSM_CURR_STATE_STR;
+ 
++        m_reconnect_command_disconnect_iface.clear();
++
+         auto db = AgentDB::get();
+ 
+         if (db->backhaul.connection_type == AgentDB::sBackhaul::eConnectionType::Wireless) {
+-            FSM_MOVE_STATE(INIT_HAL);
++            // A reconnect command can carry the front-radio name while the connected bSTA HAL
++            // is keyed by its STA interface. Disconnect the active bSTA before resolving names.
++            bool connected_sta_found = false;
++            for (const auto &radio_info : m_radios_info) {
++                if (!radio_info || !radio_info->sta_wlan_hal ||
++                    !radio_info->sta_wlan_hal->is_connected()) {
++                    continue;
++                }
++
++                connected_sta_found = true;
++                m_reconnect_command_disconnect_iface = radio_info->sta_iface;
++                if (!radio_info->sta_wlan_hal->disconnect_backhaul_sta()) {
++                    m_reconnect_command_disconnect_iface.clear();
++                    LOG(ERROR) << "Reconnect command failed to disconnect connected bSTA on "
++                               << radio_info->sta_iface << "; leaving FSM unchanged for retry";
++                } else {
++                    LOG(INFO) << "Reconnect command requested disconnect of connected bSTA on "
++                              << radio_info->sta_iface
++                              << "; waiting for its Disconnected event to drive backhaul recovery";
++                }
++                break;
++            }
++
++            // No connected bSTA needs the event-driven path; retain the previous fallback.
++            if (!connected_sta_found) {
++                FSM_MOVE_STATE(INIT_HAL);
++            }
+         } else {
+             FSM_MOVE_STATE(RESTART);
+         }
+@@ -3353,6 +3530,10 @@ bool BackhaulManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t even
+ 
+     case Event::Connected: {
+ 
++        if (iface == m_reconnect_command_disconnect_iface) {
++            m_reconnect_command_disconnect_iface.clear();
++        }
++
+         auto iface_hal = get_wireless_hal(iface);
+         if (!iface_hal) {
+             LOG(ERROR) << "Slave for iface " << iface << " not found!";
+@@ -3390,6 +3571,19 @@ bool BackhaulManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t even
+             break;
+         }
+ 
++        if (bssid != beerocks::net::network_utils::ZERO_MAC &&
++            bssid != beerocks::net::network_utils::WILD_MAC) {
++            if (iface_hal->pin_bssid(bssid)) {
++                LOG(DEBUG) << "Pinned connected backhaul BSSID " << bssid << " on iface " << iface;
++                cancel_bssid_pin_expiry_timer(get_radio_info_by_iface(iface));
++            } else {
++                LOG(ERROR) << "Failed to pin backhaul BSSID " << bssid << " on iface " << iface;
++            }
++        } else {
++            LOG(WARNING) << "Skipping BSSID pin for invalid address " << bssid
++                         << " on iface " << iface;
++        }
++
+         if (db->device_conf.certification_mode) {
+             /* When the station is connected we wanted to enable
+                3addr multicast packets entering the system.
+@@ -3710,16 +3904,25 @@ bool BackhaulManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t even
+     } break;
+ 
+     case Event::Disconnected: {
+-        if ((m_prev_bh_connection == backhaul_connection::Wireless) && (m_backhaul_switch)) {
++        const bool reconnect_command_disconnect =
++            !m_reconnect_command_disconnect_iface.empty() &&
++            iface == m_reconnect_command_disconnect_iface;
++        if (reconnect_command_disconnect) {
++            m_reconnect_command_disconnect_iface.clear();
++        }
++
++        // Wireless-to-wired switching owns its disconnect; do not start wireless recovery.
++        if (!reconnect_command_disconnect &&
++            (m_prev_bh_connection == backhaul_connection::Wireless) && (m_backhaul_switch)) {
+             LOG(DEBUG) << " Skip Disconnected event during wireless to wired backhaul switching" ;
+             return true;
+         }
+-        if (FSM_IS_IN_STATE(WAIT_WPS)) {
++        if (FSM_IS_IN_STATE(WAIT_WPS) && !reconnect_command_disconnect) {
+             return true;
+         }
+         auto db = AgentDB::get();
+-#if defined(USE_PRPLMESH_WHM) || defined(USE_PRPLMESH_NLHAL)
+         bool recovery_cycle_owns_disconnect = false;
++#if defined(USE_PRPLMESH_WHM) || defined(USE_PRPLMESH_NLHAL)
+         // A disabled bSTA must not enter the ordinary WIRELESS_WAIT_FOR_RECONNECT ->
+         // INITIATE_SCAN -> RESTART path.  The radio is intentionally down, so scanning it
+         // cannot recover anything and only destroys the in-memory radio state.  On this event
+@@ -3748,7 +3951,20 @@ bool BackhaulManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t even
+                 iface_hal->set_3addr_mcast(false);
+             }
+         }
+-        if (iface == db->backhaul.selected_iface_name) {
++        bool is_selected_backhaul_sta_iface =
++            reconnect_command_disconnect || iface == db->backhaul.selected_iface_name;
++        if (!is_selected_backhaul_sta_iface &&
++            db->backhaul.selected_iface_radio_mac != beerocks::net::network_utils::ZERO_MAC) {
++            for (const auto &radio_info : m_radios_info) {
++                if (radio_info &&
++                    radio_info->radio_mac == db->backhaul.selected_iface_radio_mac &&
++                    radio_info->sta_iface == iface) {
++                    is_selected_backhaul_sta_iface = true;
++                    break;
++                }
++            }
++        }
++        if (is_selected_backhaul_sta_iface) {
+ 
+             // The normal WAIT_WPS path owns chirp startup after a RESTART. A chirp for a bSTA
+             // that was already provisioned is only armed below, once the wired switch has been
+@@ -3786,6 +4002,8 @@ bool BackhaulManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t even
+ #endif
+             if (FSM_IS_IN_STATE(OPERATIONAL) || FSM_IS_IN_STATE(CONNECTED)) {
+ 
++                // Wired failover and recovery-owned disconnects returned above; loop isolation
++                // and active steering retain their separate paths below.
+                 if (m_backhaul_steering_bssid == beerocks::net::network_utils::ZERO_MAC) {
+                     platform_notify_error(bpl::eErrorCode::BH_DISCONNECTED,
+                                           "Backhaul disconnected on operational state");
+@@ -3793,8 +4011,85 @@ bool BackhaulManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t even
+ 
+                     restart_dpp_chirp_after_disconnect(iface);
+ 
+-                    // Start a fresh scan immediately after the physical disconnect.
+-                    FSM_MOVE_STATE(INITIATE_SCAN);
++                    const bool normal_disconnect = !m_loop_isolation_disconnect &&
++                                                   !m_backhaul_switch &&
++                                                   !recovery_cycle_owns_disconnect;
++                    if (!normal_disconnect) {
++                        // Loop isolation and backhaul switching retain the immediate-scan path.
++                        LOG(INFO) << "Recovery disconnect - starting a fresh scan immediately";
++                        FSM_MOVE_STATE(INITIATE_SCAN);
++                    } else {
++                        // Keep retrying the last AP through the reconnect window so daisy agents
++                        // can detect controller reachability loss before another BSS is selected.
++                        const auto reconnect_timeout = std::chrono::seconds(
++                            db->device_conf.backhaul_reconnect_timeout_seconds);
++                        state_time_stamp_timeout =
++                            std::chrono::steady_clock::now() + reconnect_timeout;
++
++                        auto selected_radio_info = get_radio_info_by_iface(iface);
++                        // This handler matches the selected iface or selected radio's STA iface,
++                        // so the global BSSID is the last known BSSID for this selected STA radio.
++                        const auto last_bssid     = db->backhaul.backhaul_bssid;
++                        if (reconnect_timeout == std::chrono::seconds::zero()) {
++                            if (selected_radio_info && selected_radio_info->sta_wlan_hal) {
++                                cancel_bssid_pin_expiry_timer(selected_radio_info);
++                                if (!selected_radio_info->sta_wlan_hal->unpin_bssid() &&
++                                    !start_bssid_pin_expiry_timer(selected_radio_info,
++                                                                  std::chrono::seconds(1))) {
++                                    LOG(ERROR) << "Failed to immediately unpin backhaul BSSID on "
++                                               << iface
++                                               << " or schedule cleanup retry; BSSID may remain "
++                                                  "pinned";
++                                }
++                            }
++                        } else if (selected_radio_info && selected_radio_info->sta_wlan_hal &&
++                            last_bssid != beerocks::net::network_utils::ZERO_MAC &&
++                            last_bssid != beerocks::net::network_utils::WILD_MAC) {
++                            // Establish the post-disconnect pin first; only a successful pin gets
++                            // an expiry timer for the reconnect window.
++                            if (selected_radio_info->sta_wlan_hal->pin_bssid(last_bssid)) {
++                                LOG(DEBUG) << "Pinned last backhaul BSSID " << last_bssid << " on "
++                                           << iface << " for " << reconnect_timeout.count()
++                                           << " seconds after disconnect";
++                                if (!start_bssid_pin_expiry_timer(
++                                        selected_radio_info, reconnect_timeout)) {
++                                    if (selected_radio_info->sta_wlan_hal->unpin_bssid()) {
++                                        LOG(WARNING) << "BSSID pin expiry timer creation failed; "
++                                                        "released the pin immediately on "
++                                                     << iface;
++                                    } else if (!start_bssid_pin_expiry_timer(
++                                                   selected_radio_info,
++                                                   std::chrono::seconds(1))) {
++                                        LOG(ERROR) << "Failed to release or schedule cleanup for "
++                                                      "BSSID pin on "
++                                                   << iface << "; BSSID may remain pinned";
++                                    }
++                                }
++                            } else {
++                                // Keep a prior successful pin's expiry as cleanup; this failed
++                                // attempt must not extend the hold it could not re-establish.
++                                LOG(ERROR) << "Failed to re-pin last backhaul BSSID " << last_bssid
++                                           << " on iface " << iface;
++                            }
++                        } else {
++                            // Keep any prior cleanup timer; this disconnect has no valid new pin.
++                            LOG(WARNING) << "Cannot pin last backhaul BSSID after disconnect on "
++                                         << iface
++                                         << "; continuing passive reconnect without a pin";
++                        }
++
++                        if (reconnect_command_disconnect && selected_radio_info &&
++                            selected_radio_info->sta_wlan_hal) {
++                            if (selected_radio_info->sta_wlan_hal->reconnect_backhaul_sta()) {
++                                LOG(INFO) << "Requested bSTA reconnect on " << iface
++                                          << " after controller disconnect";
++                            } else {
++                                LOG(ERROR) << "Failed to request bSTA reconnect on " << iface;
++                            }
++                        }
++
++                        FSM_MOVE_STATE(WIRELESS_WAIT_FOR_RECONNECT);
++                    }
+                 } else {
+                     // The steer caused a disconnect. Do not cancel the steering timer yet -
+                     // give the bSTA the full remaining steering window (up to the 10s timeout)
+@@ -4906,8 +5201,58 @@ bool BackhaulManager::handle_backhaul_steering_request(ieee1905_1::CmduMessageRx
+         return false;
+     }
+ 
++    auto steering_radio_info = get_radio_info_by_iface(active_hal->get_iface_name());
++    if (!active_hal->unpin_bssid()) {
++        LOG(ERROR) << "Failed to unpin current BSSID before steering on "
++                   << active_hal->get_iface_name();
++        // Preserve an existing expiry; otherwise arm the configured cleanup window for this
++        // existing pin. This does not initiate steering or create a steering-disconnect hold.
++        if (!steering_radio_info) {
++            if (active_hal->unpin_bssid()) {
++                LOG(WARNING) << "No radio state available for steering cleanup timer; immediate "
++                                "unpin retry succeeded on "
++                             << active_hal->get_iface_name();
++            } else {
++                LOG(ERROR) << "No radio state available to schedule BSSID cleanup after steering "
++                              "unpin failure on "
++                           << active_hal->get_iface_name() << "; BSSID may remain pinned";
++            }
++        } else if (steering_radio_info->bssid_pin_expiry_timer_fd ==
++                   beerocks::net::FileDescriptor::invalid_descriptor) {
++            if (!start_bssid_pin_expiry_timer(
++                    steering_radio_info,
++                    std::chrono::seconds(db->device_conf.bssid_pin_hold_seconds))) {
++                if (active_hal->unpin_bssid()) {
++                    LOG(WARNING) << "Failed to schedule steering BSSID cleanup; immediate unpin "
++                                    "retry succeeded on "
++                                 << active_hal->get_iface_name();
++                } else if (!start_bssid_pin_expiry_timer(steering_radio_info,
++                                                         std::chrono::seconds(1))) {
++                    LOG(ERROR) << "Failed to schedule steering BSSID cleanup retry on "
++                               << active_hal->get_iface_name() << "; BSSID may remain pinned";
++                }
++            }
++        }
++
++        // This matches the existing steering-timeout failure response; no more specific reason
++        // code exists for a local HAL unpin failure.
++        auto response = create_backhaul_steering_response(
++            wfa_map::tlvErrorCode::eReasonCode::
++                BACKHAUL_STEERING_REQUEST_REJECTED_TARGET_BSS_SIGNAL_NOT_SUITABLE,
++            bssid);
++        if (!response) {
++            LOG(ERROR) << "Failed to build Backhaul Steering Response message.";
++            return false;
++        }
++        send_cmdu_to_broker(cmdu_tx, db->controller_info.bridge_mac, db->bridge.mac);
++        return true;
++    }
++    cancel_bssid_pin_expiry_timer(steering_radio_info);
++
+     // Trigger (asynchronously) a scan of the target BSSID on the target channel.
+-    // The steering itself will be done when the scan results are received.
++    // The steering itself will be done when the scan results are received. Keep the BSSID
++    // unpinned here: a failed scan call may still have started a scan, and the existing steering
++    // timeout/fallback path owns recovery if the requested roam does not complete.
+     // If this function call fails for some reason (for example because a scan was already in
+     // progress - We don't know if the supplicant returns a failure or not in that case), there is
+     // still the possibility that we receive scan results and do the steering. Thus do not send a
+diff --git a/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.h b/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.h
+index 810f57b730..07f8622898 100644
+--- a/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.h
++++ b/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.h
+@@ -806,6 +806,8 @@ private:
+     bool m_backhaul_switch  = false;
+     // A loop-isolation disconnect must not disable downstream fronthaul VAPs.
+     bool m_loop_isolation_disconnect = false;
++    // Track controller-requested disconnects so their event always starts backhaul recovery.
++    std::string m_reconnect_command_disconnect_iface;
+ #ifdef BEEROCKS_RDKB
+     std::shared_ptr<beerocks::net::BridgeStateManager> m_bridge_state_manager;
+ #endif
+@@ -900,6 +902,11 @@ public:
+                                                      /**< Timer fd for the automatic DPP_CHIRP
+                                                           presence-announcement cycle, or
+                                                           invalid_descriptor if not armed */
++        int bssid_pin_expiry_timer_fd = beerocks::net::FileDescriptor::invalid_descriptor;
++                                                     /**< Timer fd for releasing this STA
++                                                          interface's backhaul BSSID pin after
++                                                          disconnect. Shared MLD links use one. */
++        uint64_t bssid_pin_timer_generation = 0; /**< Invalidates callbacks from canceled timers. */
+         bool dpp_provisioning_done = false;         /**< Flag: Set once the bSTA has associated
+                                                           to the backhaul BSS, so chirping stops */
+ 
+@@ -952,6 +959,10 @@ public:
+     };
+ 
+ private:
++    void cancel_bssid_pin_expiry_timer(const std::shared_ptr<sRadioInfo> &radio_info);
++    bool start_bssid_pin_expiry_timer(const std::shared_ptr<sRadioInfo> &radio_info,
++                                      std::chrono::seconds delay);
++
+     /**
+      * The BSSID of the target BSS in an ongoing backhaul steering operation.
+      * Empty MAC address if no steering operation is in progress.
+diff --git a/agent/src/beerocks/slave/nbapi/odl/agent.odl.in b/agent/src/beerocks/slave/nbapi/odl/agent.odl.in
+index 4a20aacc6e..160db4098b 100644
+--- a/agent/src/beerocks/slave/nbapi/odl/agent.odl.in
++++ b/agent/src/beerocks/slave/nbapi/odl/agent.odl.in
+@@ -66,6 +66,18 @@
+                 on action validate call check_range [1, 255];
+             }
+ 
++            /* Seconds to keep the backhaul STA pinned to its current BSSID after disconnect. */
++            %persistent uint32 BssidPinHoldSeconds {
++                default 5;
++                on action validate call check_range [5, 10];
++            }
++
++            /* Seconds to wait before scanning for another backhaul BSS after disconnect; 0 scans immediately */
++            %persistent uint32 BackhaulReconnectTimeoutSeconds {
++                default 90;
++                on action validate call check_range [0, 500];
++            }
++
+             /* Bitwise flags controlling the Zero Wait DFS feature (On-Radar, On-Selection, Pre-CAC) */
+             %persistent uint32 ZeroWaitDFSFlag {
+                 default 0;
+diff --git a/agent/src/beerocks/slave/nbapi/odl/defaults.d/00_slave_configuration.odl.in b/agent/src/beerocks/slave/nbapi/odl/defaults.d/00_slave_configuration.odl.in
+index 2296ab123a..c43c9df650 100644
+--- a/agent/src/beerocks/slave/nbapi/odl/defaults.d/00_slave_configuration.odl.in
++++ b/agent/src/beerocks/slave/nbapi/odl/defaults.d/00_slave_configuration.odl.in
+@@ -2,6 +2,7 @@
+ 	object '@AGENT_ROOT_DM@' {
+ 		object 'Configuration' {
+ 			parameter BackhaulWireInterface = '@BEEROCKS_BH_WIRE_IFACE@';
++			parameter BackhaulReconnectTimeoutSeconds = 90;
+ 		}
+ 	}
+ }
+diff --git a/agent/src/beerocks/slave/son_slave_thread.cpp b/agent/src/beerocks/slave/son_slave_thread.cpp
+index c29ed563dc..46d9417f93 100644
+--- a/agent/src/beerocks/slave/son_slave_thread.cpp
++++ b/agent/src/beerocks/slave/son_slave_thread.cpp
+@@ -939,6 +939,13 @@ bool slave_thread::read_platform_configuration()
+         LOG(WARNING) << "get_indirect_controller_probe_miss_threshold() failed!"
+                      << " using default configuration ";
+     }
++    if (!bpl::get_bssid_pin_hold_seconds(db->device_conf.bssid_pin_hold_seconds)) {
++        LOG(WARNING) << "get_bssid_pin_hold_seconds() failed! using default configuration";
++    }
++    if (!bpl::get_backhaul_reconnect_timeout_seconds(
++            db->device_conf.backhaul_reconnect_timeout_seconds)) {
++        LOG(WARNING) << "get_backhaul_reconnect_timeout_seconds() failed! using default configuration";
++    }
+ 
+     // Set local_gw flag
+     db->device_conf.local_gw =
+@@ -1043,6 +1050,9 @@ bool slave_thread::read_platform_configuration()
+                << db->device_conf.check_indirect_connectivity_to_controller_enable;
+     LOG(DEBUG) << "indirect_controller_probe_miss_threshold: "
+                << db->device_conf.indirect_controller_probe_miss_threshold;
++    LOG(DEBUG) << "bssid_pin_hold_seconds: " << db->device_conf.bssid_pin_hold_seconds;
++    LOG(DEBUG) << "backhaul_reconnect_timeout_seconds: "
++               << db->device_conf.backhaul_reconnect_timeout_seconds;
+     LOG(DEBUG) << "fh_vaps_state_control: " << db->device_conf.fh_vaps_state_control;
+ 
+     return true;
+diff --git a/common/beerocks/bwl/nl80211/sta_wlan_hal_nl80211.cpp b/common/beerocks/bwl/nl80211/sta_wlan_hal_nl80211.cpp
+index a364c46b05..5194bef67e 100644
+--- a/common/beerocks/bwl/nl80211/sta_wlan_hal_nl80211.cpp
++++ b/common/beerocks/bwl/nl80211/sta_wlan_hal_nl80211.cpp
+@@ -1222,7 +1222,20 @@ bool sta_wlan_hal_nl80211::pin_bssid(const sMacAddr &bssid)
+                    << ": no active network";
+         return false;
+     }
+-    return set_network(m_active_network_id, "bssid", tlvf::mac_to_string(bssid));
++    const auto bssid_string = tlvf::mac_to_string(bssid);
++    if (!set_network(m_active_network_id, "bssid", bssid_string)) {
++        return false;
++    }
++#ifdef USE_PRPLMESH_NLHAL
++    const auto radio_band =
++        beerocks::utils::freq_type_to_radio_band_name(get_radio_info().frequency_band);
++    if (!beerocks::bpl::bpl_cfg_set_sta_vap_bh_bssid(get_iface_name(), radio_band,
++                                                      bssid_string)) {
++        // Keep the runtime pin successful so the backhaul FSM still arms its cleanup timer.
++        LOG(ERROR) << "Failed to persist BSSID pin for interface " << get_iface_name();
++    }
++#endif
++    return true;
+ }
+ 
+ bool sta_wlan_hal_nl80211::unpin_bssid()
+@@ -1232,7 +1245,18 @@ bool sta_wlan_hal_nl80211::unpin_bssid()
+                    << ": no active network";
+         return false;
+     }
+-    return set_network(m_active_network_id, "bssid", "any");
++    if (!set_network(m_active_network_id, "bssid", "any")) {
++        return false;
++    }
++#ifdef USE_PRPLMESH_NLHAL
++    const auto radio_band =
++        beerocks::utils::freq_type_to_radio_band_name(get_radio_info().frequency_band);
++    if (!beerocks::bpl::bpl_cfg_set_sta_vap_bh_bssid(get_iface_name(), radio_band, "")) {
++        LOG(ERROR) << "Failed to clear persisted BSSID pin for interface " << get_iface_name();
++        return false;
++    }
++#endif
++    return true;
+ }
+ 
+ bool sta_wlan_hal_nl80211::is_disconnected()
+diff --git a/documentation/prplMesh-configuration.md b/documentation/prplMesh-configuration.md
+index 3c3b8e129f..75dd679f27 100644
+--- a/documentation/prplMesh-configuration.md
++++ b/documentation/prplMesh-configuration.md
+@@ -92,6 +92,8 @@ All Agent config options are located in path:
+ | `BackhaulWireInterface`    | string | wan           | Network interface used for wired backhaul.                                  |
+ | `StopOnFailureAttempts`    | uint32 | 1             | Retry attempts before stopping agent due to failures. 0 disables retries.   |
+ | `IndirectControllerProbeMissThreshold` | uint32 | 3 | Consecutive missed indirect HLE probes before hop-count reachability is cleared (1 preserves single-miss behavior; valid range 1-255). |
++| `BssidPinHoldSeconds`      | uint32 | 5             | Seconds to keep the backhaul STA pinned to its last BSSID after disconnect (valid range 5-10). |
++| `BackhaulReconnectTimeoutSeconds` | uint32 | 90 | Seconds to wait before scanning for another backhaul BSS after disconnect (valid range 0-500; 0 scans immediately without holding a BSSID). |
+ | `ZeroWaitDFSFlag`          | uint32 | 0             | Bitwise flags controlling Zero Wait DFS features.                           |
+ | `ClientsMeasurementMode`   | uint32 | 1             | Client measurement mode: 0-disabled, 1-enabled for all, 2-selected clients. |
+ | `MandatoryInterfaces`      | string |               | Comma-separated list of wireless interfaces (empty = use all).              |
+@@ -106,6 +108,18 @@ On OpenWrt, configure the same setting with the UCI option
+ `IndirectControllerProbeMissThreshold` from the Agent data model. The value is loaded during
+ platform configuration, so restart the agent after changing it.
+ 
++Configure the BSSID pin hold with the OpenWrt UCI option `bssid_pin_hold_seconds`; WHM reads
++`BssidPinHoldSeconds` from the Agent data model. The value is in seconds and must be between 5
++and 10 inclusive; the UCI and DM getters fall back to 5 when the value is missing or invalid. The
++default is 5 seconds. Linux and RDK BPL backends currently use the default because they do not
++expose a platform-specific setting source for this option.
++
++Configure the normal backhaul reconnect window with the OpenWrt UCI option
++`backhaul_reconnect_timeout_seconds`; WHM reads `BackhaulReconnectTimeoutSeconds` from the Agent
++data model. The value is in seconds and must be between 0 and 500 inclusive; missing or invalid
++values fall back to 90 seconds. A value of 0 immediately releases any backhaul BSSID pin and
++proceeds to scanning. Restart the agent after changing this setting.
++
+ 
+ ### A short overview of controller tasks
+ 
+diff --git a/framework/platform/bpl/cfg/dm/bpl_cfg.cpp b/framework/platform/bpl/cfg/dm/bpl_cfg.cpp
+index 2d1f3da9ab..90e1517563 100644
+--- a/framework/platform/bpl/cfg/dm/bpl_cfg.cpp
++++ b/framework/platform/bpl/cfg/dm/bpl_cfg.cpp
+@@ -575,6 +575,38 @@ bool get_indirect_controller_probe_miss_threshold(uint32_t &threshold)
+     return true;
+ }
+ 
++bool get_bssid_pin_hold_seconds(uint32_t &hold_seconds)
++{
++    hold_seconds = DEFAULT_BSSID_PIN_HOLD_SECONDS;
++    if (!read_agent_config_param("BssidPinHoldSeconds", hold_seconds)) {
++        MAPF_ERR("Failed to read BssidPinHoldSeconds; using default");
++        return false;
++    }
++
++    if (hold_seconds < 5 || hold_seconds > 10) {
++        MAPF_ERR("BssidPinHoldSeconds must be in [5, 10]; using default");
++        hold_seconds = DEFAULT_BSSID_PIN_HOLD_SECONDS;
++        return false;
++    }
++    return true;
++}
++
++bool get_backhaul_reconnect_timeout_seconds(uint32_t &timeout_seconds)
++{
++    timeout_seconds = DEFAULT_BACKHAUL_RECONNECT_TIMEOUT_SECONDS;
++    if (!read_agent_config_param("BackhaulReconnectTimeoutSeconds", timeout_seconds)) {
++        MAPF_ERR("Failed to read BackhaulReconnectTimeoutSeconds; using default");
++        return false;
++    }
++
++    if (timeout_seconds > 500) {
++        MAPF_ERR("BackhaulReconnectTimeoutSeconds must be in [0, 500]; using default");
++        timeout_seconds = DEFAULT_BACKHAUL_RECONNECT_TIMEOUT_SECONDS;
++        return false;
++    }
++    return true;
++}
++
+ bool get_controller_discovery_timeout_seconds(std::chrono::seconds &timeout_seconds)
+ {
+     timeout_seconds = std::chrono::seconds(DEFAULT_CONTROLLER_DISCOVERY_TIMEOUT_SEC);
+diff --git a/framework/platform/bpl/cfg/linux/bpl_cfg.cpp b/framework/platform/bpl/cfg/linux/bpl_cfg.cpp
+index a1209137de..e6d9b3f853 100644
+--- a/framework/platform/bpl/cfg/linux/bpl_cfg.cpp
++++ b/framework/platform/bpl/cfg/linux/bpl_cfg.cpp
+@@ -968,6 +968,20 @@ bool get_indirect_controller_probe_miss_threshold(uint32_t &threshold)
+     return true;
+ }
+ 
++bool get_bssid_pin_hold_seconds(uint32_t &hold_seconds)
++{
++    // This backend has no platform-specific setting source for this value.
++    hold_seconds = DEFAULT_BSSID_PIN_HOLD_SECONDS;
++    return true;
++}
++
++bool get_backhaul_reconnect_timeout_seconds(uint32_t &timeout_seconds)
++{
++    // This backend has no platform-specific setting source for this value.
++    timeout_seconds = DEFAULT_BACKHAUL_RECONNECT_TIMEOUT_SECONDS;
++    return true;
++}
++
+ bool get_controller_discovery_timeout_seconds(std::chrono::seconds &timeout_seconds)
+ {
+     timeout_seconds = std::chrono::seconds{DEFAULT_CONTROLLER_DISCOVERY_TIMEOUT_SEC};
+diff --git a/framework/platform/bpl/cfg/rdk/bpl_cfg.cpp b/framework/platform/bpl/cfg/rdk/bpl_cfg.cpp
+index 46edb515f2..e0b4d34e97 100644
+--- a/framework/platform/bpl/cfg/rdk/bpl_cfg.cpp
++++ b/framework/platform/bpl/cfg/rdk/bpl_cfg.cpp
+@@ -1675,6 +1675,20 @@ bool get_indirect_controller_probe_miss_threshold(uint32_t &threshold)
+     return true;
+ }
+ 
++bool get_bssid_pin_hold_seconds(uint32_t &hold_seconds)
++{
++    // This backend has no platform-specific setting source for this value.
++    hold_seconds = DEFAULT_BSSID_PIN_HOLD_SECONDS;
++    return true;
++}
++
++bool get_backhaul_reconnect_timeout_seconds(uint32_t &timeout_seconds)
++{
++    // This backend has no platform-specific setting source for this value.
++    timeout_seconds = DEFAULT_BACKHAUL_RECONNECT_TIMEOUT_SECONDS;
++    return true;
++}
++
+ bool get_controller_discovery_timeout_seconds(std::chrono::seconds &timeout_seconds)
+ {
+     return true;
+diff --git a/framework/platform/bpl/cfg/uci/bpl_cfg.cpp b/framework/platform/bpl/cfg/uci/bpl_cfg.cpp
+index 800507b44b..01485c7ddd 100644
+--- a/framework/platform/bpl/cfg/uci/bpl_cfg.cpp
++++ b/framework/platform/bpl/cfg/uci/bpl_cfg.cpp
+@@ -1075,6 +1075,47 @@ bool get_indirect_controller_probe_miss_threshold(uint32_t &threshold)
+     return true;
+ }
+ 
++bool get_bssid_pin_hold_seconds(uint32_t &hold_seconds)
++{
++    int configured_hold_seconds = DEFAULT_BSSID_PIN_HOLD_SECONDS;
++    if (cfg_get_prplmesh_param_int_default("bssid_pin_hold_seconds", &configured_hold_seconds,
++                                           DEFAULT_BSSID_PIN_HOLD_SECONDS) == RETURN_ERR) {
++        MAPF_INFO("Failed to read bssid_pin_hold_seconds; using default");
++        hold_seconds = DEFAULT_BSSID_PIN_HOLD_SECONDS;
++        return false;
++    }
++
++    if (configured_hold_seconds < 5 || configured_hold_seconds > 10) {
++        MAPF_ERR("bssid_pin_hold_seconds must be in [5, 10]; using default");
++        hold_seconds = DEFAULT_BSSID_PIN_HOLD_SECONDS;
++        return false;
++    }
++
++    hold_seconds = static_cast<uint32_t>(configured_hold_seconds);
++    return true;
++}
++
++bool get_backhaul_reconnect_timeout_seconds(uint32_t &timeout_seconds)
++{
++    int configured_timeout_seconds = DEFAULT_BACKHAUL_RECONNECT_TIMEOUT_SECONDS;
++    if (cfg_get_prplmesh_param_int_default("backhaul_reconnect_timeout_seconds",
++                                           &configured_timeout_seconds,
++                                           DEFAULT_BACKHAUL_RECONNECT_TIMEOUT_SECONDS) == RETURN_ERR) {
++        MAPF_INFO("Failed to read backhaul_reconnect_timeout_seconds; using default");
++        timeout_seconds = DEFAULT_BACKHAUL_RECONNECT_TIMEOUT_SECONDS;
++        return false;
++    }
++
++    if (configured_timeout_seconds < 0 || configured_timeout_seconds > 500) {
++        MAPF_ERR("backhaul_reconnect_timeout_seconds must be in [0, 500]; using default");
++        timeout_seconds = DEFAULT_BACKHAUL_RECONNECT_TIMEOUT_SECONDS;
++        return false;
++    }
++
++    timeout_seconds = static_cast<uint32_t>(configured_timeout_seconds);
++    return true;
++}
++
+ bool get_controller_discovery_timeout_seconds(std::chrono::seconds &timeout_seconds)
+ {
+     int retVal = -1;
+diff --git a/framework/platform/bpl/cfg/uci/bpl_cfg_wifi.cpp b/framework/platform/bpl/cfg/uci/bpl_cfg_wifi.cpp
+index 60e317132c..6f73328908 100644
+--- a/framework/platform/bpl/cfg/uci/bpl_cfg_wifi.cpp
++++ b/framework/platform/bpl/cfg/uci/bpl_cfg_wifi.cpp
+@@ -3531,6 +3531,190 @@ bool bpl_cfg_set_sta_vap_bh_credentials(const std::string &iface,
+ }
+ 
+ 
++bool bpl_cfg_set_sta_vap_bh_bssid(const std::string &iface, const std::string &radio_band,
++                                  const std::string &bssid)
++{
++    const std::string package_name = "wireless";
++    const std::string section_type = "wifi-iface";
++    const std::string backhaul_type = std::to_string(beerocks::eBssType::BSS_TYPE_BACKHAUL);
++
++    if (iface.empty()) {
++        LOG(ERROR) << __func__ << ": refusing to update BSSID with an empty interface name";
++        return false;
++    }
++
++    std::vector<std::string> sections;
++    if (!uci_get_all_sections(package_name, section_type, sections)) {
++        LOG(ERROR) << __func__ << ": failed to get wifi-iface sections";
++        return false;
++    }
++
++    std::vector<std::string> matched_sections;
++    std::string band_candidate;
++    bool band_match_ambiguous = false;
++    for (const auto &section_name : sections) {
++        OptionsUnorderedMap section_options;
++        if (!uci_get_section(package_name, section_type, section_name, section_options)) {
++            continue;
++        }
++
++        const auto mode_it     = section_options.find("mode");
++        const auto multi_ap_it = section_options.find("multi_ap");
++        if (mode_it == section_options.end() || mode_it->second != "sta" ||
++            multi_ap_it == section_options.end() || multi_ap_it->second != backhaul_type) {
++            continue;
++        }
++
++        const auto ifname_it = section_options.find("ifname");
++        if (ifname_it != section_options.end() && ifname_it->second == iface) {
++            matched_sections.push_back(section_name);
++            continue;
++        }
++
++        const auto device_it = section_options.find("device");
++        if (!radio_band.empty() && device_it != section_options.end() &&
++            get_refined_band(device_it->second) == radio_band) {
++            if (band_candidate.empty()) {
++                band_candidate = section_name;
++            } else {
++                band_match_ambiguous = true;
++            }
++        }
++    }
++
++    if (matched_sections.empty()) {
++        if (band_candidate.empty() || band_match_ambiguous) {
++            LOG(ERROR) << __func__ << ": no unique backhaul STA section for interface " << iface
++                       << " and radio band " << radio_band;
++            return false;
++        }
++        matched_sections.push_back(band_candidate);
++    }
++
++    bool update_succeeded = true;
++    for (const auto &matched_section : matched_sections) {
++        OptionsUnorderedMap current_options;
++        if (!uci_get_section(package_name, section_type, matched_section, current_options)) {
++            LOG(ERROR) << __func__ << ": failed to read section " << matched_section;
++            update_succeeded = false;
++            continue;
++        }
++        const auto current_bssid = current_options.find("bssid");
++        const auto pin_owner = current_options.find("prplmesh_bssid_pin");
++        const bool is_mesh_owned = pin_owner != current_options.end() && pin_owner->second == "1";
++        if (!is_mesh_owned && current_bssid != current_options.end()) {
++            // Do not take ownership of a user-configured static BSSID. It remains in UCI across
++            // unpin and reboot; the runtime supplicant pin is still applied independently.
++            LOG(DEBUG) << __func__ << ": preserving static BSSID in section " << matched_section;
++            continue;
++        }
++        if (bssid.empty() && !is_mesh_owned) {
++            continue;
++        }
++        if (!bssid.empty() && is_mesh_owned && current_bssid != current_options.end() &&
++            current_bssid->second == bssid) {
++            continue;
++        }
++
++        const OptionsUnorderedMap options = {{"bssid", bssid},
++                                             {"prplmesh_bssid_pin", bssid.empty() ? "" : "1"}};
++        if (!uci_set_section(package_name, section_type, matched_section, options, true)) {
++            LOG(ERROR) << __func__ << ": failed to " << (bssid.empty() ? "clear" : "persist")
++                       << " BSSID for interface " << iface << " in section " << matched_section;
++            update_succeeded = false;
++            continue;
++        }
++
++        LOG(INFO) << __func__ << ": " << (bssid.empty() ? "cleared" : "persisted")
++                  << " BSSID " << bssid << " for interface " << iface << " in section "
++                  << matched_section;
++    }
++    return update_succeeded;
++}
++
++
++bool bpl_cfg_get_sta_vap_bh_bssid_pin(const std::string &iface, const std::string &radio_band,
++                                      bool &is_pinned)
++{
++    const std::string package_name = "wireless";
++    const std::string section_type = "wifi-iface";
++    const std::string backhaul_type = std::to_string(beerocks::eBssType::BSS_TYPE_BACKHAUL);
++    const std::string pin_owner_option = "prplmesh_bssid_pin";
++    is_pinned = false;
++
++    if (iface.empty()) {
++        LOG(ERROR) << __func__ << ": refusing lookup with an empty interface name";
++        return false;
++    }
++
++    std::vector<std::string> sections;
++    if (!uci_get_all_sections(package_name, section_type, sections)) {
++        LOG(ERROR) << __func__ << ": failed to get wifi-iface sections";
++        return false;
++    }
++
++    std::vector<std::string> matched_sections;
++    std::string band_candidate;
++    bool band_match_ambiguous = false;
++    for (const auto &section_name : sections) {
++        OptionsUnorderedMap section_options;
++        if (!uci_get_section(package_name, section_type, section_name, section_options)) {
++            continue;
++        }
++
++        const auto mode_it     = section_options.find("mode");
++        const auto multi_ap_it = section_options.find("multi_ap");
++        if (mode_it == section_options.end() || mode_it->second != "sta" ||
++            multi_ap_it == section_options.end() || multi_ap_it->second != backhaul_type) {
++            continue;
++        }
++
++        const auto ifname_it = section_options.find("ifname");
++        if (ifname_it != section_options.end() && ifname_it->second == iface) {
++            matched_sections.push_back(section_name);
++            continue;
++        }
++
++        const auto device_it = section_options.find("device");
++        if (!radio_band.empty() && device_it != section_options.end() &&
++            get_refined_band(device_it->second) == radio_band) {
++            if (band_candidate.empty()) {
++                band_candidate = section_name;
++            } else {
++                band_match_ambiguous = true;
++            }
++        }
++    }
++
++    if (matched_sections.empty()) {
++        if (band_candidate.empty() || band_match_ambiguous) {
++            LOG(ERROR) << __func__ << ": no unique backhaul STA section for interface " << iface
++                       << " and radio band " << radio_band;
++            return false;
++        }
++        matched_sections.push_back(band_candidate);
++    }
++
++    bool read_succeeded = true;
++    for (const auto &matched_section : matched_sections) {
++        OptionsUnorderedMap section_options;
++        if (!uci_get_section(package_name, section_type, matched_section, section_options)) {
++            LOG(ERROR) << __func__ << ": failed to read section " << matched_section;
++            read_succeeded = false;
++            continue;
++        }
++        const auto pin_owner = section_options.find(pin_owner_option);
++        const auto bssid    = section_options.find("bssid");
++        is_pinned = is_pinned ||
++                    (pin_owner != section_options.end() && pin_owner->second == "1" &&
++                     bssid != section_options.end() && !bssid->second.empty());
++    }
++    // A confirmed mesh-owned pin is enough to restart cleanup even if another link section
++    // could not be read; the unpin operation will clear every readable mesh-owned section.
++    return is_pinned || read_succeeded;
++}
++
++
+ eBstaSupplicantRestartStatus bpl_cfg_update_bsta_mld_grp(const std::string &radio_band,
+                                                          int8_t mld_unit)
+ {
+diff --git a/framework/platform/bpl/include/bpl/bpl_cfg.h b/framework/platform/bpl/include/bpl/bpl_cfg.h
+index afad77bc7a..faea321adb 100644
+--- a/framework/platform/bpl/include/bpl/bpl_cfg.h
++++ b/framework/platform/bpl/include/bpl/bpl_cfg.h
+@@ -210,6 +210,10 @@ constexpr bool DEFAULT_CHECK_CONNECTIVITY_TO_CONTROLLER_ENABLE = true;
+ constexpr bool DEFAULT_CHECK_INDIRECT_CONNECTIVITY_TO_CONTROLLER_ENABLE = true;
+ // Default consecutive indirect HLE probe misses before advertising the controller unreachable.
+ constexpr uint32_t DEFAULT_INDIRECT_CONTROLLER_PROBE_MISS_THRESHOLD = 3;
++// Default time to keep a disconnected backhaul STA pinned to its last BSSID.
++constexpr uint32_t DEFAULT_BSSID_PIN_HOLD_SECONDS = 5;
++// Default wait before scanning for another backhaul BSS after a normal disconnect.
++constexpr uint32_t DEFAULT_BACKHAUL_RECONNECT_TIMEOUT_SECONDS = 90;
+ // Default value for controller discovery timeout in controller connectivity task
+ constexpr std::chrono::seconds DEFAULT_CONTROLLER_DISCOVERY_TIMEOUT_SEC{30};
+ // Default value for controller message timeout in controller connectivity task
+@@ -1662,6 +1666,24 @@ bool get_check_indirect_connectivity_to_controller_enable(bool &check_indirect_c
+  */
+ bool get_indirect_controller_probe_miss_threshold(uint32_t &threshold);
+ 
++/**
++ * @brief Reads the backhaul STA BSSID pin hold duration after disconnect.
++ *
++ * @param[out] hold_seconds Hold duration in seconds, in the range [5, 10].
++ * @return true on success, otherwise false
++ */
++bool get_bssid_pin_hold_seconds(uint32_t &hold_seconds);
++
++/**
++ * @brief Reads the normal backhaul reconnect wait in seconds.
++ *
++ * A value of zero skips the wait and BSSID pin hold. Valid values are in [0, 500].
++ *
++ * @param[out] timeout_seconds Reconnect wait in seconds.
++ * @return true on success, otherwise false.
++ */
++bool get_backhaul_reconnect_timeout_seconds(uint32_t &timeout_seconds);
++
+ /**
+  * @brief Reads controller discovery timeout in seconds.
+  *
+@@ -1900,6 +1922,39 @@ bool bpl_cfg_set_sta_vap_bh_credentials(const std::string &iface,
+                                   const son::wireless_utils::sBssInfoConf &configuration,
+                                   const std::string &radio_band);
+ 
++/**
++ * @brief Persist or clear a mesh-managed BSSID pin for a backhaul STA in wireless UCI.
++ *
++ * Finds all matching backhaul STA wifi-iface sections by interface name and commits the same
++ * bssid option and mesh ownership marker to each, so an MLD-wide pin is applied to every link.
++ * If no interface-name match exists, a unique radio-band match is used as a fallback. Existing
++ * static BSSID options are preserved. An empty @p bssid removes the option only from sections
++ * carrying the mesh ownership marker.
++ *
++ * @param[in] iface      Backhaul STA interface name.
++ * @param[in] radio_band Radio band used for the unique-match fallback when no interface-name
++ *                        match exists.
++ * @param[in] bssid      BSSID to persist, or empty to clear the pin.
++ * @return true on success, false if the section could not be identified or updated.
++ */
++bool bpl_cfg_set_sta_vap_bh_bssid(const std::string &iface, const std::string &radio_band,
++                                  const std::string &bssid);
++
++/**
++ * @brief Check whether the backhaul STA has a mesh-managed persisted BSSID pin.
++ *
++ * Checks all matching backhaul STA link sections. Returns pinned if any section has a
++ * mesh-owned BSSID pin; static BSSID settings are not treated as temporary mesh pins.
++ *
++ * @param[in] iface      Backhaul STA interface name.
++ * @param[in] radio_band Radio band used for the unique-match fallback when no interface-name
++ *                        match exists.
++ * @param[out] is_pinned True when a mesh-owned BSSID pin is persisted.
++ * @return true on successful lookup, false if the section could not be identified or read.
++ */
++bool bpl_cfg_get_sta_vap_bh_bssid_pin(const std::string &iface, const std::string &radio_band,
++                                      bool &is_pinned);
++
+ /**
+  * @brief Return codes for bpl_cfg_update_bsta_mld_grp indicating whether
+  * the wpa_supplicant needs to be restarted to pick up the new MLD group.
+-- 
+2.34.1
+
