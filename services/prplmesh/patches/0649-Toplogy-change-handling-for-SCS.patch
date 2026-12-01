@@ -1,0 +1,992 @@
+From 1c48bbecc8f94f713575367e0d64d1a723008da5 Mon Sep 17 00:00:00 2001
+From: mpaluri <mpaluri@qti.qualcomm.com>
+Date: Tue, 24 Nov 2026 15:09:05 -0800
+Subject: [PATCH] Toplogy change handling for SCS
+
+This change adds support to reinstall SCS on the changed path when
+client roams to a different Agent
+
+Signed-off-by: Manaswini Paluri <mpaluri@qti.qualcomm.com>
+
+diff --git a/agent/src/beerocks/slave/agent_db.h b/agent/src/beerocks/slave/agent_db.h
+index 61e30c4c2..4816fb384 100644
+--- a/agent/src/beerocks/slave/agent_db.h
++++ b/agent/src/beerocks/slave/agent_db.h
+@@ -1417,6 +1417,20 @@ public:
+      */
+     std::unordered_map<sMacAddr, sMacAddr> downstream_agent_bsta;
+ 
++    /**
++     * @brief Cache of the peer (bSTA) MAC used when programming SCS_CONFIGURE for a stream.
++     *
++     * Key:   QMID assigned by the controller.
++     * Value: Peer MAC passed to hostapd on the SCS ADD — either the client MAC itself
++     *        (leaf / directly-connected client) or the downstream bSTA MAC (intermediate hop).
++     *
++     * Populated on SCS ADD and consumed on SCS REMOVE.  Exists specifically to handle
++     * the case where the controller sends REMOVE after the client has disconnected:
++     * remote_stations may no longer carry the client entry at that point, so we cannot
++     * re-derive the bSTA MAC — this cache provides the authoritative value.
++     */
++    std::unordered_map<uint16_t, sMacAddr> scs_installed_bsta;
++
+     /**
+      * Internal structure to keep MLO configuration configured
+      */
+diff --git a/agent/src/beerocks/slave/tasks/service_prioritization_task.cpp b/agent/src/beerocks/slave/tasks/service_prioritization_task.cpp
+index c624da635..66febb4e6 100644
+--- a/agent/src/beerocks/slave/tasks/service_prioritization_task.cpp
++++ b/agent/src/beerocks/slave/tasks/service_prioritization_task.cpp
+@@ -11,6 +11,7 @@
+ #include "../son_slave_thread.h"
+ #include <beerocks/tlvf/beerocks_message_apmanager.h>
+ 
++#include <bcl/beerocks_qos_utils.h>
+ #include <bcl/beerocks_utils.h>
+ #include <bcl/network/network_utils.h>
+ #include <bpl/bpl_service_prio_utils.h>
+@@ -727,15 +728,44 @@ bool ServicePrioritizationTask::handle_qos_management_descriptors(
+         }
+ 
+         /*
+-         * Resolve the bSTA MAC of the immediate downstream agent through which
+-         * this client is reachable.  For a directly-associated client the entry
+-         * is absent from remote_stations; use the client MAC itself as peer_mac
+-         * (hostapd treats it as a directly-connected STA).
++         * Resolve the peer MAC (bSTA or client) to pass to hostapd's SCS_CONFIGURE.
++         *
++         * For ADD/Change: the client is still visible — look up remote_stations to
++         * get the downstream bSTA MAC for intermediate hops, or fall back to the
++         * client MAC for the leaf hop.  Cache the resolved peer MAC keyed by QMID
++         * so REMOVE can use it even after the client has left remote_stations.
++         *
++         * For REMOVE: the client may have already disconnected and been removed from
++         * remote_stations by the time the controller sends the REMOVE.  Use the
++         * cached peer MAC stored at ADD time.  On cache miss (should not happen in
++         * normal operation), fall back to client MAC and log a warning.
+          */
+-        sMacAddr peer_mac = descriptor_tlv->client_mac();
+-        auto rs_it = db->remote_stations.find(descriptor_tlv->client_mac());
+-        if (rs_it != db->remote_stations.end()) {
+-            peer_mac = rs_it->second.bsta_mac;
++        const auto desc_info = beerocks::qos_management::parse_qos_management_descriptor_element(
++            descriptor_tlv->descriptor_element(), descriptor_tlv->descriptor_element_length());
++
++        const uint16_t qmid = descriptor_tlv->qmid();
++        sMacAddr peer_mac;
++
++        if (desc_info.is_valid() &&
++            desc_info.request_type == beerocks::qos_management::eDescriptorRequestType::Remove) {
++            auto cache_it = db->scs_installed_bsta.find(qmid);
++            if (cache_it != db->scs_installed_bsta.end()) {
++                peer_mac = cache_it->second;
++                db->scs_installed_bsta.erase(cache_it);
++            } else {
++                LOG(WARNING) << "SCS REMOVE: no cached bSTA for qmid=" << qmid
++                             << " client=" << descriptor_tlv->client_mac()
++                             << " — falling back to client MAC";
++                peer_mac = descriptor_tlv->client_mac();
++            }
++        } else {
++            // ADD or Change: resolve from remote_stations and populate the cache.
++            peer_mac      = descriptor_tlv->client_mac();
++            auto rs_it    = db->remote_stations.find(descriptor_tlv->client_mac());
++            if (rs_it != db->remote_stations.end()) {
++                peer_mac = rs_it->second.bsta_mac;
++            }
++            db->scs_installed_bsta[qmid] = peer_mac;
+         }
+ 
+         auto descriptor_request = message_com::create_vs_message<
+diff --git a/controller/src/beerocks/master/db/db.cpp b/controller/src/beerocks/master/db/db.cpp
+index 5a70f7cb8..dfc464484 100644
+--- a/controller/src/beerocks/master/db/db.cpp
++++ b/controller/src/beerocks/master/db/db.cpp
+@@ -8676,6 +8676,196 @@ void db::clear_need_send_network_level_descriptor(const sMacAddr &bssid,
+     key_it->second.need_send = false;
+ }
+ 
++void db::set_scs_installed_path(const sMacAddr &client_mac,
++                                const std::vector<sScsInstalledHop> &path)
++{
++    m_scs_client_state[client_mac].installed_path = path;
++}
++
++const db::sScsClientState *db::get_scs_client_state(const sMacAddr &client_mac) const
++{
++    auto it = m_scs_client_state.find(client_mac);
++    return (it != m_scs_client_state.end()) ? &it->second : nullptr;
++}
++
++bool db::has_scs_state(const sMacAddr &client_mac) const
++{
++    return m_scs_client_state.count(client_mac) > 0;
++}
++
++void db::set_scs_disconnect_timer(const sMacAddr &client_mac, const sMacAddr &last_bssid)
++{
++    auto &state                  = m_scs_client_state[client_mac];
++    state.disconnect_timer_active = true;
++    state.last_bssid              = last_bssid;
++    state.disconnect_time         = std::chrono::steady_clock::now();
++}
++
++void db::clear_scs_disconnect_timer(const sMacAddr &client_mac)
++{
++    auto it = m_scs_client_state.find(client_mac);
++    if (it != m_scs_client_state.end()) {
++        it->second.disconnect_timer_active = false;
++    }
++}
++
++void db::clear_scs_client_state(const sMacAddr &client_mac)
++{
++    m_scs_client_state.erase(client_mac);
++}
++
++std::vector<db::sControllerQmDescriptor>
++db::get_network_level_descriptors_for_client(const sMacAddr &client_mac) const
++{
++    std::vector<sControllerQmDescriptor> result;
++    for (const auto &bssid_entry : m_controller_qm_descriptors) {
++        const auto &bssid     = bssid_entry.first;
++        const auto  client_it = bssid_entry.second.find(client_mac);
++        if (client_it == bssid_entry.second.end()) {
++            continue;
++        }
++        for (const auto &key_entry : client_it->second) {
++            const auto &stored = key_entry.second;
++            if (stored.descriptor_config_type != eDescriptorConfigType::NETWORK_LEVEL) {
++                continue;
++            }
++            sControllerQmDescriptor d;
++            d.bssid                  = bssid;
++            d.client_mac             = client_mac;
++            d.qmid                   = stored.qmid;
++            d.scsid                  = stored.scsid;
++            d.descriptor_element     = stored.descriptor_element;
++            d.descriptor_config_type = stored.descriptor_config_type;
++            d.need_send              = stored.need_send;
++            d.descriptor_key         = key_entry.first;
++            result.push_back(d);
++        }
++    }
++    return result;
++}
++
++bool db::update_application_descriptor_bssid(const sMacAddr &client_mac,
++                                              const sMacAddr &old_bssid,
++                                              const sMacAddr &new_bssid)
++{
++    auto old_bss_it = m_controller_qm_descriptors.find(old_bssid);
++    if (old_bss_it == m_controller_qm_descriptors.end()) {
++        return false;
++    }
++
++    auto old_cli_it = old_bss_it->second.find(client_mac);
++    if (old_cli_it == old_bss_it->second.end()) {
++        return false;
++    }
++
++    bool any_updated = false;
++
++    for (auto it = old_cli_it->second.begin(); it != old_cli_it->second.end();) {
++        const auto source_type = static_cast<eDescriptorSource>(it->first & 0xFF);
++
++        if (source_type != eDescriptorSource::APPLICATION ||
++            it->second.descriptor_config_type != eDescriptorConfigType::NETWORK_LEVEL) {
++            ++it;
++            continue;
++        }
++
++        const uint16_t key  = it->first;
++        auto           entry = it->second; // copy before erase
++        entry.need_send      = true;
++
++        // Erase from the inner map first — does not affect the outer map, so
++        // old_bss_it and old_cli_it remain valid through here.
++        it = old_cli_it->second.erase(it);
++
++        // Insert into new BSSID.  operator[] may insert a new outer-map key and
++        // rehash, invalidating old_bss_it and old_cli_it.  Neither is dereferenced
++        // again inside the loop after this point.
++        m_controller_qm_descriptors[new_bssid][client_mac][key] = std::move(entry);
++        any_updated = true;
++    }
++
++    if (!any_updated) {
++        return false;
++    }
++
++    // Re-find: inserting new_bssid above may have rehashed the outer map.
++    old_bss_it = m_controller_qm_descriptors.find(old_bssid);
++    if (old_bss_it == m_controller_qm_descriptors.end()) {
++        return true;
++    }
++    old_cli_it = old_bss_it->second.find(client_mac);
++    if (old_cli_it != old_bss_it->second.end() && old_cli_it->second.empty()) {
++        old_bss_it->second.erase(old_cli_it);
++    }
++    if (old_bss_it->second.empty()) {
++        m_controller_qm_descriptors.erase(old_bss_it);
++    }
++
++    return true;
++}
++
++bool db::mark_application_descriptor_needs_send(const sMacAddr &client_mac,
++                                                const sMacAddr &bssid)
++{
++    auto bss_it = m_controller_qm_descriptors.find(bssid);
++    if (bss_it == m_controller_qm_descriptors.end()) {
++        return false;
++    }
++
++    auto cli_it = bss_it->second.find(client_mac);
++    if (cli_it == bss_it->second.end()) {
++        return false;
++    }
++
++    bool any_marked = false;
++    for (auto &key_entry : cli_it->second) {
++        const auto source_type = static_cast<eDescriptorSource>(key_entry.first & 0xFF);
++        if (source_type != eDescriptorSource::APPLICATION ||
++            key_entry.second.descriptor_config_type != eDescriptorConfigType::NETWORK_LEVEL) {
++            continue;
++        }
++        key_entry.second.need_send = true;
++        any_marked                 = true;
++    }
++
++    return any_marked;
++}
++
++bool db::remove_application_scs_descriptors(const sMacAddr &client_mac)
++{
++    bool any_removed = false;
++
++    for (auto &bssid_entry : m_controller_qm_descriptors) {
++        auto cli_it = bssid_entry.second.find(client_mac);
++        if (cli_it == bssid_entry.second.end()) {
++            continue;
++        }
++
++        for (auto it = cli_it->second.begin(); it != cli_it->second.end();) {
++            const auto source_type = static_cast<eDescriptorSource>(it->first & 0xFF);
++            if (source_type != eDescriptorSource::APPLICATION ||
++                it->second.descriptor_config_type != eDescriptorConfigType::NETWORK_LEVEL) {
++                ++it;
++                continue;
++            }
++
++            if (!remove_endtoend_qm_descriptor(client_mac, it->second.qmid)) {
++                LOG(ERROR) << "Failed removing EndToEndQMDescriptor for client "
++                           << client_mac << " qmid=" << it->second.qmid;
++            }
++
++            any_removed = true;
++            it          = cli_it->second.erase(it);
++        }
++
++        if (cli_it->second.empty()) {
++            bssid_entry.second.erase(cli_it);
++        }
++    }
++
++    return any_removed;
++}
++
+ bool db::set_mscs_disallowed_sta_list(const std::vector<sMacAddr> &sta_list)
+ {
+     std::vector<sMacAddr> previous_mscs_list = std::move(m_mscs_disallowed_sta_list);
+diff --git a/controller/src/beerocks/master/db/db.h b/controller/src/beerocks/master/db/db.h
+index ae93ef198..da1fb0df5 100644
+--- a/controller/src/beerocks/master/db/db.h
++++ b/controller/src/beerocks/master/db/db.h
+@@ -128,6 +128,36 @@ public:
+         bool valid       = false;
+     };
+ 
++    /**
++     * @brief One hop in an installed SCS path.
++     *
++     * Recorded after a successful network-level descriptor install so the
++     * controller can send targeted REMOVEs on roam or permanent disconnect.
++     */
++    struct sScsInstalledHop {
++        sMacAddr agent_al_mac = beerocks::net::network_utils::ZERO_MAC;
++        /** BSSID used in the descriptor at this hop (fronthaul at hop 0, backhaul above). */
++        sMacAddr hop_bssid    = beerocks::net::network_utils::ZERO_MAC;
++        int      hop_index    = 0;
++        int      total_hops   = 0;
++    };
++
++    /**
++     * @brief Per-client SCS path tracking state.
++     *
++     * Maintained by the service_prioritization_task to detect roams and
++     * clean up stale intermediate-hop SCS entries after client disconnect.
++     */
++    struct sScsClientState {
++        /** Path recorded at last successful install, ordered leaf (hop 0) → root. */
++        std::vector<sScsInstalledHop> installed_path;
++        /** True while the roam-detect timer is running. */
++        bool     disconnect_timer_active = false;
++        /** BSSID from which the client last disconnected. */
++        sMacAddr last_bssid = beerocks::net::network_utils::ZERO_MAC;
++        std::chrono::steady_clock::time_point disconnect_time{};
++    };
++
+     /**
+      * @brief Client parameter names.
+      * The parameter names can be used to set/get multiple parameters in one-shot.
+@@ -2631,6 +2661,105 @@ public:
+                                                    const sMacAddr &client_mac,
+                                                    uint16_t descriptor_key);
+ 
++    /**
++     * @brief Record the installed SCS path for a client after a successful network-level install.
++     *
++     * @param[in] client_mac Client MAC address.
++     * @param[in] path       Ordered list of hops (leaf = hop 0, root = last).
++     */
++    void set_scs_installed_path(const sMacAddr &client_mac,
++                                const std::vector<sScsInstalledHop> &path);
++
++    /**
++     * @brief Retrieve the SCS client tracking state.
++     *
++     * @param[in] client_mac Client MAC address.
++     * @return Pointer to state, or nullptr if no state exists for this client.
++     */
++    const sScsClientState *get_scs_client_state(const sMacAddr &client_mac) const;
++
++    /**
++     * @brief Return true if SCS path state exists for the given client.
++     */
++    bool has_scs_state(const sMacAddr &client_mac) const;
++
++    /**
++     * @brief Arm the roam-detect disconnect timer for a client.
++     *
++     * @param[in] client_mac Client MAC address.
++     * @param[in] last_bssid BSSID from which the client disconnected.
++     */
++    void set_scs_disconnect_timer(const sMacAddr &client_mac, const sMacAddr &last_bssid);
++
++    /**
++     * @brief Clear the disconnect timer flag without removing path state.
++     */
++    void clear_scs_disconnect_timer(const sMacAddr &client_mac);
++
++    /**
++     * @brief Remove all SCS tracking state for a client.
++     */
++    void clear_scs_client_state(const sMacAddr &client_mac);
++
++    /**
++     * @brief Get all stored NETWORK_LEVEL descriptors for a client, across all BSSIDs.
++     *
++     * Used when building REMOVE messages that must reference the original QMID/scsid.
++     *
++     * @param[in] client_mac Client MAC address.
++     * @return Vector of matching descriptors.
++     */
++    std::vector<sControllerQmDescriptor>
++    get_network_level_descriptors_for_client(const sMacAddr &client_mac) const;
++
++    /**
++     * @brief Re-key APPLICATION-sourced NETWORK_LEVEL descriptors from @p old_bssid
++     *        to @p new_bssid after a client roam, so send_prioritization() installs
++     *        them on the new path.
++     *
++     * CLIENT-sourced descriptors are left untouched: the client re-initiates SCS on
++     * the new AP itself, which drives re-installation naturally.
++     *
++     * Sets need_send = true on every migrated entry so the next send_prioritization()
++     * call treats them as pending.  The NBAPI data model (EndToEndQMDescriptor) is
++     * keyed by (ClientMAC, QMID) and contains no BSSID field, so it needs no update.
++     *
++     * @param[in] client_mac Client MAC address.
++     * @param[in] old_bssid  BSSID the client was previously associated with.
++     * @param[in] new_bssid  BSSID the client has roamed to.
++     * @return true if at least one descriptor was migrated.
++     */
++    bool update_application_descriptor_bssid(const sMacAddr &client_mac,
++                                             const sMacAddr &old_bssid,
++                                             const sMacAddr &new_bssid);
++
++    /**
++     * @brief Mark APPLICATION-sourced NETWORK_LEVEL descriptors as needing re-send.
++     *
++     * Called when a client reconnects to the same BSS after a brief disconnect.
++     * Hostapd removed hop-0 SCS on disconnect; this re-arms the descriptor so the
++     * next send_prioritization() reinstalls it.  CLIENT-sourced descriptors are left
++     * untouched — the client re-sends its SCS request and drives re-installation itself.
++     *
++     * @param[in] client_mac Client MAC address.
++     * @param[in] bssid      BSS the client is associated with.
++     * @return true if at least one descriptor was marked.
++     */
++    bool mark_application_descriptor_needs_send(const sMacAddr &client_mac,
++                                                const sMacAddr &bssid);
++
++    /**
++     * @brief Remove all APPLICATION-sourced NETWORK_LEVEL descriptors for a client.
++     *
++     * Called when the roam-detect timer expires without a reconnect, confirming
++     * permanent disconnect.  Erases entries from the internal descriptor map and
++     * removes the corresponding EndToEndQMDescriptor NBAPI instances.
++     *
++     * @param[in] client_mac Client MAC address.
++     * @return true if at least one descriptor was removed.
++     */
++    bool remove_application_scs_descriptors(const sMacAddr &client_mac);
++
+     /**
+      * @brief Set the controller MSCS disallowed STA list.
+      *
+@@ -4162,6 +4291,8 @@ private:
+     int link_metrics_task_id                   = -1;
+     int neighbor_db_ctrl_task_id               = -1;
+     int health_monitoring_task_id              = -1;
++    /** Per-client SCS path tracking state, keyed by client MAC. */
++    std::unordered_map<sMacAddr, sScsClientState> m_scs_client_state;
+ 
+     std::function<void(const sMacAddr &)> m_agent_removed_hook;
+ 
+diff --git a/controller/src/beerocks/master/tasks/agent_monitoring_task.cpp b/controller/src/beerocks/master/tasks/agent_monitoring_task.cpp
+index 161fbd91d..99cc0391b 100644
+--- a/controller/src/beerocks/master/tasks/agent_monitoring_task.cpp
++++ b/controller/src/beerocks/master/tasks/agent_monitoring_task.cpp
+@@ -380,6 +380,21 @@ void agent_monitoring_task::work()
+             break;
+         }
+     }
++
++    // Check SCS roam-detect timers and fire cleanup for permanently disconnected clients.
++    if (!m_scs_disconnect_timers.empty()) {
++        const auto now = std::chrono::steady_clock::now();
++        for (auto it = m_scs_disconnect_timers.begin(); it != m_scs_disconnect_timers.end();) {
++            const auto elapsed =
++                std::chrono::duration_cast<std::chrono::milliseconds>(now - it->second);
++            if (elapsed.count() >= SCS_ROAM_DETECT_TIMEOUT_MS) {
++                scs_handle_timer_expiry(it->first);
++                it = m_scs_disconnect_timers.erase(it);
++            } else {
++                ++it;
++            }
++        }
++    }
+ }
+ 
+ bool agent_monitoring_task::handle_ieee1905_1_msg(const sMacAddr &src_mac,
+@@ -498,6 +513,24 @@ void agent_monitoring_task::handle_event(int event_type, void *obj)
+         }
+         break;
+     }
++    case (SCS_CLIENT_DISCONNECT): {
++        if (!obj) {
++            LOG(ERROR) << "SCS_CLIENT_DISCONNECT: missing event payload";
++            return;
++        }
++        const auto *ev = static_cast<const sScsClientEvent *>(obj);
++        scs_on_client_disconnect(ev->client_mac, ev->bssid);
++        break;
++    }
++    case (SCS_CLIENT_CONNECT): {
++        if (!obj) {
++            LOG(ERROR) << "SCS_CLIENT_CONNECT: missing event payload";
++            return;
++        }
++        const auto *ev = static_cast<const sScsClientEvent *>(obj);
++        scs_on_client_connect(ev->client_mac, ev->bssid);
++        break;
++    }
+     default:
+         break;
+     }
+@@ -1068,6 +1101,26 @@ bool agent_monitoring_task::send_prioritization(const Agent &agent)
+             database.clear_need_send_network_level_descriptor(
+                 descriptor.bssid, descriptor.client_mac, descriptor.descriptor_key);
+ 
++            // Record the installed path so the service_prioritization_task can send
++            // targeted REMOVEs on roam or permanent disconnect.
++            std::vector<son::db::sScsInstalledHop> installed_path;
++            installed_path.reserve(path.size());
++            for (int h = 0; h < total_hops; ++h) {
++                const sMacAddr h_bssid = (h == 0)
++                    ? descriptor.bssid
++                    : path[h - 1]->backhaul.parent_interface;
++                if (h > 0 && h_bssid == beerocks::net::network_utils::ZERO_MAC) {
++                    continue; // wired backhaul hop — was skipped when sending, skip here too
++                }
++                son::db::sScsInstalledHop hop_state;
++                hop_state.agent_al_mac = path[h]->al_mac;
++                hop_state.hop_bssid    = h_bssid;
++                hop_state.hop_index    = h;
++                hop_state.total_hops   = total_hops;
++                installed_path.push_back(hop_state);
++            }
++            database.set_scs_installed_path(descriptor.client_mac, installed_path);
++
+             // Notify health_monitoring_task for SCS installation debuggability.
+             std::vector<sMacAddr> path_al_macs;
+             path_al_macs.reserve(path.size());
+@@ -1777,3 +1830,300 @@ bool agent_monitoring_task::dm_set_agent_disconnected_event_params(
+     }
+     return ok;
+ }
++
++void agent_monitoring_task::scs_on_client_disconnect(const sMacAddr &client_mac,
++                                                      const sMacAddr &bssid)
++{
++    if (!database.has_scs_state(client_mac)) {
++        return;
++    }
++
++    const auto *state = database.get_scs_client_state(client_mac);
++    if (!state) {
++        return;
++    }
++
++    const auto all_descs = database.get_network_level_descriptors_for_client(client_mac);
++
++    // Split descriptors by source type.
++    std::vector<db::sControllerQmDescriptor> client_descs;
++    std::vector<db::sControllerQmDescriptor> app_descs;
++    for (const auto &d : all_descs) {
++        if (static_cast<db::eDescriptorSource>(d.descriptor_key & 0xFF) ==
++                db::eDescriptorSource::CLIENT) {
++            client_descs.push_back(d);
++        } else {
++            app_descs.push_back(d);
++        }
++    }
++
++    if (!client_descs.empty()) {
++        // CLIENT-initiated SCS: clean all intermediate hops immediately on disconnect.
++        // No timer is needed — if the client re-initiates SCS on reconnect, that
++        // installs fresh on the new path.  Hostapd cleans hop 0 on disconnect.
++        LOG(INFO) << "SCS: client " << client_mac << " disconnected — removing CLIENT-initiated"
++                  << " SCS from intermediate hops immediately";
++        scs_send_diff_removes(client_mac, state->installed_path, {}, client_descs);
++    }
++
++    if (!app_descs.empty()) {
++        // APP-initiated SCS: start the roam-detect timer so the controller can
++        // diff old/new path and reinstall on reconnect, or clean up on expiry.
++        LOG(INFO) << "SCS: client " << client_mac << " disconnected — starting roam-detect"
++                  << " timer for APP-initiated SCS (" << SCS_ROAM_DETECT_TIMEOUT_MS << " ms)";
++        database.set_scs_disconnect_timer(client_mac, bssid);
++        m_scs_disconnect_timers[client_mac] = std::chrono::steady_clock::now();
++    } else {
++        // No APP-initiated SCS to track — clear state immediately.
++        database.clear_scs_client_state(client_mac);
++    }
++}
++
++void agent_monitoring_task::scs_on_client_connect(const sMacAddr &client_mac,
++                                                   const sMacAddr &bssid)
++{
++    if (!database.has_scs_state(client_mac)) {
++        return;
++    }
++
++    auto timer_it = m_scs_disconnect_timers.find(client_mac);
++    if (timer_it == m_scs_disconnect_timers.end()) {
++        return; // no pending timer
++    }
++
++    m_scs_disconnect_timers.erase(timer_it);
++    database.clear_scs_disconnect_timer(client_mac);
++
++    const auto *state = database.get_scs_client_state(client_mac);
++    if (!state) {
++        return;
++    }
++
++    if (state->last_bssid == bssid) {
++        LOG(INFO) << "SCS: client " << client_mac << " reconnected to same bssid=" << bssid;
++        // Intermediate hops still have SCS installed — no path change needed.
++        // However, hostapd removed the hop-0 SCS on disconnect, so it must be reinstalled.
++        // CLIENT-initiated: the client re-sends its SCS request, which drives re-install.
++        // APP-initiated: nothing re-initiates automatically; mark and re-send explicitly.
++        if (database.mark_application_descriptor_needs_send(client_mac, bssid)) {
++            const sMacAddr agent_al_mac = database.get_bss_parent_agent(bssid);
++            auto agent_ptr              = database.m_agents.get(agent_al_mac);
++            if (agent_ptr) {
++                if (!send_prioritization(*agent_ptr)) {
++                    LOG(ERROR) << "SCS: failed to reinstall hop-0 APP-initiated SCS for client "
++                               << client_mac << " on bssid=" << bssid;
++                }
++            }
++        }
++        return;
++    }
++
++    // Copy both fields before scs_handle_topology_change clears the state.
++    const sMacAddr old_bssid = state->last_bssid;
++    const std::vector<db::sScsInstalledHop> old_path = state->installed_path;
++
++    LOG(INFO) << "SCS: client " << client_mac << " moved from bssid=" << old_bssid
++              << " to bssid=" << bssid;
++
++    // Compute new path so the diff can tell which hops are still active.
++    const auto new_path = scs_compute_new_path(bssid);
++
++    // Diff-based REMOVE: only stale hops (in old path, absent from new path).
++    // Common hops are left intact — no unnecessary churn.
++    // 'state' is dangling after this call; use the local copies above.
++    scs_handle_topology_change(client_mac, old_path, new_path);
++
++    // For APP-initiated NETWORK_LEVEL descriptors the client will not re-initiate SCS
++    // on the new AP.  Migrate to new_bssid then call send_prioritization which covers:
++    //   - UPDATE: common hops re-sent with new delay scaling (or same if path length unchanged).
++    //   - ADD:    hops only in new path, including the new leaf.
++    // CLIENT-initiated descriptors are left untouched — the client drives re-installation
++    // itself via a fresh SCS request on the new AP.
++    if (database.update_application_descriptor_bssid(client_mac, old_bssid, bssid)) {
++        const sMacAddr new_agent = database.get_bss_parent_agent(bssid);
++        auto new_agent_ptr       = database.m_agents.get(new_agent);
++        if (new_agent_ptr) {
++            if (!send_prioritization(*new_agent_ptr)) {
++                LOG(ERROR) << "SCS: failed to re-install APP-initiated SCS for client "
++                           << client_mac << " on agent=" << new_agent;
++            }
++        } else {
++            LOG(WARNING) << "SCS: agent " << new_agent
++                         << " not found after BSSID migration for client=" << client_mac;
++        }
++    }
++}
++
++void agent_monitoring_task::scs_handle_timer_expiry(const sMacAddr &client_mac)
++{
++    LOG(INFO) << "SCS: roam-detect timer expired for client " << client_mac
++              << " — permanent disconnect, removing APP-initiated SCS";
++
++    const auto *state = database.get_scs_client_state(client_mac);
++    if (!state) {
++        return;
++    }
++
++    // Only APP-initiated SCS uses the timer (CLIENT-initiated was cleaned on disconnect).
++    // Remove from all intermediate hops, then erase the descriptor from the controller DB
++    // so it is not re-sent if the client eventually reconnects.
++    const auto app_descs = [&] {
++        std::vector<db::sControllerQmDescriptor> v;
++        for (const auto &d : database.get_network_level_descriptors_for_client(client_mac)) {
++            if (static_cast<db::eDescriptorSource>(d.descriptor_key & 0xFF) ==
++                    db::eDescriptorSource::APPLICATION) {
++                v.push_back(d);
++            }
++        }
++        return v;
++    }();
++
++    scs_send_diff_removes(client_mac, state->installed_path, {}, app_descs);
++
++    database.remove_application_scs_descriptors(client_mac);
++    database.clear_scs_client_state(client_mac);
++}
++
++void agent_monitoring_task::scs_handle_topology_change(
++    const sMacAddr &client_mac, const std::vector<db::sScsInstalledHop> &old_path,
++    const std::vector<db::sScsInstalledHop> &new_path)
++{
++    // Called from scs_on_client_connect (roam). At this point CLIENT-initiated SCS was
++    // already cleaned on disconnect, so the remaining descriptors are APP-initiated.
++    // Pass all descriptors — harmless if CLIENT entries are absent.
++    const auto descs = database.get_network_level_descriptors_for_client(client_mac);
++    scs_send_diff_removes(client_mac, old_path, new_path, descs);
++
++    // Pre-record expected new path for back-to-back disconnect handling (CC-1).
++    // set_scs_installed_path will overwrite this once send_prioritization completes.
++    database.set_scs_installed_path(client_mac, new_path);
++}
++
++std::vector<db::sScsInstalledHop>
++agent_monitoring_task::scs_compute_new_path(const sMacAddr &new_bssid)
++{
++    std::vector<db::sScsInstalledHop> new_path;
++
++    const sMacAddr serving_al_mac = database.get_bss_parent_agent(new_bssid);
++    if (serving_al_mac == beerocks::net::network_utils::ZERO_MAC) {
++        return new_path;
++    }
++
++    std::vector<std::shared_ptr<Agent>> agent_chain;
++    std::shared_ptr<Agent> current = database.m_agents.get(serving_al_mac);
++    std::unordered_set<sMacAddr> visited;
++    while (current && !visited.count(current->al_mac)) {
++        visited.insert(current->al_mac);
++        agent_chain.push_back(current);
++        current = current->backhaul.parent_agent.lock();
++    }
++
++    const int total_hops = static_cast<int>(agent_chain.size());
++    for (int h = 0; h < total_hops; ++h) {
++        const sMacAddr hop_bssid = (h == 0)
++            ? new_bssid
++            : agent_chain[h - 1]->backhaul.parent_interface;
++
++        if (h > 0 && hop_bssid == beerocks::net::network_utils::ZERO_MAC) {
++            continue; // wired backhaul — skip, consistent with send_prioritization
++        }
++
++        db::sScsInstalledHop hop;
++        hop.agent_al_mac = agent_chain[h]->al_mac;
++        hop.hop_bssid    = hop_bssid;
++        hop.hop_index    = h;
++        hop.total_hops   = total_hops;
++        new_path.push_back(hop);
++    }
++
++    return new_path;
++}
++
++void agent_monitoring_task::scs_send_diff_removes(
++    const sMacAddr &client_mac, const std::vector<db::sScsInstalledHop> &old_path,
++    const std::vector<db::sScsInstalledHop> &new_path,
++    const std::vector<db::sControllerQmDescriptor> &descriptors)
++{
++    if (old_path.empty() || descriptors.empty()) {
++        return;
++    }
++
++    // Build a set of agent AL MACs that are still active on the new path.
++    std::unordered_set<sMacAddr> new_path_agents;
++    for (const auto &hop : new_path) {
++        new_path_agents.insert(hop.agent_al_mac);
++    }
++
++    for (const auto &hop : old_path) {
++        if (hop.hop_index == 0) {
++            continue; // hostapd owns the fronthaul SCS
++        }
++        if (hop.hop_bssid == beerocks::net::network_utils::ZERO_MAC) {
++            continue; // wired backhaul — no SCS installed here
++        }
++        if (new_path_agents.count(hop.agent_al_mac)) {
++            continue; // still on the new path — keep the SCS, no REMOVE needed
++        }
++        if (!scs_send_remove_to_hop(hop, client_mac, descriptors)) {
++            LOG(WARNING) << "SCS REMOVE failed: agent=" << hop.agent_al_mac
++                         << " hop_index=" << hop.hop_index << " client=" << client_mac;
++        }
++    }
++}
++
++bool agent_monitoring_task::scs_send_remove_to_hop(
++    const db::sScsInstalledHop &hop, const sMacAddr &client_mac,
++    const std::vector<db::sControllerQmDescriptor> &descriptors)
++{
++    bool all_ok = true;
++
++    for (const auto &descriptor : descriptors) {
++        if (!cmdu_tx.create(0,
++                ieee1905_1::eMessageType::SERVICE_PRIORITIZATION_REQUEST_MESSAGE)) {
++            LOG(ERROR) << "SCS REMOVE: failed creating SERVICE_PRIORITIZATION_REQUEST_MESSAGE"
++                       << " for agent=" << hop.agent_al_mac;
++            all_ok = false;
++            continue;
++        }
++
++        auto descriptor_tlv = cmdu_tx.addClass<wfa_map::tlvQoSManagementDescriptor>();
++        if (!descriptor_tlv) {
++            LOG(ERROR) << "SCS REMOVE: failed adding tlvQoSManagementDescriptor"
++                       << " for agent=" << hop.agent_al_mac;
++            all_ok = false;
++            continue;
++        }
++
++        // Clone the original descriptor bytes and flip the request type to Remove.
++        auto remove_bytes = beerocks::string_utils::hex_to_bytes<std::vector<uint8_t>>(
++            descriptor.descriptor_element);
++        if (remove_bytes.size() > beerocks::qos_management::descriptor_request_type_offset) {
++            remove_bytes[beerocks::qos_management::descriptor_request_type_offset] =
++                beerocks::qos_management::descriptor_request_type_remove;
++        }
++
++        descriptor_tlv->qmid()       = descriptor.qmid;
++        descriptor_tlv->bssid()      = hop.hop_bssid;
++        descriptor_tlv->client_mac() = client_mac;
++        if (!descriptor_tlv->set_descriptor_element(remove_bytes.data(),
++                                                     remove_bytes.size())) {
++            LOG(ERROR) << "SCS REMOVE: failed setting descriptor element"
++                       << " agent=" << hop.agent_al_mac << " qmid=" << descriptor.qmid;
++            all_ok = false;
++            continue;
++        }
++
++        if (!son_actions::send_cmdu_to_agent(hop.agent_al_mac, cmdu_tx, database)) {
++            LOG(ERROR) << "SCS REMOVE: send failed agent=" << hop.agent_al_mac
++                       << " qmid=" << descriptor.qmid;
++            all_ok = false;
++            continue;
++        }
++
++        LOG(INFO) << "SCS REMOVE: sent agent=" << hop.agent_al_mac
++                  << " bssid=" << hop.hop_bssid << " client=" << client_mac
++                  << " qmid=" << descriptor.qmid << " scsid=" << +descriptor.scsid;
++    }
++
++    return all_ok;
++}
+diff --git a/controller/src/beerocks/master/tasks/agent_monitoring_task.h b/controller/src/beerocks/master/tasks/agent_monitoring_task.h
+index abca76157..a6dc0697d 100755
+--- a/controller/src/beerocks/master/tasks/agent_monitoring_task.h
++++ b/controller/src/beerocks/master/tasks/agent_monitoring_task.h
+@@ -17,6 +17,9 @@
+ #include <tlvf/wfa_map/tlvApOperationalBSS.h>
+ #include <tlvf/wfa_map/tlvAssociatedClients.h>
+ 
++#include <chrono>
++#include <unordered_map>
++
+ namespace son {
+ class agent_monitoring_task : public task {
+ 
+@@ -32,7 +35,21 @@ public:
+     static bool add_traffic_separation_policy_tlv(db &database, ieee1905_1::CmduMessageTx &cmdu_tx,
+                                                   const sMacAddr &al_mac);
+ 
+-    enum Event : uint8_t { DISCONNECTED, CONFIGURE_QOS };
++    enum Event : uint8_t {
++        DISCONNECTED,
++        CONFIGURE_QOS,
++        SCS_CLIENT_DISCONNECT, /**< Client left a BSS; start the roam-detect timer. */
++        SCS_CLIENT_CONNECT,    /**< Client joined a BSS; handle roam or cancel timer. */
++    };
++
++    /** Milliseconds to wait after disconnect before concluding a permanent disconnect. */
++    static constexpr int SCS_ROAM_DETECT_TIMEOUT_MS = 2000;
++
++    /** Payload for SCS_CLIENT_DISCONNECT / SCS_CLIENT_CONNECT events. */
++    struct sScsClientEvent {
++        sMacAddr client_mac;
++        sMacAddr bssid;
++    };
+ 
+ protected:
+     void work() override;
+@@ -273,6 +290,61 @@ private:
+      */
+     bool dm_set_agent_disconnected_event_params(const std::string &agent_discon_path,
+                                                 const sMacAddr &agent_mac);
++
++    // --- SCS topology change helpers ---
++
++    /** Arms the roam-detect timer for a client that has an installed SCS path. */
++    void scs_on_client_disconnect(const sMacAddr &client_mac, const sMacAddr &bssid);
++
++    /**
++     * Cancels a pending disconnect timer and applies the diff-based path update:
++     * REMOVE stale hops, UPDATE/ADD hops on the new path via send_prioritization.
++     */
++    void scs_on_client_connect(const sMacAddr &client_mac, const sMacAddr &bssid);
++
++    /** Called when the roam-detect timer expires without a reconnect. */
++    void scs_handle_timer_expiry(const sMacAddr &client_mac);
++
++    /**
++     * Builds the new SCS hop path from @p new_bssid by walking up the backhaul tree,
++     * using the same logic as send_prioritization().
++     */
++    std::vector<db::sScsInstalledHop> scs_compute_new_path(const sMacAddr &new_bssid);
++
++    /**
++     * Sends REMOVE to hops in @p old_path that are absent from @p new_path (hop 0
++     * always skipped — hostapd owns it).  Pass an empty @p new_path for permanent
++     * disconnect to remove all old intermediate hops.
++     * Then clears the stored path state.
++     */
++    void scs_handle_topology_change(const sMacAddr &client_mac,
++                                    const std::vector<db::sScsInstalledHop> &old_path,
++                                    const std::vector<db::sScsInstalledHop> &new_path);
++
++    /**
++     * Diff-based REMOVE: iterates @p old_path and sends REMOVE only for intermediate
++     * hops (hop_index > 0) whose agent is not present in @p new_path.
++     * @p descriptors controls which streams are removed — pass a source-type-filtered
++     * list to restrict to CLIENT or APPLICATION descriptors only.
++     */
++    void scs_send_diff_removes(const sMacAddr &client_mac,
++                               const std::vector<db::sScsInstalledHop> &old_path,
++                               const std::vector<db::sScsInstalledHop> &new_path,
++                               const std::vector<db::sControllerQmDescriptor> &descriptors);
++
++    /**
++     * Sends a SERVICE_PRIORITIZATION_REQUEST_MESSAGE with Remove request type to one hop
++     * for every stored NETWORK_LEVEL descriptor belonging to @p client_mac.
++     */
++    bool scs_send_remove_to_hop(const db::sScsInstalledHop &hop,
++                                const sMacAddr &client_mac,
++                                const std::vector<db::sControllerQmDescriptor> &descriptors);
++
++    /**
++     * Per-client disconnect timer: maps client MAC → time of disconnect.
++     * Entries are erased when the timer fires or is cancelled by a reconnect.
++     */
++    std::unordered_map<sMacAddr, std::chrono::steady_clock::time_point> m_scs_disconnect_timers;
+ };
+ 
+ } // namespace son
+diff --git a/controller/src/beerocks/master/tasks/topology_task.cpp b/controller/src/beerocks/master/tasks/topology_task.cpp
+index 3ab4c7d03..e886d3fa7 100644
+--- a/controller/src/beerocks/master/tasks/topology_task.cpp
++++ b/controller/src/beerocks/master/tasks/topology_task.cpp
+@@ -14,6 +14,7 @@
+ #include "btm_request_task.h"
+ #include "client_steering_task.h"
+ #include "coordinated_tdma_task.h"
++#include "agent_monitoring_task.h"
+ #include "dhcp_task.h"
+ 
+ #include <bcl/beerocks_wifi_channel.h>
+@@ -1495,6 +1496,20 @@ bool topology_task::handle_topology_notification(const sMacAddr &src_mac,
+         int dhcp_task = database.get_dhcp_task_id();
+         tasks.push_event(dhcp_task, DhcpTask::STA_CONNECTED);
+ 
++        // Notify agent_monitoring_task so it can detect roams and cancel any
++        // pending SCS disconnect timer for this client.
++        // Skip bSTAs: their connect represents an agent topology change, not a
++        // per-client SCS event, and they carry no SCS descriptors of their own.
++        if (!client->is_bSta()) {
++            int amt_id = database.get_agent_monitoring_task_id();
++            if (amt_id != db::TASK_ID_NOT_FOUND && tasks.is_task_running(amt_id)) {
++                agent_monitoring_task::sScsClientEvent scs_ev;
++                scs_ev.client_mac = client_mac;
++                scs_ev.bssid      = bssid;
++                tasks.push_event(amt_id, agent_monitoring_task::SCS_CLIENT_CONNECT, &scs_ev);
++            }
++        }
++
+ #ifdef FEATURE_PRE_ASSOCIATION_STEERING
+         //push event to pre_association_steering_task task
+         if (database.get_pre_association_steering_task_id() != -1 && vs_tlv) {
+@@ -1553,6 +1568,20 @@ bool topology_task::handle_topology_notification(const sMacAddr &src_mac,
+             LOG(WARNING) << "Failed to notify disconnection event.";
+         }
+ 
++        // Notify agent_monitoring_task to start the roam-detect timer and clean up
++        // intermediate-hop SCS if the client does not reconnect within the window.
++        // Skip bSTAs: their disconnect represents an agent topology change, not a
++        // per-client SCS event, and they carry no SCS descriptors of their own.
++        if (!client->is_bSta()) {
++            int amt_id = database.get_agent_monitoring_task_id();
++            if (amt_id != db::TASK_ID_NOT_FOUND && tasks.is_task_running(amt_id)) {
++                agent_monitoring_task::sScsClientEvent scs_ev;
++                scs_ev.client_mac = client_mac;
++                scs_ev.bssid      = bssid;
++                tasks.push_event(amt_id, agent_monitoring_task::SCS_CLIENT_DISCONNECT, &scs_ev);
++            }
++        }
++
+         // STA only needs to be removed if the BSSID reported in the disconnection event matches
+         // the BSSID the station is currently connected to.
+         // Otherwise, the station has probably already re-connected to another BSS in the meantime
+-- 
+2.34.1
+
