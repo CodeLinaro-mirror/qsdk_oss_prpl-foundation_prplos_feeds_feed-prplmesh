@@ -1,0 +1,172 @@
+From d893e821aa49614329ed8495bcaf0aac74c38f90 Mon Sep 17 00:00:00 2001
+From: Ritanya Thangavel <rthangav@qti.qualcomm.com>
+Date: Thu, 26 Nov 2026 15:35:16 +0530
+Subject: Fix OCR reporting
+
+Change-Id: Ia192888a4141947ebb38a2d0490c1842ce3260d0
+Signed-off-by: Ritanya Thangavel <rthangav@qti.qualcomm.com>
+---
+ .../ap_manager/ap_manager.cpp                 |  6 +++
+ .../slave/tasks/channel_selection_task.cpp    | 53 +++++++++++++++++--
+ .../slave/tasks/channel_selection_task.h      |  6 +++
+ 3 files changed, 61 insertions(+), 4 deletions(-)
+
+diff --git a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
+index 68bda7442..2f0c08cea 100644
+--- a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
++++ b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
+@@ -4422,6 +4422,12 @@ bool ApManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t event_ptr)
+                 channels_list_response->add_channel_list(channel_list_class);
+                 send_cmdu(cmdu_tx);
+             }
++
++            // Radar detection means the old channel is no longer usable; it does not mean
++            // that the radio has completed its move. Do not publish a CSA notification using
++            // the pre-switch channel state. OneWifi will send CSA_Finished once its operating
++            // channel data confirms the resulting channel.
++            break;
+         }
+ #endif
+ 
+diff --git a/agent/src/beerocks/slave/tasks/channel_selection_task.cpp b/agent/src/beerocks/slave/tasks/channel_selection_task.cpp
+index 3984ac523..44575c3bd 100644
+--- a/agent/src/beerocks/slave/tasks/channel_selection_task.cpp
++++ b/agent/src/beerocks/slave/tasks/channel_selection_task.cpp
+@@ -1984,6 +1984,9 @@ void ChannelSelectionTask::handle_channel_selection_request(ieee1905_1::CmduMess
+     }
+     // Clear previous request, if any.
+     m_pending_selection.mid = mid;
++#ifdef BEEROCKS_RDKB
++    m_pending_selection.notification_timeout_logged = false;
++#endif
+     m_pending_selection.requests.clear();
+     m_acs_list.clear();
+ 
+@@ -2279,6 +2282,9 @@ void ChannelSelectionTask::handle_channel_selection_request(ieee1905_1::CmduMess
+                 LOG(ERROR) << "Failed to prepare ACS list";
+                 continue;
+             }
++#ifdef BEEROCKS_RDKB
++            radio_request.active_acs_list_ready = true;
++#endif
+         } else {
+             // Legacy cumulative-preference selection. This path is taken when the primary gate is
+             // disabled, when no approach is selected, and when both approaches are enabled together
+@@ -2449,7 +2455,7 @@ void ChannelSelectionTask::handle_channel_selection_request(ieee1905_1::CmduMess
+             if (cs_auto_active_acs) {
+                 if (m_acs_list.find(radio_mac) != m_acs_list.end()
+ #ifdef BEEROCKS_RDKB
+-                    && !radio->cac_active
++                    && request.active_acs_list_ready && !radio->cac_active
+ #endif
+                 ) {
+                     LOG(DEBUG) << "[ACTIVE_ACS] active_acs_chansel_enable=1 -> sending platform ACS"
+@@ -2499,11 +2505,19 @@ void ChannelSelectionTask::handle_channel_selection_request(ieee1905_1::CmduMess
+             // selection. Continuing unconditionally here silently drops that pending update, since
+             // it is never re-evaluated. Only skip the legacy dispatch below when the auto path
+             // already sent something, or when there is genuinely nothing left to send.
++#ifdef BEEROCKS_RDKB
++            if (auto_path_dispatched ||
++                (!request.channel_switch_needed && !request.power_switch_received &&
++                 !(request.spatial_reuse_request_received &&
++                   request.spatial_reuse_request_supported) &&
++                 !request.eht_operations_received)) {
++#else
+             if (auto_path_dispatched ||
+                 (!request.power_switch_received &&
+                  !(request.spatial_reuse_request_received &&
+                    request.spatial_reuse_request_supported) &&
+                  !request.eht_operations_received)) {
++#endif
+                 continue;
+             }
+             LOG(DEBUG) << "auto-chansel enabled but no channel/ACS "
+@@ -2559,6 +2573,11 @@ void ChannelSelectionTask::handle_channel_selection_request(ieee1905_1::CmduMess
+         // Perform a channel switch.
+         if (!send_channel_switch_request(radio_mac, request)) {
+             LOG(ERROR) << "Failed to send Channel-Switch request.";
++#ifdef BEEROCKS_RDKB
++            // No request was dispatched, so keep NO_CHANNEL_SWITCH and report the known current
++            // channel instead of waiting forever for a CSA notification that cannot arrive.
++            continue;
++#endif
+         }
+         request.chan_sel_state            = eRadioChanSwitchState::ACS_SENT;
+         m_pending_selection.last_chan_sel = std::chrono::steady_clock::now();
+@@ -2734,9 +2753,21 @@ void ChannelSelectionTask::handle_vs_csa_notification(
+     const bool is_radar =
+         (notification->cs_params().switch_reason == beerocks::CH_SWITCH_REASON_RADAR);
+ 
++#ifdef BEEROCKS_RDKB
++    if (!waiting) {
++        // A radar notification reaches this handler only after the AP manager has received a
++        // confirmed operating-state update from OneWifi. Report that state too; suppressing
++        // radar OCR here leaves the controller with the pre-radar channel indefinitely.
++        if (!send_operating_channel_report(radio->front.iface_mac)) {
++            LOG(ERROR) << "Failed to send Operating Channel Report after confirmed CSA on "
++                       << sender_iface_name;
++        }
++    }
++#else
+     if (!waiting && !is_radar) {
+         send_operating_channel_report(radio->front.iface_mac); // unsolicited OCR
+     }
++#endif
+ 
+     // send inner task message
+     auto switch_channel_notification = std::make_shared<sSwitchChannelNotification>();
+@@ -5469,13 +5500,27 @@ void ChannelSelectionTask::send_operating_channel_report_if_ready()
+                    (it.second.chan_sel_state == eRadioChanSwitchState::NO_CHANNEL_SWITCH);
+         });
+ 
+-    bool ready   = (count_ready == m_pending_selection.requests.size());
+-    bool timeout = std::chrono::steady_clock::now() >
+-                   m_pending_selection.last_chan_sel + timeout_op_chan_rep_on_chan_sel;
++    const bool ready = (count_ready == m_pending_selection.requests.size());
++    const bool timeout = std::chrono::steady_clock::now() >
++                         m_pending_selection.last_chan_sel + timeout_op_chan_rep_on_chan_sel;
+ 
++#ifdef BEEROCKS_RDKB
++    if (!ready) {
++        if (timeout && !m_pending_selection.notification_timeout_logged) {
++            LOG(WARNING) << "Timed out waiting for channel-switch completion notification for "
++                         << "CHANNEL_SELECTION_REQUEST mid[" << std::hex
++                         << m_pending_selection.mid
++                         << "]; deferring Operating Channel Report until the radio state is "
++                            "confirmed";
++            m_pending_selection.notification_timeout_logged = true;
++        }
++        return;
++    }
++#else
+     if (!ready && !timeout) {
+         return;
+     }
++#endif
+ 
+     send_operating_channel_report(beerocks::net::network_utils::ZERO_MAC);
+ 
+diff --git a/agent/src/beerocks/slave/tasks/channel_selection_task.h b/agent/src/beerocks/slave/tasks/channel_selection_task.h
+index f234f21a3..7638ff90c 100644
+--- a/agent/src/beerocks/slave/tasks/channel_selection_task.h
++++ b/agent/src/beerocks/slave/tasks/channel_selection_task.h
+@@ -105,6 +105,9 @@ private:
+         son::wireless_utils::sSpatialReuseParams spatial_reuse_request;
+         sEhtOperParams eht_operation;
+         sSelectedChannel selected_channel;
++#ifdef BEEROCKS_RDKB
++        bool active_acs_list_ready          = false;
++#endif
+         bool power_switch_received          = false;
+         bool channel_switch_needed          = false;
+         bool eht_operations_received        = false;
+@@ -124,6 +127,9 @@ private:
+     struct sPendingChannelSelection {
+         uint16_t mid = 0;
+         std::chrono::steady_clock::time_point last_chan_sel;
++#ifdef BEEROCKS_RDKB
++        bool notification_timeout_logged = false;
++#endif
+         std::unordered_map<sMacAddr, sIncomingChannelSelectionRequest> requests;
+     };
+ 
