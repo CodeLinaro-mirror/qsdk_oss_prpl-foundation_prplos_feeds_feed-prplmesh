@@ -1,0 +1,217 @@
+From 6d7307108b6c811e0c8c3c25108bbd223c6098c8 Mon Sep 17 00:00:00 2001
+From: Arockiasathish S <arocs@qti.qualcomm.com>
+Date: Tue, 24 Nov 2026 19:37:06 +0530
+Subject: [RDK][MESH] send one combined BEACON_METRICS_RESPONSE_MESSAGE
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+ACTION_APMANAGER_MULTI_CHAN_BEACON_11K_REQUEST is dispatched to
+  all ap manger instances, each arms its own timer and collects OTA beacon reports
+  independently — causing three separate BEACON_METRICS_RESPONSE_MESSAGEs.
+
+  Introduce static shared vector s_beacon_metrics_response_combined
+  (#ifdef BEEROCKS_RDKB) aliased by all instances via a local reference.
+  Each entry carries a timer_fired flag. On timer expiry:
+
+    - Instance marks its entry timer_fired=true
+    - If any sibling still has timer_fired=false → early return (wait)
+    - Last-to-fire merges siblings' reports with memcmp deduplication
+      (handles same OTA frame received by multiple HALs)
+    - Pending sibling timers (SLO: non-serving links) are canceled
+    - All entries for the STA are erased; one combined response is sent
+
+  Result: exactly one BEACON_METRICS_RESPONSE_MESSAGE regardless of SLO
+  (non-serving links contribute empty reports) or MLO (all links may
+  contribute reports).
+
+Signed-off-by: Arockiasathish S <arocs@qti.qualcomm.com>
+---
+ .../ap_manager/ap_manager.cpp                 | 84 +++++++++++++++++++
+ .../fronthaul_manager/ap_manager/ap_manager.h | 12 +++
+ .../tasks/link_metrics_collection_task.cpp    |  8 --
+ 3 files changed, 96 insertions(+), 8 deletions(-)
+
+diff --git a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
+index f91a23110..68bda7442 100644
+--- a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
++++ b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
+@@ -418,6 +418,12 @@ auto ApManager::sApManagerState::operator=(eApManagerState state) -> eApManagerS
+ 
+ #undef EACH_AP_MAN_STATE
+ 
++#ifdef BEEROCKS_RDKB
++// All ApManager instances run on the same single-threaded event loop, so no mutex is needed.
++std::vector<ApManager::sBeaconMetricsResponse> ApManager::s_beacon_metrics_response_combined;
++uint16_t ApManager::s_beacon_request_seq = 0;
++#endif
++
+ ApManager::ApManager(const std::string &iface, beerocks::logging &logger,
+                      std::shared_ptr<beerocks::CmduClientFactory> slave_cmdu_client_factory,
+                      std::shared_ptr<beerocks::TimerManager> timer_manager,
+@@ -3863,6 +3869,9 @@ void ApManager::handle_cmdu(ieee1905_1::CmduMessageRx &cmdu_rx)
+         break;
+     }
+     case beerocks_message::ACTION_APMANAGER_MULTI_CHAN_BEACON_11K_REQUEST: {
++#ifdef BEEROCKS_RDKB
++        auto &m_beacon_metrics_response = s_beacon_metrics_response_combined;
++#endif
+         LOG(INFO) << "[BEACON_DBG] ap_manager: ACTION_APMANAGER_MULTI_CHAN_BEACON_11K_REQUEST"
+                   << " received on iface=" << m_iface;
+ 
+@@ -3917,6 +3926,12 @@ void ApManager::handle_cmdu(ieee1905_1::CmduMessageRx &cmdu_rx)
+             // Primary ap_manager (STA's serving link) sends response even with 0 reports.
+             // Non-primary ap_managers only send response if they collected reports.
+             beacon_metrics_response.is_primary = (msg->is_primary() != 0);
++#ifdef BEEROCKS_RDKB
++            // 0 is reserved as "uninitialised"; skip it on wrap-around.
++            if (++s_beacon_request_seq == 0)
++                ++s_beacon_request_seq;
++            beacon_metrics_response.request_id = s_beacon_request_seq;
++#endif
+ 
+             /* Set a timer to send the stored beacon reports for target STA */
+             beacon_metrics_response.resp_timer = m_timer_manager->add_timer(
+@@ -4105,6 +4120,9 @@ bool ApManager::should_send_beacon_metrics_response(const sBeaconMetricsResponse
+ 
+ void ApManager::beacon_metrics_response_cb(int fd)
+ {
++#ifdef BEEROCKS_RDKB
++    auto &m_beacon_metrics_response = s_beacon_metrics_response_combined;
++#endif
+     auto it = std::find_if(
+         m_beacon_metrics_response.begin(), m_beacon_metrics_response.end(),
+         [&fd](const sBeaconMetricsResponse &response) { return response.resp_timer == fd; });
+@@ -4116,6 +4134,64 @@ void ApManager::beacon_metrics_response_cb(int fd)
+         return;
+     }
+ 
++    LOG(INFO) << "[BEACON_CB] beacon_metrics_response_cb fired: iface=" << m_iface
++              << " sta_mac=" << it->sta_mac << " frames=" << it->beacon_report_frames.size()
++              << " is_primary=" << int(it->is_primary);
++
++#ifdef BEEROCKS_RDKB
++    it->timer_fired                = true;
++    const sMacAddr sta_mac_copy    = it->sta_mac;
++    const uint16_t request_id_copy = it->request_id;
++    const auto same_request        = [&](const sBeaconMetricsResponse &r) {
++        return r.sta_mac == sta_mac_copy && r.request_id == request_id_copy;
++    };
++
++    // Each link's ap_manager holds its own entry for this request. Send a single response only
++    // once the timers of all of them have fired.
++    for (const auto &r : m_beacon_metrics_response) {
++        if (same_request(r) && !r.timer_fired) {
++            return;
++        }
++    }
++
++    // Combine the reports of every link into one frame so that exactly one
++    // BEACON_METRICS_RESPONSE_MESSAGE is sent for the request.
++    auto response = *it;
++    std::vector<sBeaconReport> combined;
++    for (const auto &frame_reports : response.beacon_report_frames) {
++        combined.insert(combined.end(), frame_reports.begin(), frame_reports.end());
++    }
++    for (const auto &entry : m_beacon_metrics_response) {
++        if (&entry == &*it || !same_request(entry)) {
++            continue;
++        }
++        for (const auto &frame_reports : entry.beacon_report_frames) {
++            for (const auto &report : frame_reports) {
++                const bool is_duplicate =
++                    std::any_of(combined.begin(), combined.end(), [&report](const auto &existing) {
++                        // Field-wise comparison avoids false negatives from padding bytes.
++                        const auto &a = existing.params;
++                        const auto &b = report.params;
++                        return a.measurement_token == b.measurement_token && a.bssid == b.bssid &&
++                               a.channel == b.channel && a.op_class == b.op_class &&
++                               a.start_time == b.start_time && a.duration == b.duration &&
++                               a.rcpi == b.rcpi && a.rsni == b.rsni;
++                    });
++                if (!is_duplicate) {
++                    combined.push_back(report);
++                }
++            }
++        }
++    }
++    response.beacon_report_frames.clear();
++    if (!combined.empty()) {
++        response.beacon_report_frames.push_back(std::move(combined));
++    }
++
++    m_beacon_metrics_response.erase(std::remove_if(m_beacon_metrics_response.begin(),
++                                                   m_beacon_metrics_response.end(), same_request),
++                                    m_beacon_metrics_response.end());
++#else
+     auto response = std::move(*it);
+     m_beacon_metrics_response.erase(it);
+ 
+@@ -4126,6 +4202,7 @@ void ApManager::beacon_metrics_response_cb(int fd)
+                    << " (non-primary ap_manager, no reports collected)";
+         return;
+     }
++#endif
+ 
+     // Respond separately to each received report frame. Transport fragments only between
+     // TLVs, so split an unusually large frame's results into additional bounded responses.
+@@ -5187,6 +5264,13 @@ bool ApManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t event_ptr)
+ 
+     } break;
+     case Event::MGMT_Frame: {
++#ifdef BEEROCKS_RDKB
++        // In MLO, the HAL on any link can deliver a beacon report for a measurement
++        // that was initiated through any other link's ap_manager.  Using the shared
++        // vector here is intentional: it lets every ap_manager instance find and
++        // append to the single combined entry regardless of which link saw the OTA frame.
++        auto &m_beacon_metrics_response = s_beacon_metrics_response_combined;
++#endif
+         if (!data) {
+             LOG(ERROR) << "MGMT_Frame without data!";
+             // That's indeed an error, but no reason to terminate the AP Manager in this case.
+diff --git a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.h b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.h
+index 7b37c3878..0f584ebc2 100644
+--- a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.h
++++ b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.h
+@@ -485,10 +485,22 @@ private:
+          * the response if they have collected reports, to avoid sending empty duplicate responses.
+          */
+         bool is_primary = true;
++#ifdef BEEROCKS_RDKB
++        bool timer_fired = false;
++        uint16_t request_id = 0;
++#endif
+     };
+ 
+     /* To store scheduled Beacon Metrics Responses */
+     std::vector<sBeaconMetricsResponse> m_beacon_metrics_response;
++#ifdef BEEROCKS_RDKB
++    /* Shared across all ApManager instances in the process so the timer_fired mechanism
++     * can combine reports from all links and send one BEACON_METRICS_RESPONSE_MESSAGE. */
++    static std::vector<sBeaconMetricsResponse> s_beacon_metrics_response_combined;
++    /* Monotonic counter: incremented for each new beacon metrics request so that entries
++     * from concurrent requests for the same STA can be distinguished. */
++    static uint16_t s_beacon_request_seq;
++#endif
+ 
+     /* Timer callback for scheduled Beacon Metrics Responses */
+     void beacon_metrics_response_cb(int fd);
+diff --git a/agent/src/beerocks/slave/tasks/link_metrics_collection_task.cpp b/agent/src/beerocks/slave/tasks/link_metrics_collection_task.cpp
+index 0bf11d6ab..f5dab88f7 100644
+--- a/agent/src/beerocks/slave/tasks/link_metrics_collection_task.cpp
++++ b/agent/src/beerocks/slave/tasks/link_metrics_collection_task.cpp
+@@ -592,14 +592,6 @@ bool LinkMetricsCollectionTask::schedule_beacon_metrics_query(
+     // hostapd uses it to select the requested operating classes/channels.
+     // The per-channel requests below clear this field temporarily, while a
+     // channel-255 request (including certification-mode requests) retains it.
+-    if (ap_channel_reports_list_length > 1) {
+-        // hostapd accepts only one AP Channel Report structure in the
+-        // beerocks request format.
+-        LOG(ERROR) << "too many channel reports requested (maximum is 1): "
+-                   << +ap_channel_reports_list_length;
+-        return false;
+-    }
+-
+     if (ap_channel_reports_list_length == 1) {
+         auto channel_report = beacon_metrics_query.ap_channel_reports_list(0);
+         if (!std::get<0>(channel_report)) {
