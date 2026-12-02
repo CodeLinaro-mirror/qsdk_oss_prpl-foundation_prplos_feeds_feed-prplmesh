@@ -1,0 +1,219 @@
+From ae7e1fccf3d06acd96db0443764af0c41b38eba2 Mon Sep 17 00:00:00 2001
+From: Stephan Raj Ignatious Durairaj <signatio@qti.qualcomm.com>
+Date: Wed, 2 Dec 2026 16:59:30 +0530
+Subject: [PATCH] Refresh ProcessMonitor entries when prplMesh PIDs change
+
+amx-processmonitor reads the PID file of a Process test only once and
+keeps checking that PID afterwards. The agent runs as a procd instance
+and is respawned with a new PID, and a restart of prplmesh_utils.sh
+gives every process a new PID. The stale PID then fails the test and
+triggers a spurious prplMesh restart.
+
+- beerocks_agent_launcher.sh: run beerocks_agent in the background and
+  register its ProcessMonitor entry for the current PID through the new
+  processmonitor_refresh command. Wait for the agent and propagate its
+  exit status, stopping any pending refresh.
+- prplmesh_utils.sh: add the processmonitor_refresh command. It waits
+  until no start/stop/restart is running, because deleting an entry
+  SIGKILLs a running FailAction, which is the prplmesh restart itself.
+- add_processmonitor: wait for the process to have a live PID, and
+  replace an existing entry instead of skipping it. Fail if the stale
+  entry cannot be removed.
+- start: register entries through processmonitor_entry_names, which no
+  longer lists the agent, since the launcher registers it on every
+  respawn.
+- restart: schedule a detached refresh of the entries after the
+  processes are restarted.
+
+Signed-off-by: Stephan Raj Ignatious Durairaj <signatio@qti.qualcomm.com>
+---
+ .../scripts/beerocks_agent_launcher.sh.in     |  14 +-
+ common/beerocks/scripts/prplmesh_utils.sh.in  | 120 ++++++++++++++----
+ 2 files changed, 110 insertions(+), 24 deletions(-)
+
+diff --git a/common/beerocks/scripts/beerocks_agent_launcher.sh.in b/common/beerocks/scripts/beerocks_agent_launcher.sh.in
+index bf3053ce8..75232c2e5 100755
+--- a/common/beerocks/scripts/beerocks_agent_launcher.sh.in
++++ b/common/beerocks/scripts/beerocks_agent_launcher.sh.in
+@@ -5,5 +5,17 @@
+ PRPLMESH_DIR="/opt/prplmesh/"
+ 
+ rm -f /tmp/beerocks/mld_pair_entrant.txt
+-$PRPLMESH_DIR/bin/beerocks_agent
++$PRPLMESH_DIR/bin/beerocks_agent &
++agent_pid=$!
++
++# procd respawns this launcher, and with it beerocks_agent, with a new PID. amx-processmonitor
++# keeps checking the PID it read when the entry was created, so register the entry for this PID.
++"$PRPLMESH_DIR/scripts/prplmesh_utils.sh" processmonitor_refresh agent &
++refresh_pid=$!
++
++wait "$agent_pid"
++status=$?
++# Another refresh for the next instance must not run concurrently with this one.
++kill "$refresh_pid" 2>/dev/null
++exit "$status"
+ 
+diff --git a/common/beerocks/scripts/prplmesh_utils.sh.in b/common/beerocks/scripts/prplmesh_utils.sh.in
+index 5ce62c6a5..42873a087 100755
+--- a/common/beerocks/scripts/prplmesh_utils.sh.in
++++ b/common/beerocks/scripts/prplmesh_utils.sh.in
+@@ -624,7 +624,7 @@ status_function() {
+ }
+ 
+ usage() {
+-    echo "usage: $(basename "$0") {start|stop|restart|status|roll_logs} [-hvpmdCD]"
++    echo "usage: $(basename "$0") {start|stop|restart|status|roll_logs|processmonitor_refresh} [-hvpmdCD]"
+ }
+ 
+ check_processmonitor_entry() {
+@@ -670,28 +670,95 @@ remove_processmonitor_entries() {
+     remove_processmonitor_entry "controller"
+ }
+ 
++# amx-processmonitor reads the PID file of a Process test only once and keeps checking that
++# PID afterwards. An entry must therefore be (re)created once the process is running with the
++# PID it will keep, otherwise the stale PID fails the test and restarts prplMesh.
++wait_for_live_pid() {
++    count=1
++    while [ "$count" -le 30 ]; do
++        pid="$(cat "/tmp/beerocks/pid/beerocks_$1" 2>/dev/null)"
++        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
++            return 0
++        fi
++        sleep 1
++        count=$((count + 1))
++    done
++    return 1
++}
++
++# A start, stop or restart of this script, or the init script restart that amx-processmonitor
++# runs as FailAction. Deleting an entry SIGKILLs its running FailAction, so wait for both.
++PRPLMESH_BUSY_PATTERN='prplmesh_utils\.sh( .*)? (start|stop|restart)( |$)|/etc/init\.d/prplmesh( .*)? restart( |$)'
++
++# Deleting a ProcessMonitor entry may SIGKILL its running FailAction, which is
++# "/etc/init.d/prplmesh restart" (this script's restart). Do not replace entries while a
++# start, stop or restart of this script is still running.
++wait_for_utils_idle() {
++    count=1
++    while pgrep -f "$PRPLMESH_BUSY_PATTERN" > /dev/null 2>&1; do
++        if [ "$count" -ge 120 ]; then
++            return 1
++        fi
++        sleep 1
++        count=$((count + 1))
++    done
++}
++
+ add_processmonitor() {
+     retries=10
+     statusCode=0
+ 
++    if ! wait_for_live_pid "$1"; then
++        err "ProcessMonitor entry for '$1' not added: beerocks_$1 is not running"
++        return 1
++    fi
++
+     echo "Checking if ProcessMonitor entry for '$1' exists..."
+     if ! check_processmonitor_entry "$1"; then
+-        echo "ProcessMonitor entry for '$1' already exists. Skipping..."
+-    else
+-        while [ $retries -gt 0 ] && [ $statusCode -ne 1 ]; do
+-            echo "Trying to add ProcessMonitor entry for '$1'..."
+-            add_processmonitor_entry "$1"
+-            sleep 1
+-            check_processmonitor_entry "$1"
+-            statusCode=$?
+-            if [ $statusCode -eq 1 ]; then
+-                echo "ProcessMonitor entry has been added successfully"
+-            else
+-                echo "Failed to add the ProcessMonitor entry"
+-            fi
+-            retries=$((retries - 1))
+-        done
++        echo "ProcessMonitor entry for '$1' already exists. Replacing it..."
++        remove_processmonitor_entry "$1"
++        # remove_processmonitor_entry reuses statusCode, so do not rely on it here: the add loop
++        # below is skipped when statusCode is 1. Check that the stale entry is really gone.
++        if ! check_processmonitor_entry "$1"; then
++            err "ProcessMonitor entry for '$1' could not be replaced, its stale PID is kept"
++            return 1
++        fi
++    fi
++    while [ $retries -gt 0 ] && [ $statusCode -ne 1 ]; do
++        echo "Trying to add ProcessMonitor entry for '$1'..."
++        add_processmonitor_entry "$1"
++        sleep 1
++        check_processmonitor_entry "$1"
++        statusCode=$?
++        if [ $statusCode -eq 1 ]; then
++            echo "ProcessMonitor entry has been added successfully"
++        else
++            echo "Failed to add the ProcessMonitor entry"
++        fi
++        retries=$((retries - 1))
++    done
++}
++
++# The ProcessMonitor entries of the processes started by this script. The agent entry is not
++# listed: the agent is a procd instance that is respawned with a new PID, so its entry is
++# registered by beerocks_agent_launcher.sh for every PID.
++processmonitor_entry_names() {
++    names=""
++    if [ "$PRPLMESH_MODE" = "CA" ] || [ "$PRPLMESH_MODE" = "C" ]; then
++        names="controller"
++    fi
++    if [ "$PRPLMESH_MODE" = "CA" ] || [ "$PRPLMESH_MODE" = "A" ]; then
++        names="$names vendor_message"
+     fi
++    echo "$names"
++}
++
++# Re-register the entries after a restart from a detached session, since the restart may itself
++# be the FailAction of one of the entries.
++refresh_processmonitor_entries_detached() {
++    echo "Scheduling ProcessMonitor entries refresh"
++    setsid sh -c "'$0' -m '$PRPLMESH_MODE' processmonitor_refresh $(processmonitor_entry_names)" \
++        < /dev/null > /dev/null 2>&1 &
+ }
+ 
+ main() {
+@@ -727,14 +794,19 @@ main() {
+         "start")
+             set_management_and_certification_mode "${PRPLMESH_MODE}" "${CERTIFICATION_MODE}" || echo "Warning: failed to set mode, starting with existing configuration"
+             start_function
+-            if [ "$PRPLMESH_MODE" = "CA" ] || [ "$PRPLMESH_MODE" = "C" ]; then
+-                add_processmonitor "controller"
+-            fi
+-
+-            if [ "$PRPLMESH_MODE" = "CA" ] || [ "$PRPLMESH_MODE" = "A" ]; then
+-                add_processmonitor "agent"
+-                add_processmonitor "vendor_message"
++            for name in $(processmonitor_entry_names); do
++                add_processmonitor "$name"
++            done
++            ;;
++        "processmonitor_refresh")
++            shift
++            if ! wait_for_utils_idle; then
++                err "ProcessMonitor refresh skipped: $(basename "$0") is still starting, stopping or restarting"
++                exit 1
+             fi
++            for name in "$@"; do
++                add_processmonitor "$name"
++            done
+             ;;
+         "start_wait")
+             start_function
+@@ -748,6 +820,8 @@ main() {
+         "restart")
+             stop_function
+             start_function
++            # The processes have new PIDs: the existing entries still check the old ones.
++            refresh_processmonitor_entries_detached
+             ;;
+         "status")
+             status_function "$2"
+-- 
+2.34.1
+
