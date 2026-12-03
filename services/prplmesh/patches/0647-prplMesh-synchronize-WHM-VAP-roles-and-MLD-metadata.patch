@@ -1,0 +1,249 @@
+From 00cd2fdacf1907dcf6ff331ae20302aaccafeea5 Mon Sep 17 00:00:00 2001
+From: Gnanaprakash Elumalai <gelumala@qti.qualcomm.com>
+Date: Mon, 30 Nov 2026 19:46:29 +0530
+Subject: [PATCH] prplMesh: synchronize WHM VAP roles and MLD metadata
+
+Problem:
+  Remote Guest/IoT BSSes can display unknown FH/BH roles in steering TD.
+  Late AP MLD affiliations can remain stale or expose partial MAC/LinkID
+  data.
+
+Root cause:
+  The unchanged-SSID refresh path omits FH/BH fields. WHM subscriptions
+  miss MultiAPType and MLD membership changes, and the MLD helper
+  assigns the MAC before resolving the affiliated LinkID.
+
+Fix:
+  Refresh cached roles and observe role-only AP events through the
+  existing VAP-list notification flow. Preserve known roles on failed
+  reads only for the same interface and BSSID. Retry pending VAP
+  discovery on later role events after validating the radio reference.
+  Observe SSID MLDUnit/MLDLinkID and APMLD affiliation changes,
+  including instance creation/removal, while excluding statistics and
+  unrelated configuration events. Publish MLD MAC and a nonnegative
+  LinkID together after both resolve. Missing platform affiliations
+  remain unresolved until pWHM provides them.
+
+Validation:
+  Extracted WHM methods passed 40/40 combined regression checks with
+  AddressSanitizer and UndefinedBehaviorSanitizer; leak detection was
+  off. Patch application and round-trip checks passed. Cross syntax
+  checks passed with the documented baseline header workaround. Target
+  build and device verification are pending.
+
+Change-Id: I327887ef8ab9ca3ab09e170333587c398e2b99b2
+Signed-off-by: Gnanaprakash Elumalai <gelumala@qti.qualcomm.com>
+---
+ common/beerocks/bwl/whm/ap_wlan_hal_whm.cpp   |  17 +++
+ common/beerocks/bwl/whm/base_wlan_hal_whm.cpp | 112 +++++++++++++++++-
+ 2 files changed, 123 insertions(+), 6 deletions(-)
+
+diff --git a/common/beerocks/bwl/whm/ap_wlan_hal_whm.cpp b/common/beerocks/bwl/whm/ap_wlan_hal_whm.cpp
+index cc865bbe3..2765596a8 100644
+--- a/common/beerocks/bwl/whm/ap_wlan_hal_whm.cpp
++++ b/common/beerocks/bwl/whm/ap_wlan_hal_whm.cpp
+@@ -2972,10 +2972,27 @@ bool ap_wlan_hal_whm::process_radio_channel_change_event(const AmbiorixVariant *
+ bool ap_wlan_hal_whm::process_ap_event(const std::string &interface, const std::string &key,
+                                        const AmbiorixVariant *value)
+ {
++    if (key == "MultiAPType") {
++        // The subscription validates the radio, including VAPs still pending
++        // discovery. Refresh full AP objects before notifying AgentDB.
++        event_queue_push(Event::APS_update_list);
++        return true;
++    }
++    if (key == "APMLD") {
++        // APMLD changes affect multiple BSSes, including links on other radios.
++        event_queue_push(Event::APS_update_list);
++        return true;
++    }
+     auto vap_id = get_vap_id_with_bss(interface);
+     if (vap_id == beerocks::IFACE_ID_INVALID) {
+         return true;
+     }
++    if (key == "MLDUnit" || key == "MLDLinkID") {
++        // APS_update_list refreshes full AP objects before notifying AgentDB
++        // and the controller, even when the SSID and AP status are unchanged.
++        event_queue_push(Event::APS_update_list);
++        return true;
++    }
+     if (key == "Status") {
+         std::string status = value->get<std::string>();
+         if (status.empty()) {
+diff --git a/common/beerocks/bwl/whm/base_wlan_hal_whm.cpp b/common/beerocks/bwl/whm/base_wlan_hal_whm.cpp
+index a5396c26a..e632e3bcc 100644
+--- a/common/beerocks/bwl/whm/base_wlan_hal_whm.cpp
++++ b/common/beerocks/bwl/whm/base_wlan_hal_whm.cpp
+@@ -199,7 +199,7 @@ void base_wlan_hal_whm::subscribe_to_ap_events()
+ 
+     m_ambiorix_cl.subscribe_to_object_event(wifi_ap_path, wpaCtrl_Event_handler, wpaCtrl_filter);
+ 
+-    // subscribe to the WiFi.Accesspoint.iface_name.Status
++    // Subscribe to status and role changes, including role-only updates.
+     auto event_handler         = std::make_shared<sAmbiorixEventHandler>();
+     event_handler->event_type  = AMX_CL_OBJECT_CHANGED_EVT;
+     event_handler->callback_fn = [this](AmbiorixVariant &event_data) -> void {
+@@ -212,6 +212,21 @@ void base_wlan_hal_whm::subscribe_to_ap_events()
+             std::find_if(m_vapsExtInfo.begin(), m_vapsExtInfo.end(),
+                          [&](const auto &element) { return element.second.path == ap_path; });
+         if (vap_it == m_vapsExtInfo.end()) {
++            // A VAP deferred after an incomplete role read has no cache entry.
++            // Resolve its radio before allowing a later role event to retry it.
++            auto parameters = event_data.find_child("parameters");
++            if (!parameters || !parameters->find_child("MultiAPType")) {
++                return;
++            }
++            auto ap_obj = m_ambiorix_cl.get_object(ap_path);
++            std::string radio_path;
++            if (!ap_obj ||
++                !m_ambiorix_cl.resolve_path(wbapi_utils::get_path_radio_reference(*ap_obj),
++                                           radio_path) ||
++                radio_path != m_radio_path) {
++                return;
++            }
++            process_ap_event(wbapi_utils::get_ap_iface(*ap_obj), "MultiAPType", nullptr);
+             return;
+         }
+         LOG(WARNING) << "event from iface " << vap_it->first;
+@@ -224,7 +239,12 @@ void base_wlan_hal_whm::subscribe_to_ap_events()
+             return;
+         }
+         for (auto &param_it : *params_map) {
+-            auto key   = param_it.first;
++            const auto &key = param_it.first;
++            if (key == "MultiAPType") {
++                // Re-read the full AP object; the event need not carry a value.
++                process_ap_event(vap_it->first, key, nullptr);
++                continue;
++            }
+             auto value = param_it.second.find_child("to");
+             if (key.empty() || !value || value->empty()) {
+                 continue;
+@@ -248,9 +268,60 @@ void base_wlan_hal_whm::subscribe_to_ap_events()
+                          " && (notification == '" +
+                          AMX_CL_OBJECT_CHANGED_EVT +
+                          "')"
+-                         " && (contains('parameters.Status'))";
++                         " && (contains('parameters.Status') || "
++                         "contains('parameters.MultiAPType'))";
+ 
+     m_ambiorix_cl.subscribe_to_object_event(wifi_ap_path, event_handler, filter);
++
++    // SSID membership can change after the AP has already become enabled.
++    const auto wifi_ssid_path = wbapi_utils::search_path_ssid();
++    auto ssid_handler         = std::make_shared<sAmbiorixEventHandler>();
++    ssid_handler->event_type  = AMX_CL_OBJECT_CHANGED_EVT;
++    ssid_handler->callback_fn = [this](AmbiorixVariant &event_data) -> void {
++        std::string ssid_path;
++        if (!event_data.read_child(ssid_path, "path")) {
++            return;
++        }
++        auto vap_it = std::find_if(
++            m_vapsExtInfo.begin(), m_vapsExtInfo.end(),
++            [&](const auto &element) { return element.second.ssid_path == ssid_path; });
++        if (vap_it != m_vapsExtInfo.end()) {
++            process_ap_event(vap_it->first, "MLDUnit", nullptr);
++        }
++    };
++    const std::string ssid_filter =
++        "(path matches '" + wifi_ssid_path + "[0-9]+.$') && (notification == '" +
++        AMX_CL_OBJECT_CHANGED_EVT +
++        "') && (contains('parameters.MLDUnit') || contains('parameters.MLDLinkID'))";
++    m_ambiorix_cl.subscribe_to_object_event(wifi_ssid_path, ssid_handler, ssid_filter);
++
++    // Refresh once per radio for MLD metadata changes. Exclude statistics paths
++    // so periodic counters do not trigger VAP-list/topology notifications.
++    const auto wifi_mld_path = wbapi_utils::search_path_apmld();
++    const std::string mld_changed_filter =
++        "((path matches '" + wifi_mld_path +
++        "[0-9]+.$') && (contains('parameters.MLDMACAddress') || "
++        "contains('parameters.MLDID') || contains('parameters.AffiliatedAPNumberOfEntries'))) || "
++        "((path matches '" + wifi_mld_path +
++        "[0-9]+.AffiliatedAP.[0-9]+.$') && (contains('parameters.BSSID') || "
++        "contains('parameters.LinkID')))";
++    const std::string mld_instance_filter =
++        "(path matches '" + wifi_mld_path + "$') || (path matches '" + wifi_mld_path +
++        "[0-9]+.AffiliatedAP.$')";
++    for (const auto notification : {AMX_CL_OBJECT_CHANGED_EVT, AMX_CL_INSTANCE_ADDED_EVT,
++                                    AMX_CL_INSTANCE_REMOVED_EVT}) {
++        auto mld_handler         = std::make_shared<sAmbiorixEventHandler>();
++        mld_handler->event_type  = notification;
++        mld_handler->callback_fn = [this](AmbiorixVariant &) -> void {
++            process_ap_event(get_iface_name(), "APMLD", nullptr);
++        };
++        const std::string mld_filter =
++            "(notification == '" + std::string(notification) + "') && (" +
++            (std::string(notification) == AMX_CL_OBJECT_CHANGED_EVT ? mld_changed_filter
++                                                                  : mld_instance_filter) +
++            ")";
++        m_ambiorix_cl.subscribe_to_object_event(wifi_mld_path, mld_handler, mld_filter);
++    }
+ }
+ 
+ void base_wlan_hal_whm::subscribe_to_affiliated_sta_events()
+@@ -1699,8 +1770,6 @@ bool base_wlan_hal_whm::update_vap_mlo_fields(VAPElement &vap_element)
+         LOG(ERROR) << "Invalid MLDMACAddress: " << mld_mac_address;
+         return false;
+     }
+-    vap_element.ap_mld_mac = std::move(mld_mac_address);
+-
+     std::string affiliated_ap_path;
+     m_ambiorix_cl.resolve_path(wbapi_utils::search_path_affiliated_ap(apmld_path, vap_element.mac),
+                                affiliated_ap_path);
+@@ -1716,7 +1785,14 @@ bool base_wlan_hal_whm::update_vap_mlo_fields(VAPElement &vap_element)
+         LOG(ERROR) << "LinkID could not be read from : " << affiliated_ap_path;
+         return false;
+     }
+-    vap_element.link_id = link_id;
++    if (link_id < 0) {
++        LOG(DEBUG) << "Affiliated AP has no active LinkID: " << affiliated_ap_path;
++        return false;
++    }
++    // Publish only a complete MAC/LinkID pair. An unresolved affiliation must
++    // not leave a valid-looking MLD MAC with a disabled link identifier.
++    vap_element.ap_mld_mac = std::move(mld_mac_address);
++    vap_element.link_id    = link_id;
+ 
+     LOG(INFO) << "MLO fields populated - bss: " << vap_element.bss
+               << ", MLDID: " << vap_element.mld_id << ", LinkID: " << vap_element.link_id
+@@ -1795,6 +1871,21 @@ bool base_wlan_hal_whm::refresh_vap_info(int id, const AmbiorixVariant &ap_obj)
+                 if (multi_ap_type.find("BackhaulBSS") != std::string::npos) {
+                     vap_element.backhaul = true;
+                 }
++            } else {
++                // A failed read must not clear a previously known role. New VAPs
++                // remain pending until a complete AP object can be read.
++                auto existing_vap = m_radio_info.available_vaps.find(id);
++                if (existing_vap == m_radio_info.available_vaps.end() ||
++                    existing_vap->second.bss != vap_element.bss ||
++                    existing_vap->second.mac != vap_element.mac) {
++                    LOG(WARNING) << "MultiAPType unavailable for new VAP " << vap_element.bss
++                                 << " BSSID=" << vap_element.mac;
++                    return false;
++                }
++                vap_element.fronthaul = existing_vap->second.fronthaul;
++                vap_element.backhaul  = existing_vap->second.backhaul;
++                LOG(WARNING) << "MultiAPType unavailable for VAP " << vap_element.bss
++                             << " BSSID=" << vap_element.mac << "; retaining cached FH/BH flags";
+             }
+ 
+             m_ambiorix_cl.resolve_path(wbapi_utils::search_path_ap_by_iface(ifname),
+@@ -1854,6 +1945,15 @@ bool base_wlan_hal_whm::refresh_vap_info(int id, const AmbiorixVariant &ap_obj)
+         return true;
+     }
+ 
++    if (mapped_vap_element.fronthaul != vap_element.fronthaul ||
++        mapped_vap_element.backhaul != vap_element.backhaul) {
++        LOG(INFO) << "VAP role updated for " << vap_element.bss
++                  << " BSSID=" << vap_element.mac
++                  << ": FH=" << mapped_vap_element.fronthaul << " -> " << vap_element.fronthaul
++                  << ", BH=" << mapped_vap_element.backhaul << " -> " << vap_element.backhaul;
++    }
++    mapped_vap_element.fronthaul = vap_element.fronthaul;
++    mapped_vap_element.backhaul  = vap_element.backhaul;
+     mapped_vap_element.mac       = vap_element.mac;
+     mapped_vap_element.vap_type  = vap_element.vap_type;
+     mapped_vap_element.vap_label = vap_element.vap_label;
+-- 
+2.34.1
+
