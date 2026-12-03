@@ -1,0 +1,544 @@
+From 8d0fd92aef6ddb70b527ff80c85904981db9eeb7 Mon Sep 17 00:00:00 2001
+From: Sandeep Tomer <stomer@qti.qualcomm.com>
+Date: Thu, 3 Dec 2026 01:51:55 +0530
+Subject: [PATCH] prplmesh: fix MLO backhaul steering and 11k beacon handling
+
+Fix backhaul steering of an MLO bSTA on prplOS (pwhm):
+- Send the 11k beacon request to the radio owning the STA's serving
+  link, not the radio of the MLD BSS.
+- Convert the radio noise from dBm to ANPI before adding it to the STA
+  ANPI. The raw sum wrapped around and the BeaconMeasurement event was
+  never sent.
+- Find the bSTA agent from the station, so the co-location check works
+  for an MLD bSTA.
+- Accept optional target_channel and target_operating_class in NBAPI
+  ClientSteering to select the right link of an MLD target.
+- On WHM only, wait 10 s for beacon reports, as pwhm returns them late.
+- Do not fail the steer when the deferred pwhm roamTo call returns
+  failure. Wait for the CONNECTED event or the steering timer (30 s).
+  Other HALs keep the immediate failure.
+
+Change-Id: I30e8e4ecdd3a50f8a397692cec4abdb70e923bf6
+Signed-off-by: Sandeep Tomer <stomer@qti.qualcomm.com>
+---
+ CMakeLists.txt                                |  4 +
+ agent/config/beerocks_agent.conf.in           |  6 +-
+ .../fronthaul_manager/monitor/monitor.cpp     |  8 +-
+ .../backhaul_manager/backhaul_manager.cpp     | 73 ++++++++++++-------
+ agent/src/beerocks/slave/son_slave_thread.cpp | 34 ++++++++-
+ .../beerocks/bwl/include/bwl/sta_wlan_hal.h   | 10 +++
+ common/beerocks/bwl/whm/mon_wlan_hal_whm.cpp  | 15 +++-
+ common/beerocks/bwl/whm/sta_wlan_hal_whm.cpp  |  2 +-
+ common/beerocks/bwl/whm/sta_wlan_hal_whm.h    |  3 +
+ controller/nbapi/on_action.cpp                |  9 ++-
+ controller/src/beerocks/master/controller.cpp | 38 +++++-----
+ controller/src/beerocks/master/controller.h   |  8 +-
+ controller/src/beerocks/master/db/db.cpp      | 23 +++++-
+ .../master/tasks/client_steering_task.cpp     |  4 +-
+ 14 files changed, 176 insertions(+), 61 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ea44fa996..aeea6de16 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -186,6 +186,10 @@ endif()
+ # Default values
+ set(BEEROCKS_REPEATER_MODE 0)
+ set(BEEROCKS_MONITOR_POLLING_RATE_MSEC 250)
++set(BEEROCKS_MULTI_CHAN_BCN_RESP_TIMEOUT 3000)
++if (USE_PRPLMESH_WHM)
++    set(BEEROCKS_MULTI_CHAN_BCN_RESP_TIMEOUT 10000)
++endif()
+ 
+ # Platform specific flags
+ if (TARGET_PLATFORM STREQUAL "openwrt")
+diff --git a/agent/config/beerocks_agent.conf.in b/agent/config/beerocks_agent.conf.in
+index 829553bbc..cc95a5477 100644
+--- a/agent/config/beerocks_agent.conf.in
++++ b/agent/config/beerocks_agent.conf.in
+@@ -125,8 +125,10 @@ dwell_time=20
+ unassoc_sta_roc_duration_ms=500
+ 
+ # multi_chan_bcn_resp_timeout: Minimum timeout before sending a multi-channel
+-# Beacon Metrics Response, in milliseconds. Default: 3000 ms.
+-multi_chan_bcn_resp_timeout=3000
++# Beacon Metrics Response, in milliseconds. Default: 3000 ms, 10000 ms on prplOS (WHM)
++# builds. The response is sent when this window expires, reports arriving after it are dropped.
++# Allow a longer collection window for delayed pwhm backhaul STA beacon reports.
++multi_chan_bcn_resp_timeout=@BEEROCKS_MULTI_CHAN_BCN_RESP_TIMEOUT@
+ 
+ # Indicates whether unicast traffic statistics are collected per station
+ # 1 = enable
+diff --git a/agent/src/beerocks/fronthaul_manager/monitor/monitor.cpp b/agent/src/beerocks/fronthaul_manager/monitor/monitor.cpp
+index 29e3f2699..cdcd38d9b 100644
+--- a/agent/src/beerocks/fronthaul_manager/monitor/monitor.cpp
++++ b/agent/src/beerocks/fronthaul_manager/monitor/monitor.cpp
+@@ -2035,9 +2035,11 @@ void Monitor::handle_cmdu_vs_message(ieee1905_1::CmduMessageRx &cmdu_rx)
+         // In MLO setups, the STA (bSTA MLD MAC) may be stored in the associated_clients
+         // of the MLD radio (e.g. 6GHz), but the STA is actually connected via a different
+         // link (e.g. 2.4GHz). In that case the STA won't be in this monitor's DB.
+-        // We still attempt to send REQ_BEACON using this monitor's own interface —
+-        // hostapd knows the STA via the MLD association, and sta_beacon_11k_request()
+-        // will try all link interfaces automatically.
++        // The agent forwards the request to the monitor of the radio owning the STA's
++        // serving link, which has the STA in its DB. If the STA is still missing, the
++        // monitor's own interface is passed on: the nl80211 HAL resolves it to the
++        // hostapd link interfaces (hostapd knows the STA via the MLD association), while
++        // the WHM HAL requires an AccessPoint interface and fails the request.
+         std::string vap_iface;
+         if (sta_node == nullptr) {
+             LOG(WARNING) << "Beacon 11k Request: STA " << sta_mac
+diff --git a/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.cpp b/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.cpp
+index 5f4d0f94b..16a03d8f7 100644
+--- a/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.cpp
++++ b/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.cpp
+@@ -88,6 +88,13 @@ constexpr auto powersave_radio_spacing_time              = std::chrono::seconds(
+  */
+ constexpr auto backhaul_steering_timeout = std::chrono::milliseconds(10000);
+ 
++/**
++ * Timeout to process a Backhaul Steering Request message when the HAL roam is deferred
++ * (bwl::sta_wlan_hal::is_roam_deferred()). Covers the post-disconnect scan (~6s) plus two
++ * tinyRoam attempts of 10s each (see sta_wlan_hal_whm::roam()).
++ */
++constexpr auto backhaul_steering_timeout_deferred_roam = std::chrono::milliseconds(30000);
++
+ /**
+  * Timeout to process a "dev_reset_default" WFA-CA command.
+  */
+@@ -3736,7 +3743,7 @@ bool BackhaulManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t even
+                     FSM_MOVE_STATE(INITIATE_SCAN);
+                 } else {
+                     // The steer caused a disconnect. Do not cancel the steering timer yet -
+-                    // give the bSTA the full remaining steering window (up to the 10s timeout)
++                    // give the bSTA the full remaining steering window (up to the steering timeout)
+                     // to connect to the target BSSID. Record that a disconnect happened so the
+                     // timer callback can trigger the fallback if the bSTA never connects.
+                     m_steering_caused_disconnect = true;
+@@ -3745,8 +3752,9 @@ bool BackhaulManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t even
+                                << m_backhaul_steering_bssid;
+ 
+                     // Clear selected_bssid defensively so that if the 30s
+-                    // WIRELESS_WAIT_FOR_RECONNECT timer fires (it won't, since the 10s steering
+-                    // timer fires first), it does not blacklist the previous/good BSSID.
++                    // WIRELESS_WAIT_FOR_RECONNECT timer fires (it won't, since the steering
++                    // timer, armed before this disconnect, fires first), it does not blacklist
++                    // the previous/good BSSID.
+                     selected_bssid.clear();
+ 
+                     // Move to WIRELESS_WAIT_FOR_RECONNECT so that if the bSTA connects to the
+@@ -3843,30 +3851,38 @@ bool BackhaulManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t even
+             LOG(DEBUG) << "Steering to BSSID " << m_backhaul_steering_bssid
+                        << ", channel=" << m_backhaul_steering_channel.first
+                        << ", freq type=" << m_backhaul_steering_channel.second;
+-            auto associate =
+-                active_hal->roam(m_backhaul_steering_bssid, m_backhaul_steering_channel);
+-            if (!associate) {
+-                LOG(ERROR) << "Couldn't associate active HAL with bssid: "
+-                           << m_backhaul_steering_bssid;
++            if (!active_hal->roam(m_backhaul_steering_bssid, m_backhaul_steering_channel)) {
++                if (!active_hal->is_roam_deferred()) {
++                    // The roam request was rejected synchronously: the roam has failed.
++                    LOG(ERROR) << "Couldn't associate active HAL with bssid: "
++                               << m_backhaul_steering_bssid;
+ 
+-                auto response = create_backhaul_steering_response(
+-                    wfa_map::tlvErrorCode::eReasonCode::
+-                        BACKHAUL_STEERING_REQUEST_REJECTED_TARGET_BSS_SIGNAL_NOT_SUITABLE,
+-                    m_backhaul_steering_bssid);
++                    auto response = create_backhaul_steering_response(
++                        wfa_map::tlvErrorCode::eReasonCode::
++                            BACKHAUL_STEERING_REQUEST_REJECTED_TARGET_BSS_SIGNAL_NOT_SUITABLE,
++                        m_backhaul_steering_bssid);
+ 
+-                if (!response) {
+-                    LOG(ERROR) << "Failed to build Backhaul Steering Response message.";
+-                    return false;
+-                }
++                    if (!response) {
++                        LOG(ERROR) << "Failed to build Backhaul Steering Response message.";
++                        return false;
++                    }
+ 
+-                auto db = AgentDB::get();
+-                send_cmdu_to_broker(cmdu_tx, db->controller_info.bridge_mac, db->bridge.mac);
++                    auto db = AgentDB::get();
++                    send_cmdu_to_broker(cmdu_tx, db->controller_info.bridge_mac, db->bridge.mac);
+ 
+-                // Steering operation has failed so cancel it to avoid sending a second reply when
+-                // timer expires.
+-                cancel_backhaul_steering_operation();
++                    // Steering operation has failed so cancel it to avoid sending a second reply
++                    // when timer expires.
++                    cancel_backhaul_steering_operation();
+ 
+-                return false;
++                    return false;
++                }
++
++                // roamTo is a deferred call on the pwhm side: it completes only when the roam
++                // ends, so a failing remote call is not proof that the roam failed. Keep the
++                // steering state: the CONNECTED event sends SUCCESS, and the steering timer
++                // sends FAILURE if the roam never completes.
++                LOG(ERROR) << "Deferred roam call to bssid " << m_backhaul_steering_bssid
++                           << " returned failure, waiting for CONNECTED event or steering timeout";
+             }
+             // Resetting m_backhaul_steering_bssid is done by a timer.
+             // Sending the steering response is done when receiving
+@@ -4852,7 +4868,8 @@ bool BackhaulManager::handle_backhaul_steering_request(ieee1905_1::CmduMessageRx
+     }
+ 
+     // We should only send a Backhaul Steering Response message with "success" result code if we
+-    // succeed to associate with the specified BSSID within 10 seconds.
++    // succeed to associate with the specified BSSID within the steering timeout (10 seconds,
++    // see backhaul_steering_timeout_deferred_roam for the HALs with a deferred roam).
+     // Set the channel and BSSID of the target BSS so we can use them later.
+     m_backhaul_steering_bssid   = bssid;
+     m_backhaul_steering_channel = {channel, freq_type};
+@@ -4864,9 +4881,13 @@ bool BackhaulManager::handle_backhaul_steering_request(ieee1905_1::CmduMessageRx
+     // "nothing to fall back to".
+     m_backhaul_steering_previous_bssid = tlvf::mac_from_string(active_hal->get_bssid());
+ 
+-    // Create a timer to check if this Backhaul Steering Request times out.
++    // Create a timer to check if this Backhaul Steering Request times out. A deferred roam
++    // (pwhm) needs the longer timeout, the others keep the original 10 seconds.
++    const auto steering_timeout = active_hal->is_roam_deferred()
++                                      ? backhaul_steering_timeout_deferred_roam
++                                      : backhaul_steering_timeout;
+     m_backhaul_steering_timer = m_timer_manager->add_timer(
+-        "Backhaul Steering Timeout", backhaul_steering_timeout, std::chrono::milliseconds::zero(),
++        "Backhaul Steering Timeout", steering_timeout, std::chrono::milliseconds::zero(),
+         [bssid, this](int fd, beerocks::EventLoop &loop) {
+             // Snapshot state before cancel_backhaul_steering_operation() clears it.
+             bool caused_disconnect  = m_steering_caused_disconnect;
+@@ -4877,7 +4898,7 @@ bool BackhaulManager::handle_backhaul_steering_request(ieee1905_1::CmduMessageRx
+ 
+             if (caused_disconnect) {
+                 // The bSTA disconnected during the steering window and did not connect to
+-                // the target BSSID within the 10s timeout. Queue the FAILURE response (the
++                // the target BSSID within the steering timeout. Queue the FAILURE response (the
+                 // wireless link is still down) and trigger fallback to the previous BSSID.
+                 m_pending_steering_failure_bssid = bssid;
+                 LOG(DEBUG) << "Steering timeout after disconnect. Queuing "
+diff --git a/agent/src/beerocks/slave/son_slave_thread.cpp b/agent/src/beerocks/slave/son_slave_thread.cpp
+index 95f5d4313..52b25c46b 100644
+--- a/agent/src/beerocks/slave/son_slave_thread.cpp
++++ b/agent/src/beerocks/slave/son_slave_thread.cpp
+@@ -127,7 +127,14 @@ constexpr std::chrono::seconds WAIT_FOR_FRONTHAUL_JOINED_TIMEOUT_SEC  = std::chr
+ 
+ namespace {
+ 
++// The Beacon Metrics Response is sent when this window expires, it is not an upper bound.
++// Keep it in sync with BEEROCKS_MULTI_CHAN_BCN_RESP_TIMEOUT in the top level CMakeLists.txt.
++#ifdef USE_PRPLMESH_WHM
++// Allow a longer collection window for delayed pwhm backhaul STA beacon reports.
++constexpr uint32_t DEFAULT_MULTI_CHAN_BCN_RESP_TIMEOUT = 10000;
++#else
+ constexpr uint32_t DEFAULT_MULTI_CHAN_BCN_RESP_TIMEOUT = 3000;
++#endif
+ 
+ // Mirrors controller-side DppCryptoHelper::ec_key_to_jwk() (not linked into the agent build);
+ // hand-adapted here since this is the only agent-side call site that needs DER->JWK for DPP.
+@@ -1930,6 +1937,31 @@ bool slave_thread::handle_cmdu_control_message(int fd,
+ 
+         LOG(DEBUG) << "Beacon 11k validation passed: forwarding request for STA " << sta_mac;
+ 
++        // The controller addresses a per-STA command to the parent radio of the BSS the STA
++        // is associated to. For an MLO STA that BSS is the AP MLD BSS, whose parent radio is
++        // not necessarily the radio that owns the STA's serving link. Only the monitor of the
++        // radio owning the serving link has the STA in its DB and can resolve the VAP the STA
++        // is associated on, so the request must go to that monitor. This is the same
++        // resolution LinkMetricsCollectionTask::handle_beacon_metrics_query() applies to the
++        // 1905 Beacon Metrics Query. For a non-MLO STA it yields the radio the controller
++        // already addressed.
++        const sMacAddr serving_link_bssid =
++            (sta_info.associated_link_mac != network_utils::ZERO_MAC)
++                ? sta_info.associated_link_mac
++                : sta_info.actual_associated_bssid;
++        auto serving_radio = db->get_radio_by_mac(serving_link_bssid, AgentDB::eMacType::BSSID);
++        if (!serving_radio) {
++            LOG(ERROR) << "Beacon 11k: no radio owns the serving link " << serving_link_bssid
++                       << " of STA " << sta_mac;
++            return false;
++        }
++        const std::string &serving_iface = serving_radio->front.iface_name;
++
++        LOG(DEBUG) << "Beacon 11k: forwarding request for STA " << sta_mac
++                   << " to the monitor of radio " << serving_iface << " (serving link "
++                   << serving_link_bssid << ", radio addressed by the controller "
++                   << fronthaul_iface << ")";
++
+         //LOG(DEBUG) << "ACTION_CONTROL_CLIENT_BEACON_11K_REQUEST";
+         // override ssid in case of:
+         if (request_in->params().use_optional_ssid &&
+@@ -1948,7 +1980,7 @@ bool slave_thread::handle_cmdu_control_message(int fd,
+         }
+         request_out->params() = request_in->params();
+ 
+-        send_cmdu(radio_manager.monitor_fd, cmdu_tx);
++        send_cmdu(m_radio_managers[serving_iface].monitor_fd, cmdu_tx);
+         break;
+     }
+     case beerocks_message::ACTION_CONTROL_HOSTAP_UPDATE_STOP_ON_FAILURE_ATTEMPTS_REQUEST: {
+diff --git a/common/beerocks/bwl/include/bwl/sta_wlan_hal.h b/common/beerocks/bwl/include/bwl/sta_wlan_hal.h
+index a9b10006f..d438dfeb7 100644
+--- a/common/beerocks/bwl/include/bwl/sta_wlan_hal.h
++++ b/common/beerocks/bwl/include/bwl/sta_wlan_hal.h
+@@ -78,6 +78,16 @@ public:
+ 
+     virtual bool roam(const sMacAddr &bssid, ChannelFreqPair channel) = 0;
+ 
++    /**
++     * @brief Tells if roam() only starts the roam and completes asynchronously.
++     *
++     * When false (default), a roam() returning false means that the roam request was rejected
++     * and the roam has failed. When true, the result of the roam is only known when it ends
++     * (the connected event, or the caller's timeout): a roam() returning false is not proof
++     * that the roam failed, and the roam can last longer than a synchronous one.
++     */
++    virtual bool is_roam_deferred() const { return false; }
++
+     virtual bool get_4addr_mode()             = 0;
+     virtual bool set_4addr_mode(bool enable)  = 0;
+     virtual bool set_3addr_mcast(bool enable) = 0;
+diff --git a/common/beerocks/bwl/whm/mon_wlan_hal_whm.cpp b/common/beerocks/bwl/whm/mon_wlan_hal_whm.cpp
+index 5e8963d96..36998b5db 100644
+--- a/common/beerocks/bwl/whm/mon_wlan_hal_whm.cpp
++++ b/common/beerocks/bwl/whm/mon_wlan_hal_whm.cpp
+@@ -565,13 +565,20 @@ bool mon_wlan_hal_whm::sta_beacon_11k_request(const std::string &vap_iface_name,
+ {
+     std::string wifi_ap_path = wbapi_utils::search_path_ap_by_iface(vap_iface_name);
+ 
+-    // Check IEEE80211kEnabled flag - log warning if not set but proceed anyway.
+-    // The PWHM DM may have IEEE80211kEnabled=false even when the API works.
++    // IEEE80211kEnabled exists on every AccessPoint object. Failing to read it means that
++    // vap_iface_name does not resolve to an AccessPoint object (for example a radio name, or
++    // a VAP that does not exist), so the request cannot be served: report it right away
++    // instead of issuing a call on a path that does not exist and waiting for it to time out.
+     bool ieee80211k_enabled = false;
+     if (!m_ambiorix_cl.get_param(ieee80211k_enabled, wifi_ap_path, "IEEE80211kEnabled")) {
+-        LOG(WARNING) << "sta_beacon_11k_request: failed to read IEEE80211kEnabled from "
+-                     << wifi_ap_path << ", proceeding anyway";
++        LOG(ERROR) << "sta_beacon_11k_request: " << vap_iface_name
++                   << " does not resolve to an AccessPoint object (" << wifi_ap_path
++                   << "): failed to read IEEE80211kEnabled";
++        return false;
+     }
++
++    // Log a warning if the flag is not set but proceed anyway.
++    // The PWHM DM may have IEEE80211kEnabled=false even when the API works.
+     if (!ieee80211k_enabled) {
+         LOG(WARNING) << "sta_beacon_11k_request: IEEE80211kEnabled=false on " << vap_iface_name
+                      << " (" << wifi_ap_path << "), proceeding anyway";
+diff --git a/common/beerocks/bwl/whm/sta_wlan_hal_whm.cpp b/common/beerocks/bwl/whm/sta_wlan_hal_whm.cpp
+index ae1bb2164..ee1a515bf 100644
+--- a/common/beerocks/bwl/whm/sta_wlan_hal_whm.cpp
++++ b/common/beerocks/bwl/whm/sta_wlan_hal_whm.cpp
+@@ -721,7 +721,7 @@ bool sta_wlan_hal_whm::roam(const sMacAddr &bssid, ChannelFreqPair channel)
+     AmbiorixVariant args(AMXC_VAR_ID_HTABLE);
+     args.add_child("bssid", tlvf::mac_to_string(bssid));
+     args.add_child("tries", 2);        //arbitrary choice
+-    args.add_child("timeoutInSec", 5); //arbitrary choice
++    args.add_child("timeoutInSec", 10); // must exceed the post-disconnect scan time (~6s)
+     if (!m_ambiorix_cl.call(m_ep_path, "roamTo", args, result)) {
+         LOG(ERROR) << " remote function call roamTo Failed!";
+         return false;
+diff --git a/common/beerocks/bwl/whm/sta_wlan_hal_whm.h b/common/beerocks/bwl/whm/sta_wlan_hal_whm.h
+index de4c8099e..38b34da0f 100644
+--- a/common/beerocks/bwl/whm/sta_wlan_hal_whm.h
++++ b/common/beerocks/bwl/whm/sta_wlan_hal_whm.h
+@@ -51,6 +51,9 @@ public:
+ 
+     virtual bool roam(const sMacAddr &bssid, ChannelFreqPair channel) override;
+ 
++    // pwhm implements EndPoint.roamTo as a deferred function that only replies when the roam ends.
++    virtual bool is_roam_deferred() const override { return true; }
++
+     virtual bool get_4addr_mode() override;
+     virtual bool set_4addr_mode(bool enable) override;
+     virtual bool set_3addr_mcast(bool enable) override;
+diff --git a/controller/nbapi/on_action.cpp b/controller/nbapi/on_action.cpp
+index abbff63db..dfa8a4439 100644
+--- a/controller/nbapi/on_action.cpp
++++ b/controller/nbapi/on_action.cpp
+@@ -519,6 +519,12 @@ amxd_status_t client_steering(amxd_object_t *object, amxd_function_t *func, amxc
+     bool disassoc_imminent    = GET_BOOL(args, "DisassociationImminent");
+     bool abridged             = GET_BOOL(args, "Abridged");
+ 
++    /* Optional channel/operating class of the target link selected by the caller. Needed when
++     * target_bssid is an MLD MAC that equals one link's BSSID: the controller cannot tell which
++     * link was selected. 0 (absent) = resolve from the radio owning target_bssid. */
++    uint8_t target_channel         = static_cast<uint8_t>(GET_UINT32(args, "target_channel"));
++    uint8_t target_operating_class = static_cast<uint8_t>(GET_UINT32(args, "target_operating_class"));
++
+     /* GET_BOOL returns false when the key is absent; default both to true */
+     {
+         amxc_var_t *acl_var = amxc_var_get_path(args, "acl_allowed", AMXC_VAR_FLAG_DEFAULT);
+@@ -539,7 +545,8 @@ amxd_status_t client_steering(amxd_object_t *object, amxd_function_t *func, amxc
+     } else {
+         controller_ctx->start_client_steering(sta_mac, target_bssid,
+                                               acl_allowed, is_btm_supported,
+-                                              disassoc_imminent, abridged);
++                                              disassoc_imminent, abridged,
++                                              target_channel, target_operating_class);
+     }
+     return amxd_status_ok;
+ }
+diff --git a/controller/src/beerocks/master/controller.cpp b/controller/src/beerocks/master/controller.cpp
+index eb18dffb8..c103105ae 100755
+--- a/controller/src/beerocks/master/controller.cpp
++++ b/controller/src/beerocks/master/controller.cpp
+@@ -6629,7 +6629,8 @@ bool Controller::handle_cmdu_control_message(
+ 
+ bool Controller::start_client_steering(const std::string &sta_mac, const std::string &target_bssid,
+                                         bool acl_allowed, bool is_btm_supported,
+-                                        bool disassoc_imminent, bool abridged)
++                                        bool disassoc_imminent, bool abridged,
++                                        uint8_t target_channel, uint8_t target_operating_class)
+ {
+     std::string triggered_by{"NBAPI"};
+ 
+@@ -6637,7 +6638,9 @@ bool Controller::start_client_steering(const std::string &sta_mac, const std::st
+                << " acl_allowed=" << acl_allowed
+                << " is_btm_supported=" << is_btm_supported
+                << " disassoc_imminent=" << disassoc_imminent
+-               << " abridged=" << abridged;
++               << " abridged=" << abridged
++               << " target_channel=" << +target_channel
++               << " target_operating_class=" << +target_operating_class;
+ 
+     /* Create client_steering_task directly so we can pass acl_allowed and is_btm_supported.
+      * son_actions::steer_sta() does not have these parameters and is used by many other
+@@ -6649,7 +6652,8 @@ bool Controller::start_client_steering(const std::string &sta_mac, const std::st
+         database, cmdu_tx, m_task_pool, sta_mac, target_bssid, triggered_by,
+         std::string() /* steering_type */, disassoc_imminent,
+         static_cast<int>(database.config.steering_disassoc_timer_msec.count()),
+-        false /* steer_restricted */, acl_allowed, is_btm_supported, abridged);
++        false /* steer_restricted */, acl_allowed, is_btm_supported, abridged, target_channel,
++        target_operating_class);
+     m_task_pool.add_task(new_task);
+     return true;
+ }
+@@ -7160,15 +7164,13 @@ bool Controller::send_beacon_metrics_query(const sMacAddr &agent_mac, const sMac
+ 
+     // Step 1: Find the serving BSS from the station's current parent BSS in the database
+     sMacAddr serving_bss = beerocks::net::network_utils::ZERO_MAC;
+-    {
+-        auto station = database.get_station(sta_mac);
+-        if (station && station->get_bss()) {
+-            serving_bss = station->get_bss()->bssid;
+-            LOG(DEBUG) << "Serving BSS for bSTA " << sta_mac << " is " << serving_bss;
+-        } else {
+-            LOG(DEBUG) << "Could not find serving BSS for bSTA " << sta_mac
+-                       << " (station not found or not associated)";
+-        }
++    auto station         = database.get_station(sta_mac);
++    if (station && station->get_bss()) {
++        serving_bss = station->get_bss()->bssid;
++        LOG(DEBUG) << "Serving BSS for bSTA " << sta_mac << " is " << serving_bss;
++    } else {
++        LOG(DEBUG) << "Could not find serving BSS for bSTA " << sta_mac
++                   << " (station not found or not associated)";
+     }
+ 
+     // Step 2: Co-location check — if the candidate BSSID belongs to the bSTA's own device,
+@@ -7178,17 +7180,15 @@ bool Controller::send_beacon_metrics_query(const sMacAddr &agent_mac, const sMac
+     //
+     // IMPORTANT: agent_mac is the ALID of the *serving BSS device* — the device that hosts the
+     // BSS to which the bSTA is currently connected. It is NOT the bSTA's own device.
+-    // The co-location check must use the bSTA's own device: the agent whose
+-    // backhaul.backhaul_interface matches sta_mac.
++    // The co-location check must use the bSTA's own device: the agent that owns the bSTA
++    // station (Station::al_mac). backhaul.backhaul_interface only holds the single-link
++    // interface MAC, so it never matches an MLD bSTA.
+     sMacAddr target_bssid = bssid;
+ 
+     // Find the agent that owns the bSTA (the device where the bSTA is a backhaul interface).
+     std::shared_ptr<Agent> bsta_agent;
+-    for (const auto &agent_entry : database.m_agents) {
+-        if (agent_entry.second->backhaul.backhaul_interface == sta_mac) {
+-            bsta_agent = agent_entry.second;
+-            break;
+-        }
++    if (station && station->is_bSta()) {
++        bsta_agent = database.get_agent(station->al_mac);
+     }
+ 
+     if (bsta_agent) {
+diff --git a/controller/src/beerocks/master/controller.h b/controller/src/beerocks/master/controller.h
+index 134bf2b26..cd58ad43b 100644
+--- a/controller/src/beerocks/master/controller.h
++++ b/controller/src/beerocks/master/controller.h
+@@ -114,13 +114,19 @@ public:
+      * @param target_bssid Target BSSID.
+      * @param disassoc_imminent BTM Disassociation Imminent bit for the steering request.
+      * @param abridged BTM Abridged bit for the steering request.
++     * @param target_channel Channel of the target link selected by the caller. 0 = resolve from
++     * the radio owning @a target_bssid.
++     * @param target_operating_class Operating class of the target link selected by the caller.
++     * 0 = resolve from the radio owning @a target_bssid.
+      * @return True if client steering started successfully, false otherwise.
+      */
+     bool start_client_steering(const std::string &sta_mac, const std::string &target_bssid,
+                                 bool acl_allowed        = true,
+                                 bool is_btm_supported   = true,
+                                 bool disassoc_imminent  = false,
+-                                bool abridged           = false);
++                                bool abridged           = false,
++                                uint8_t target_channel  = 0,
++                                uint8_t target_operating_class = 0);
+ 
+     /**
+      * @brief Send BTM Request on NBAPI RPC.
+diff --git a/controller/src/beerocks/master/db/db.cpp b/controller/src/beerocks/master/db/db.cpp
+index 5a70f7cb8..c47132af0 100644
+--- a/controller/src/beerocks/master/db/db.cpp
++++ b/controller/src/beerocks/master/db/db.cpp
+@@ -548,8 +548,27 @@ bool db::dm_set_multi_ap_sta_noise_param(Station &station, const uint8_t rcpi, c
+         return false;
+     }
+ 
+-    return m_ambiorix_datamodel->set(station.dm_path + ".MultiAPSTA", "Noise",
+-                                     anpi + bss->radio.stats_info->noise);
++    // MultiAPSTA.Noise is ANPI encoded (0..220, 0.5 dB steps starting at -110 dBm, see
++    // 802.11-2020 11.11.9.4), but stats_info->noise is the radio noise in dBm (int8_t, usually
++    // negative). Convert it to the same encoding as the radio Noise parameter (see the
++    // anpi_noise calculation in the WHM monitor HAL) before adding it to the ANPI derived from
++    // RCPI/RSNI. Adding the raw dBm value to the unsigned ANPI wraps around to ~2^32 and the
++    // data model rejects it (Noise is limited to 255), which makes the whole beacon
++    // measurement storing fail.
++    //
++    // A radio noise >= 0 dBm is not a valid measurement: HALs that cannot measure the noise
++    // (e.g. nl80211) report 0. In that case the radio noise is unknown and does not contribute,
++    // the STA ANPI alone is stored, as before.
++    constexpr int ANPI_MAX = 220;
++
++    const int radio_noise_dbm  = bss->radio.stats_info->noise;
++    const int radio_noise_anpi = (radio_noise_dbm < 0) ? ((radio_noise_dbm + 110) * 2) : 0;
++    const int sta_noise_anpi   = static_cast<int>(anpi) + radio_noise_anpi;
++
++    // The ANPI encoding is defined only in [0, ANPI_MAX]
++    return m_ambiorix_datamodel->set(
++        station.dm_path + ".MultiAPSTA", "Noise",
++        static_cast<uint32_t>(std::max(0, std::min(sta_noise_anpi, ANPI_MAX))));
+ }
+ 
+ bool db::dm_add_sta_beacon_measurement(const beerocks_message::sBeaconResponse11k &beacon)
+diff --git a/controller/src/beerocks/master/tasks/client_steering_task.cpp b/controller/src/beerocks/master/tasks/client_steering_task.cpp
+index 640182489..30d74c0de 100644
+--- a/controller/src/beerocks/master/tasks/client_steering_task.cpp
++++ b/controller/src/beerocks/master/tasks/client_steering_task.cpp
+@@ -358,7 +358,9 @@ bool client_steering_task::steer_sta()
+         LOG(DEBUG) << "BSTA steering: sending request to agent owning BSTA=" << m_sta_mac
+                    << " (agent_al_mac=" << tlvf::mac_to_string(bsta_agent->al_mac) << ")"
+                    << " to steer from current_bssid=" << sta_bssid
+-                   << " to target_bssid=" << m_target_bssid;
++                   << " to target_bssid=" << m_target_bssid
++                   << " channel=" << +target_channel_number
++                   << " operating_class=" << +target_operating_class;
+ 
+         auto roam_request =
+             m_cmdu_tx.create(0, ieee1905_1::eMessageType::BACKHAUL_STEERING_REQUEST_MESSAGE);
+-- 
+2.34.1
+
