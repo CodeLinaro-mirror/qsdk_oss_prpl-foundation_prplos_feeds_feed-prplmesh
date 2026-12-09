@@ -1,0 +1,250 @@
+From 78a7aa7131946040aa5e1baa630a4f247a65bbe2 Mon Sep 17 00:00:00 2001
+From: Ramkumar Gajendharan <rgajendh@qti.qualcomm.com>
+Date: Fri, 11 Dec 2026 14:47:11 +0530
+Subject: [PATCH] agent: send MLO client leave when the last affiliated link is
+ removed
+
+A STA MLD disconnect is reported once for the STA MLD. The agent only
+removes the link matching the reported BSSID and, as long as other
+affiliated links are still listed, does not send the Client Association
+Event (left) and keeps the associated_sta_mlds entry. The remaining
+links are removed later by AFFILIATED_LINK_CHANGED(REMOVE) events, but
+nothing finished the client once the last one was gone. The stale entry
+kept being reported in the AP Metrics Response and dumpMLD, and the
+controller never learned that the client had left.
+
+Remember in the associated_sta_mlds entry that the disconnect was
+received while links were still listed. When the last link of such an
+entry is removed, erase the client and send the deferred leave. A link
+added in between cancels the deferral.
+
+The code that builds and sends the Client Association Event (left) is
+moved from process_client_disconnection() into send_client_leave() so
+the disconnect handler and the deferred path share it. The deferral is
+not armed for BEEROCKS_RDKB builds.
+
+CR: 4767465
+Signed-off-by: Ramkumar Gajendharan <rgajendh@qti.qualcomm.com>
+---
+ agent/src/beerocks/slave/agent_db.h           |   7 +
+ agent/src/beerocks/slave/son_slave_thread.cpp | 126 +++++++++++-------
+ agent/src/beerocks/slave/son_slave_thread.h   |  13 ++
+ 3 files changed, 101 insertions(+), 45 deletions(-)
+
+diff --git a/agent/src/beerocks/slave/agent_db.h b/agent/src/beerocks/slave/agent_db.h
+index cf4ce8e..4887e2e 100644
+--- a/agent/src/beerocks/slave/agent_db.h
++++ b/agent/src/beerocks/slave/agent_db.h
+@@ -1439,6 +1439,13 @@ public:
+         std::unordered_map<sMacAddr, std::string> wds_iface_names;
+         std::chrono::steady_clock::time_point association_time = std::chrono::steady_clock::now();
+         bool supports_11v                                       = false;
++
++        //! Set when the client disconnect was received while other links were still listed.
++        //! The LEAVE is then sent once the last link is removed.
++        struct {
++            bool pending = false;
++            beerocks_message::sClientDisconnectionParams params{};
++        } pending_disconnect;
+     } sAssociatedStaMld;
+ 
+     /**
+diff --git a/agent/src/beerocks/slave/son_slave_thread.cpp b/agent/src/beerocks/slave/son_slave_thread.cpp
+index ced58cb..8999d58 100644
+--- a/agent/src/beerocks/slave/son_slave_thread.cpp
++++ b/agent/src/beerocks/slave/son_slave_thread.cpp
+@@ -4595,6 +4595,11 @@ bool slave_thread::process_client_disconnection(const sClientDisconnection &noti
+             // Some links still up - skip LEAVE, do NOT erase the MLD entry. Only the
+             // disconnected link's WDS trunk is cleared.
+             send_leave = false;
++#ifndef BEEROCKS_RDKB
++            // The LEAVE is sent once the last link is removed.
++            mld_entry.pending_disconnect.pending = true;
++            mld_entry.pending_disconnect.params  = notification;
++#endif
+             LOG(DEBUG) << "MLO LEAVE (MLD MAC): " << affiliated_stas.size()
+                        << " links still connected - skipping TOPOLOGY_NOTIFICATION"
+                        << " for MLD MAC=" << client_mac;
+@@ -4638,6 +4643,11 @@ bool slave_thread::process_client_disconnection(const sClientDisconnection &noti
+ #endif
+         } else {
+             send_leave = false;
++#ifndef BEEROCKS_RDKB
++            // The LEAVE is sent once the last link is removed.
++            mld_entry.pending_disconnect.pending = true;
++            mld_entry.pending_disconnect.params  = notification;
++#endif
+             LOG(DEBUG) << "MLO LEAVE (link MAC): " << affiliated_stas.size()
+                        << " links still connected - skipping TOPOLOGY_NOTIFICATION";
+ #ifdef BEEROCKS_RDKB
+@@ -4790,49 +4800,8 @@ bool slave_thread::process_client_disconnection(const sClientDisconnection &noti
+     }
+ #endif
+ 
+-    if (send_leave) {
+-        // Build 1905.1 message CMDU to send to the controller.
+-        if (!cmdu_tx.create(0, ieee1905_1::eMessageType::TOPOLOGY_NOTIFICATION_MESSAGE)) {
+-            LOG(ERROR) << "cmdu creation of type TOPOLOGY_NOTIFICATION_MESSAGE, has failed";
+-            return false;
+-        }
+-
+-        auto tlv_al_mac_address = cmdu_tx.addClass<ieee1905_1::tlvAlMacAddress>();
+-        if (!tlv_al_mac_address) {
+-            LOG(ERROR) << "addClass ieee1905_1::tlvAlMacAddress failed";
+-            return false;
+-        }
+-        tlv_al_mac_address->mac() = db->bridge.mac;
+-
+-        auto client_association_event_tlv = cmdu_tx.addClass<wfa_map::tlvClientAssociationEvent>();
+-        if (!client_association_event_tlv) {
+-            LOG(ERROR) << "addClass tlvClientAssociationEvent failed";
+-            return false;
+-        }
+-        client_association_event_tlv->client_mac() = tlv_disc_client_mac;
+-        client_association_event_tlv->bssid()      = bssid;
+-        client_association_event_tlv->association_event() =
+-            wfa_map::tlvClientAssociationEvent::CLIENT_HAS_LEFT_THE_BSS;
+-
+-        if (!db->controller_info.prplmesh_controller) {
+-            LOG(DEBUG) << "non-prplMesh, not adding ClientAssociationEvent VS TLV";
+-        } else {
+-            auto vs_tlv =
+-                message_com::add_vs_tlv<beerocks_message::tlvVsClientAssociationEvent>(cmdu_tx);
+-            if (!vs_tlv) {
+-                LOG(ERROR) << "add_vs_tlv tlvVsClientAssociationEvent failed";
+-                return false;
+-            }
+-
+-            vs_tlv->mac()               = notification.mac;
+-            vs_tlv->bssid()             = bssid;
+-            vs_tlv->vap_id()            = notification.vap_id;
+-            vs_tlv->disconnect_reason() = notification.reason;
+-            vs_tlv->disconnect_source() = notification.source;
+-            vs_tlv->disconnect_type()   = notification.type;
+-        }
+-
+-        send_cmdu_to_controller(fronthaul_iface, cmdu_tx);
++    if (send_leave && !send_client_leave(fronthaul_iface, notification, tlv_disc_client_mac, bssid)) {
++        return false;
+     }
+ 
+ #ifndef BEEROCKS_RDKB
+@@ -4871,6 +4840,58 @@ bool slave_thread::process_client_disconnection(const sClientDisconnection &noti
+     return true;
+ }
+ 
++bool slave_thread::send_client_leave(const std::string &fronthaul_iface,
++                                     const sClientDisconnection &notification,
++                                     const sMacAddr &client_mac, const sMacAddr &bssid)
++{
++    auto db = AgentDB::get();
++
++    // Build 1905.1 message CMDU to send to the controller.
++    if (!cmdu_tx.create(0, ieee1905_1::eMessageType::TOPOLOGY_NOTIFICATION_MESSAGE)) {
++        LOG(ERROR) << "cmdu creation of type TOPOLOGY_NOTIFICATION_MESSAGE, has failed";
++        return false;
++    }
++
++    auto tlv_al_mac_address = cmdu_tx.addClass<ieee1905_1::tlvAlMacAddress>();
++    if (!tlv_al_mac_address) {
++        LOG(ERROR) << "addClass ieee1905_1::tlvAlMacAddress failed";
++        return false;
++    }
++    tlv_al_mac_address->mac() = db->bridge.mac;
++
++    auto client_association_event_tlv = cmdu_tx.addClass<wfa_map::tlvClientAssociationEvent>();
++    if (!client_association_event_tlv) {
++        LOG(ERROR) << "addClass tlvClientAssociationEvent failed";
++        return false;
++    }
++    client_association_event_tlv->client_mac() = client_mac;
++    client_association_event_tlv->bssid()      = bssid;
++    client_association_event_tlv->association_event() =
++        wfa_map::tlvClientAssociationEvent::CLIENT_HAS_LEFT_THE_BSS;
++
++    if (!db->controller_info.prplmesh_controller) {
++        LOG(DEBUG) << "non-prplMesh, not adding ClientAssociationEvent VS TLV";
++    } else {
++        auto vs_tlv =
++            message_com::add_vs_tlv<beerocks_message::tlvVsClientAssociationEvent>(cmdu_tx);
++        if (!vs_tlv) {
++            LOG(ERROR) << "add_vs_tlv tlvVsClientAssociationEvent failed";
++            return false;
++        }
++
++        vs_tlv->mac()               = notification.mac;
++        vs_tlv->bssid()             = bssid;
++        vs_tlv->vap_id()            = notification.vap_id;
++        vs_tlv->disconnect_reason() = notification.reason;
++        vs_tlv->disconnect_source() = notification.source;
++        vs_tlv->disconnect_type()   = notification.type;
++    }
++
++    send_cmdu_to_controller(fronthaul_iface, cmdu_tx);
++
++    return true;
++}
++
+ bool slave_thread::affiliated_link_change_missing_client(const sMacAddr &sta_mld_mac,
+                                                          uint8_t action)
+ {
+@@ -4925,6 +4946,9 @@ bool slave_thread::affiliated_link_add(AgentDB::sAssociatedStaMld &mld_info,
+         mld_info.disconnected_affiliated_stas.end());
+ #endif
+ 
++    // A link is (re)added: the client is attached again, drop any deferred LEAVE.
++    mld_info.pending_disconnect.pending = false;
++
+     for (const auto &link : mld_info.affiliated_stas) {
+         if (link.affiliated_sta_mac == affiliated_sta_mac && link.bssid == bssid) {
+             LOG(DEBUG) << "Affiliated link already exists, skipping ADD";
+@@ -6349,8 +6373,20 @@ bool slave_thread::handle_cmdu_ap_manager_message(const std::string &fronthaul_i
+         switch (action) {
+         case bwl::AFFILIATED_LINK_ACTION_ADD:
+             return affiliated_link_add(mld_info, sta_mld_mac, affiliated_sta_mac, bssid);
+-        case bwl::AFFILIATED_LINK_ACTION_REMOVE:
+-            return affiliated_link_remove(mld_info, sta_mld_mac, affiliated_sta_mac, bssid);
++        case bwl::AFFILIATED_LINK_ACTION_REMOVE: {
++            affiliated_link_remove(mld_info, sta_mld_mac, affiliated_sta_mac, bssid);
++            if (!mld_info.pending_disconnect.pending || !mld_info.affiliated_stas.empty()) {
++                return true;
++            }
++            // The client disconnect was already received and this was its last link:
++            // finish the departure that was deferred.
++            const auto ap_mld_mac = mld_info.mld_config.ap_mld_mac;
++            const auto params     = mld_info.pending_disconnect.params;
++            LOG(INFO) << "Last affiliated link removed after disconnect - STA MLD: "
++                      << sta_mld_mac << ", AP MLD: " << ap_mld_mac;
++            db->erase_client(sta_mld_mac); // also erases the associated_sta_mlds entry
++            return send_client_leave(fronthaul_iface, params, sta_mld_mac, ap_mld_mac);
++        }
+         default:
+             LOG(WARNING) << "Unknown affiliated link action: " << int(action);
+             return true;
+diff --git a/agent/src/beerocks/slave/son_slave_thread.h b/agent/src/beerocks/slave/son_slave_thread.h
+index 2fd419f..d860909 100644
+--- a/agent/src/beerocks/slave/son_slave_thread.h
++++ b/agent/src/beerocks/slave/son_slave_thread.h
+@@ -879,6 +879,19 @@ private:
+     bool process_client_disconnection(const sClientDisconnection &notification,
+                                       const std::string &fronthaul_iface);
+ 
++    /**
++     * @brief Send the Client Association Event (left) TOPOLOGY_NOTIFICATION to the controller.
++     *
++     * @param fronthaul_iface Fronthaul interface the event was received on.
++     * @param notification Disconnect details as received from the AP manager.
++     * @param client_mac Client MAC to report (STA MLD MAC for MLO clients).
++     * @param bssid BSSID to report (AP MLD MAC for MLO clients).
++     * @return false on CMDU build failure.
++     */
++    bool send_client_leave(const std::string &fronthaul_iface,
++                           const sClientDisconnection &notification, const sMacAddr &client_mac,
++                           const sMacAddr &bssid);
++
+     /**
+      * @brief Save channel list into AgentDB from beerocks_message::cChannelList class.
+      *
+-- 
+2.34.1
+
