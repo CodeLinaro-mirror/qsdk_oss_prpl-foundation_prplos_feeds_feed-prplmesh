@@ -32,7 +32,8 @@ PKG_CONFIG_DEPENDS:= \
 	CONFIG_PRPLMESH_ENABLE_UNIT_TESTS \
 	CONFIG_PRPLMESH_ENABLE_AMBIORIX_UBUS_BACKEND \
 	CONFIG_PRPLMESH_ENABLE_MQTT \
-	CONFIG_PRPLMESH_ENABLE_MQTT_DM
+	CONFIG_PRPLMESH_ENABLE_MQTT_DM \
+	CONFIG_PRPLMESH_ENABLE_IEEE80211_BN
 
 CMAKE_BINARY_SUBDIR:=build
 
@@ -117,11 +118,21 @@ CMAKE_OPTIONS+= \
 
 CMAKE_OPTIONS += --log-level=STATUS
 
+# IEEE80211_BN (Wi-Fi 8 / 802.11bn feature support, e.g. NPCA, Wi-Fi 8 Agent
+# Capabilities/Operations TLVs etc.,): only selectable (see Config.in) on Wi-Fi 8
+# capable platforms (ipq52xx, ipq96xx). There is no dedicated CMake option()
+# for this macro, so it is forwarded as a plain preprocessor define via
+# CMAKE_C_FLAGS/CMAKE_CXX_FLAGS below.
+IEEE80211_BN_CFLAGS:=
+ifeq ($(CONFIG_PRPLMESH_ENABLE_IEEE80211_BN),y)
+IEEE80211_BN_CFLAGS:= -DIEEE80211_BN
+endif
+
 #debug symbols enabled
 CMAKE_OPTIONS+= \
 	-DCMAKE_BUILD_TYPE=Debug \
-	-DCMAKE_C_FLAGS="-g3" \
-	-DCMAKE_CXX_FLAGS="-Wno-error=deprecated-declarations -g3"
+	-DCMAKE_C_FLAGS="-g3 $(IEEE80211_BN_CFLAGS)" \
+	-DCMAKE_CXX_FLAGS="-Wno-error=deprecated-declarations -g3 $(IEEE80211_BN_CFLAGS)"
 
 ifeq ($(wildcard $(PKG_BUILD_DIR)/.source_dir),)
 	CMAKE_OPTIONS += -DPRPLMESH_REVISION=$(PRPLMESH_REVISION)
