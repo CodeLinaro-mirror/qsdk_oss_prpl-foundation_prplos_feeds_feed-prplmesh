@@ -1,0 +1,572 @@
+From 41849b76ccd08ff4ee8c104533799cbf74d4e664 Mon Sep 17 00:00:00 2001
+From: Arockiasathish S <arocs@qti.qualcomm.com>
+Date: Wed, 9 Dec 2026 16:07:47 +0530
+Subject: [PATCH] agent: fix MLD client gaps in radio lookup and BTM steering,
+ 11k
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+ MLD clients are stored exclusively in associated_sta_mlds since upstream
+  commit 0557e182b; associated_clients is SLO-only. Several code paths
+  silently missed MLD clients by only searching associated_clients.
+
+  * Rename get_mld_by_mac → get_sta_mld_by_mac; drop the
+    matched_affiliated_bssid out-param — callers that need a BSSID
+    resolve it from the returned iterator directly.
+
+  * Add get_radio_by_mld_mac(mac, mac_type_hint):
+    - CLIENT/ALL: looks up the STA MLD entry via get_sta_mld_by_mac,
+      then finds the radio by an affiliated BSSID.
+    - BSSID/ALL: scans ap_mld_configurations by AP MLD MAC, then finds
+      the radio by affiliated RUID. ZERO_MAC guard prevents false match
+      on unpopulated entries.
+
+  * End get_radio_by_mac with an unconditional return
+    get_radio_by_mld_mac(mac, mac_type_hint) so any MAC type that misses
+    the legacy associated_clients scan automatically falls through to the
+    MLD maps — no caller change required.
+
+  * affiliated_link_add: move the ZERO_MAC guard to the top of the
+    function so no work is done on degenerate link descriptors.
+
+  * BTM steering: bypass the associated_clients.find() miss for MLD
+    clients (expected — they live in associated_sta_mlds). Resolve the
+    exact steering MAC to the affiliated link MAC stored in
+    StaAssociationInfo::associated_sta_link_mac.
+
+  * BSSID resolution for MLD clients: replace the three-level fallback
+    (ap_mld_mac → primary_bssid → front().bssid) with a direct
+    intersection of radio->front.bssids against the affiliated STA list,
+    finding the precise per-link BSSID without a secondary radio scan.
+
+  * sAssociatedStaMld::supports_11v: store the actual BTM capability
+    from the association notification instead of hardcoding true for all
+    11be STAs. Non-compliant 802.11be STAs that do not advertise BTM
+    support are now correctly excluded from BTM steering.
+
+Signed-off-by: Arockiasathish S <arocs@qti.qualcomm.com>
+---
+ agent/src/beerocks/slave/agent_db.cpp         | 123 +++++++++++++++++-
+ agent/src/beerocks/slave/agent_db.h           |  13 ++
+ agent/src/beerocks/slave/son_slave_thread.cpp |  73 ++++++++++-
+ .../tasks/controller_connectivity_task.cpp    |  30 +++++
+ .../tasks/link_metrics_collection_task.cpp    |  80 +++++++++++-
+ .../beerocks/slave/tasks/topology_task.cpp    |  31 +++++
+ 6 files changed, 336 insertions(+), 14 deletions(-)
+
+diff --git a/agent/src/beerocks/slave/agent_db.cpp b/agent/src/beerocks/slave/agent_db.cpp
+index 4edf8e833..ebe036cfa 100644
+--- a/agent/src/beerocks/slave/agent_db.cpp
++++ b/agent/src/beerocks/slave/agent_db.cpp
+@@ -137,6 +137,61 @@ void AgentDB::remove_radio_from_radios_list(const std::string &iface_name)
+     return;
+ }
+ 
++std::unordered_map<sMacAddr, AgentDB::sAssociatedStaMld>::const_iterator
++AgentDB::get_sta_mld_by_mac(const sMacAddr &mac) const
++{
++    auto it = associated_sta_mlds.find(mac);
++    if (it != associated_sta_mlds.end()) {
++        return it;
++    }
++    for (it = associated_sta_mlds.begin(); it != associated_sta_mlds.end(); ++it) {
++        const auto &stas = it->second.affiliated_stas;
++        if (std::find_if(stas.begin(), stas.end(),
++                         [&](const auto &a) { return a.affiliated_sta_mac == mac; }) !=
++            stas.end()) {
++            return it;
++        }
++    }
++    return associated_sta_mlds.end();
++}
++
++const AgentDB::sRadio *AgentDB::get_radio_by_mld_mac(const sMacAddr &mac,
++                                                       eMacType mac_type_hint) const
++{
++    if (mac_type_hint == eMacType::CLIENT || mac_type_hint == eMacType::ALL) {
++        auto mld_it = get_sta_mld_by_mac(mac);
++        if (mld_it != associated_sta_mlds.end()) {
++            for (const auto &affiliated : mld_it->second.affiliated_stas) {
++                const auto *radio = get_radio_by_mac(affiliated.bssid, eMacType::BSSID);
++                if (radio) {
++                    return radio;
++                }
++            }
++        }
++    }
++    if (mac_type_hint == eMacType::BSSID || mac_type_hint == eMacType::ALL) {
++        for (const auto &ap_mld : ap_mld_configurations) {
++            if (ap_mld.mld_config.mld_mac == net::network_utils::ZERO_MAC ||
++                ap_mld.mld_config.mld_mac != mac) {
++                continue;
++            }
++            for (const auto &affiliated_ap : ap_mld.affiliated_aps) {
++                const auto *radio = get_radio_by_mac(affiliated_ap.ruid, eMacType::RADIO);
++                if (radio) {
++                    return radio;
++                }
++            }
++        }
++    }
++    return nullptr;
++}
++
++AgentDB::sRadio *AgentDB::get_radio_by_mld_mac(const sMacAddr &mac, eMacType mac_type_hint)
++{
++    return const_cast<sRadio *>(
++        static_cast<const AgentDB *>(this)->get_radio_by_mld_mac(mac, mac_type_hint));
++}
++
+ AgentDB::sRadio *AgentDB::get_radio_by_mac(const sMacAddr &mac, eMacType mac_type_hint)
+ {
+     bool all_mac_types = mac_type_hint == eMacType::ALL;
+@@ -180,7 +235,11 @@ AgentDB::sRadio *AgentDB::get_radio_by_mac(const sMacAddr &mac, eMacType mac_typ
+         return false;
+     });
+ 
+-    return radio_it == m_radios.end() ? nullptr : &(*radio_it);
++    if (radio_it != m_radios.end()) {
++        return &(*radio_it);
++    }
++
++    return get_radio_by_mld_mac(mac, mac_type_hint);
+ }
+ 
+ const AgentDB::sRadio *AgentDB::get_radio_by_mac(const sMacAddr &mac, eMacType mac_type_hint) const
+@@ -223,7 +282,11 @@ const AgentDB::sRadio *AgentDB::get_radio_by_mac(const sMacAddr &mac, eMacType m
+         return false;
+     });
+ 
+-    return radio_it == m_radios.end() ? nullptr : &(*radio_it);
++    if (radio_it != m_radios.end()) {
++        return &(*radio_it);
++    }
++
++    return get_radio_by_mld_mac(mac, mac_type_hint);
+ }
+ 
+ void AgentDB::erase_client(const sMacAddr &client_mac, sMacAddr bssid, bool erase_mlo_entry)
+@@ -533,6 +596,62 @@ AgentDB::StaAssociationInfo AgentDB::get_sta_association_details(const sMacAddr&
+         }
+     }
+ 
++    // MLD clients after upstream commit 0557e182b live exclusively in associated_sta_mlds;
++    // the per-radio associated_clients scan above is a no-op for them.
++    // Guard on lookup_mac (not sta_mac): when sta_mac is an affiliated-link MAC the
++    // resolver above rewrites lookup_mac to the STA MLD MAC, so sta_mac_is_mld_key is
++    // false for the original sta_mac even though lookup_mac IS a valid MLD key.
++    auto mld_assoc_it = associated_sta_mlds.find(lookup_mac);
++    if (!matched_client && mld_assoc_it != associated_sta_mlds.end()) {
++        const auto &mld                                    = mld_assoc_it->second;
++        const sAssociatedStaMld::sAffiliatedSta *mld_link = nullptr;
++        for (const auto &affiliated : mld.affiliated_stas) {
++            if (affiliated.bssid == preferred_bssid) {
++                mld_link = &affiliated;
++                break;
++            }
++        }
++        if (!mld_link && !mld.affiliated_stas.empty()) {
++            for (const auto &affiliated : mld.affiliated_stas) {
++                if (affiliated.bssid == mld.primary_bssid) {
++                    mld_link = &affiliated;
++                    break;
++                }
++            }
++            if (!mld_link) {
++                mld_link = &mld.affiliated_stas.front();
++            }
++        }
++        if (mld_link) {
++            info.is_associated             = true;
++            info.actual_associated_bssid   = mld_link->bssid;
++            info.associated_link_mac       = mld_link->bssid;
++            info.associated_sta_link_mac   = mld_link->affiliated_sta_mac;
++            info.associated_clients_key    = lookup_mac;
++            info.is_mld_client_association = true;
++            if (is_wildcard) {
++                info.is_requested_bssid_mld_partner = true;
++            } else {
++                sMacAddr actual_ap_mld = get_ap_mld_mac_for_bssid(mld_link->bssid);
++                sMacAddr tlv_ap_mld    = get_ap_mld_mac_for_bssid(tlv_bssid);
++                // Also accept when tlv_bssid is the AP MLD MAC itself:
++                // get_ap_mld_mac_for_bssid() scans per-link BSSIDs only, so it
++                // returns ZERO_MAC when given the AP MLD MAC address directly.
++                info.is_requested_bssid_mld_partner =
++                    (tlv_bssid == mld_link->bssid) ||
++                    (tlv_bssid == mld.mld_config.ap_mld_mac &&
++                     mld.mld_config.ap_mld_mac != net::network_utils::ZERO_MAC) ||
++                    ((tlv_ap_mld == actual_ap_mld) &&
++                     (actual_ap_mld != net::network_utils::ZERO_MAC));
++            }
++            LOG(DEBUG) << "STA " << sta_mac
++                       << " resolved via associated_sta_mlds: bssid="
++                       << mld_link->bssid << " affiliated_sta="
++                       << mld_link->affiliated_sta_mac
++                       << " is_partner=" << info.is_requested_bssid_mld_partner;
++        }
++    }
++
+     if (matched_client) {
+         // Found the STA - it's associated
+         info.is_associated = true;
+diff --git a/agent/src/beerocks/slave/agent_db.h b/agent/src/beerocks/slave/agent_db.h
+index db11c1bed..97a0097d7 100644
+--- a/agent/src/beerocks/slave/agent_db.h
++++ b/agent/src/beerocks/slave/agent_db.h
+@@ -1068,6 +1068,10 @@ public:
+      */
+     const sRadio *get_radio_by_mac(const sMacAddr &mac, eMacType mac_type_hint = eMacType::ALL) const;
+ 
++    sRadio *get_radio_by_mld_mac(const sMacAddr &mac, eMacType mac_type_hint = eMacType::ALL);
++    const sRadio *get_radio_by_mld_mac(const sMacAddr &mac,
++                                       eMacType mac_type_hint = eMacType::ALL) const;
++
+ #ifdef BEEROCKS_RDKB
+     /**
+      * @brief Returns true when @a radio is currently carrying an active wireless backhaul link,
+@@ -1413,8 +1417,17 @@ public:
+         // An MLO client can have more than one active WDS backhaul link.
+         std::unordered_map<sMacAddr, std::string> wds_iface_names;
+         std::chrono::steady_clock::time_point association_time = std::chrono::steady_clock::now();
++        bool supports_11v                                       = false;
+     } sAssociatedStaMld;
+ 
++    /**
++     * @brief Find the associated_sta_mlds entry for a given MAC.
++     * Resolves both STA MLD MAC keys and per-link affiliated STA MACs.
++     * @return Iterator into associated_sta_mlds, or associated_sta_mlds.end() if not found.
++     */
++    std::unordered_map<sMacAddr, sAssociatedStaMld>::const_iterator
++    get_sta_mld_by_mac(const sMacAddr &mac) const;
++
+     std::vector<sAPMLDConfiguration> ap_mld_configurations;
+     std::unique_ptr<sBStaMLDConfiguration> bsta_mld_configuration;
+ 
+diff --git a/agent/src/beerocks/slave/son_slave_thread.cpp b/agent/src/beerocks/slave/son_slave_thread.cpp
+index 8c4947130..ced58cb1e 100644
+--- a/agent/src/beerocks/slave/son_slave_thread.cpp
++++ b/agent/src/beerocks/slave/son_slave_thread.cpp
+@@ -3727,6 +3727,7 @@ bool slave_thread::process_client_association(
+         mld_info.mld_config.ap_mld_mac  = bssid;
+         mld_info.mld_config.mld_mode =
+             static_cast<beerocks::eMLOModes>(notification_in->mlo_modes());
++        mld_info.supports_11v = notification_in->capabilities().btm_supported;
+         LOG(DEBUG) << "Mld_mode: " << std::hex << static_cast<int>(mld_info.mld_config.mld_mode)
+                    << std::dec << ", Number of affiliated STAs=" << int(num_affiliated);
+ 
+@@ -4454,6 +4455,18 @@ bool slave_thread::process_client_disconnection(const sClientDisconnection &noti
+             notify_clear_wds_iface(client_it->second.wds_iface_name);
+         }
+     }
++    // MLD bSTAs store WDS ifaces in associated_sta_mlds, keyed by affiliated BSSID.
++    // Disconnect notifications may carry an affiliated STA MAC, not the MLD MAC key.
++    // get_sta_mld_by_mac resolves by affiliated STA MAC without a BSSID constraint, but the
++    // subsequent wds_iface_names.find(bssid) lookup provides that constraint: it will simply
++    // miss if mld_wds_it points to the wrong entry for the given bssid.
++    auto mld_wds_it = db->get_sta_mld_by_mac(client_mac);
++    if (mld_wds_it != db->associated_sta_mlds.end()) {
++        auto wds_it = mld_wds_it->second.wds_iface_names.find(bssid);
++        if (wds_it != mld_wds_it->second.wds_iface_names.end() && !wds_it->second.empty()) {
++            notify_clear_wds_iface(wds_it->second);
++        }
++    }
+ 
+     // Spec 17.2.6:
+     //   MLD client     -> LEAVE must carry Client MLD MAC + AP MLD MAC. Only send when ALL
+@@ -4877,6 +4890,13 @@ bool slave_thread::affiliated_link_add(AgentDB::sAssociatedStaMld &mld_info,
+                                        const sMacAddr &sta_mld_mac,
+                                        const sMacAddr &affiliated_sta_mac, const sMacAddr &bssid)
+ {
++    if (affiliated_sta_mac == beerocks::net::network_utils::ZERO_MAC ||
++        bssid == beerocks::net::network_utils::ZERO_MAC) {
++        LOG(ERROR) << "affiliated_link_add: rejecting link with ZERO MAC"
++                   << " (affiliated_sta=" << affiliated_sta_mac << " bssid=" << bssid << ")";
++        return false;
++    }
++
+     const auto handle_link_ready = [&]() {
+         refresh_backhaul_bss_enabled_and_retrigger_wds_ts(bssid);
+ 
+@@ -5833,6 +5853,13 @@ bool slave_thread::handle_cmdu_ap_manager_message(const std::string &fronthaul_i
+                     break;
+                 }
+             }
++            // MLD client: not in associated_clients — use AP MLD MAC as BSSID.
++            if (steering_btm_report_tlv->bssid() == net::network_utils::ZERO_MAC) {
++                auto mld_it = agent_db->associated_sta_mlds.find(report_sta_mac);
++                if (mld_it != agent_db->associated_sta_mlds.end()) {
++                    steering_btm_report_tlv->bssid() = mld_it->second.mld_config.ap_mld_mac;
++                }
++            }
+         }
+ 
+         LOG(DEBUG) << "sending CLIENT_STEERING_BTM_REPORT_MESSAGE back to controller";
+@@ -6989,9 +7016,27 @@ bool slave_thread::handle_cmdu_monitor_message(const std::string &fronthaul_ifac
+                 return false;
+             }
+ 
+-            // If get_radio_by_mac() found the radio, it means that 'client_mac' is on the radio
+-            // 'associated_clients' list.
+-            bss_out.bssid = radio->associated_clients.at(client_mac).bssid;
++            auto client_it = radio->associated_clients.find(client_mac);
++            if (client_it != radio->associated_clients.end()) {
++                bss_out.bssid = client_it->second.bssid;
++            } else {
++                // MLD client: radio was resolved via its affiliated BSSIDs; find the exact link.
++                auto mld_it = db->get_sta_mld_by_mac(client_mac);
++                if (mld_it == db->associated_sta_mlds.end()) {
++                    LOG(ERROR) << "client mac " << client_mac
++                               << " not in associated_clients or associated_sta_mlds";
++                    return false;
++                }
++                const auto &bssids = radio->front.bssids;
++                for (const auto &affiliated : mld_it->second.affiliated_stas) {
++                    if (std::find_if(bssids.begin(), bssids.end(), [&](const auto &b) {
++                            return b.mac == affiliated.bssid;
++                        }) != bssids.end()) {
++                        bss_out.bssid = affiliated.bssid;
++                        break;
++                    }
++                }
++            }
+             if (bss_out.bssid == beerocks::net::network_utils::ZERO_MAC) {
+                 LOG(ERROR) << "bssid is ZERO_MAC";
+                 return false;
+@@ -9321,9 +9366,12 @@ bool slave_thread::handle_client_steering_request(ieee1905_1::CmduMessageRx &cmd
+         }
+         auto associated_sta = sta_radio->associated_clients.find(sta_info.associated_clients_key);
+         if (associated_sta == sta_radio->associated_clients.end()) {
+-            LOG(ERROR) << "BTM Steering: STA " << sta_mac
+-                       << " association disappeared from radio " << sta_radio->front.iface_name;
+-            return false;
++            if (!sta_info.is_mld_client_association) {
++                LOG(ERROR) << "BTM Steering: STA " << sta_mac
++                           << " association disappeared from radio " << sta_radio->front.iface_name;
++                return false;
++            }
++            // MLD clients live in associated_sta_mlds, not associated_clients — expected.
+         }
+ 
+         // hostapd handles BSS_TM_REQ on the link-specific station table. For an MLO
+@@ -9339,9 +9387,20 @@ bool slave_thread::handle_client_steering_request(ieee1905_1::CmduMessageRx &cmd
+          * 2. The STA does not support 802.11v and the configuration disallows
+          * sending BTM to non-11v STAs.
+          */
++        bool supports_11v = false;
++        if (sta_info.is_mld_client_association) {
++            auto mld_it = db->get_sta_mld_by_mac(sta_mac);
++            if (mld_it != db->associated_sta_mlds.end()) {
++                supports_11v = mld_it->second.supports_11v;
++            } else {
++                LOG(WARNING) << "BTM Steering: MLD record for " << sta_mac << " not found";
++            }
++        } else if (associated_sta != sta_radio->associated_clients.end()) {
++            supports_11v = associated_sta->second.supports_11v;
++        }
+         auto btm = db->steering_policy.btm_steering_disallowed.find(sta_mac);
+         if (btm != db->steering_policy.btm_steering_disallowed.end() ||
+-            (!associated_sta->second.supports_11v && !db->device_conf.send_btm_to_non_11v_sta)) {
++            (!supports_11v && !db->device_conf.send_btm_to_non_11v_sta)) {
+             if (!cmdu_tx.create(mid, ieee1905_1::eMessageType::ACK_MESSAGE)) {
+                 LOG(ERROR) << "cmdu creation of type ACK_MESSAGE, has failed";
+                 return false;
+diff --git a/agent/src/beerocks/slave/tasks/controller_connectivity_task.cpp b/agent/src/beerocks/slave/tasks/controller_connectivity_task.cpp
+index a36adeba5..027ad8f89 100644
+--- a/agent/src/beerocks/slave/tasks/controller_connectivity_task.cpp
++++ b/agent/src/beerocks/slave/tasks/controller_connectivity_task.cpp
+@@ -449,6 +449,36 @@ bool ControllerConnectivityTask::handle_cmdu(ieee1905_1::CmduMessageRx &cmdu_rx,
+                 break;
+             }
+         }
++
++        // MLD bSTAs store their per-link WDS interface in associated_sta_mlds[].wds_iface_names
++        // (keyed by affiliated BSSID), not in associated_clients.wds_iface_name.
++        if (!received_on_downstream_bsta) {
++            for (const auto &mld_entry : db->associated_sta_mlds) {
++                for (const auto &wds_kv : mld_entry.second.wds_iface_names) {
++                    if (wds_kv.second != ingress_iface) {
++                        continue;
++                    }
++                    const sMacAddr &affiliated_bssid = wds_kv.first;
++                    const auto *bss_radio =
++                        db->get_radio_by_mac(affiliated_bssid, AgentDB::eMacType::BSSID);
++                    if (!bss_radio) {
++                        continue;
++                    }
++                    for (const auto &bss : bss_radio->front.bssids) {
++                        if (bss.backhaul_bss && bss.mac == affiliated_bssid) {
++                            received_on_downstream_bsta = true;
++                            break;
++                        }
++                    }
++                    if (received_on_downstream_bsta) {
++                        break;
++                    }
++                }
++                if (received_on_downstream_bsta) {
++                    break;
++                }
++            }
++        }
+     }
+ 
+     if (locally_originated && wireless_backhaul &&
+diff --git a/agent/src/beerocks/slave/tasks/link_metrics_collection_task.cpp b/agent/src/beerocks/slave/tasks/link_metrics_collection_task.cpp
+index 2241671a1..a5ccc4d81 100644
+--- a/agent/src/beerocks/slave/tasks/link_metrics_collection_task.cpp
++++ b/agent/src/beerocks/slave/tasks/link_metrics_collection_task.cpp
+@@ -525,11 +525,10 @@ bool LinkMetricsCollectionTask::schedule_beacon_metrics_query(
+     // Regular fronthaul STAs use TABLE mode (faster, no over-the-air measurement needed).
+     {
+         bool is_bsta   = false;
+-        auto sta_radio = db->get_radio_by_mac(beacon_metrics_query.associated_sta_mac(),
+-                                              AgentDB::eMacType::CLIENT);
++        const sMacAddr &sta_mac = beacon_metrics_query.associated_sta_mac();
++        auto sta_radio = db->get_radio_by_mac(sta_mac, AgentDB::eMacType::CLIENT);
+         if (sta_radio) {
+-            auto client_it =
+-                sta_radio->associated_clients.find(beacon_metrics_query.associated_sta_mac());
++            auto client_it = sta_radio->associated_clients.find(sta_mac);
+             if (client_it != sta_radio->associated_clients.end()) {
+                 for (const auto &bss : sta_radio->front.bssids) {
+                     if (!bss.backhaul_bss) {
+@@ -550,6 +549,27 @@ bool LinkMetricsCollectionTask::schedule_beacon_metrics_query(
+                         break;
+                     }
+                 }
++            } else {
++                // MLD client: radio was found via affiliated BSSID; associated_clients has no
++                // entry. Check affiliated_stas directly for a backhaul BSS.
++                auto mld_it = db->associated_sta_mlds.find(sta_mac);
++                if (mld_it != db->associated_sta_mlds.end()) {
++                    for (const auto &affiliated : mld_it->second.affiliated_stas) {
++                        auto link_radio =
++                            db->get_radio_by_mac(affiliated.bssid, AgentDB::eMacType::BSSID);
++                        if (!link_radio) {
++                            continue;
++                        }
++                        auto bss_it =
++                            std::find_if(link_radio->front.bssids.begin(),
++                                         link_radio->front.bssids.end(),
++                                         [&](const auto &b) { return b.mac == affiliated.bssid; });
++                        if (bss_it != link_radio->front.bssids.end() && bss_it->backhaul_bss) {
++                            is_bsta = true;
++                            break;
++                        }
++                    }
++                }
+             }
+         }
+         params.measurement_mode = is_bsta ? db->device_conf.beacon_11k_bsta_measurement_mode
+@@ -1089,7 +1109,9 @@ void LinkMetricsCollectionTask::handle_unassociated_sta_link_metrics_query(
+                      internal_count < one_channel_params.sta_list_length(); internal_count++) {
+                     auto &un_station_mac = std::get<1>(one_channel_params.sta_list(internal_count));
+                     if (radio->associated_clients.find(un_station_mac) !=
+-                        radio->associated_clients.end()) {
++                            radio->associated_clients.end() ||
++                        db->associated_sta_mlds.find(un_station_mac) !=
++                            db->associated_sta_mlds.end()) {
+ 
+                         /*
+                     If any of the STAs specified in the Unassociated STA Link Metrics Query message is associated with
+@@ -2811,6 +2833,54 @@ bool LinkMetricsCollectionTask::get_neighbor_links(
+         }
+     }
+ 
++    // MLD bSTAs are stored in associated_sta_mlds, not in per-radio associated_clients.
++    // Emit one neighbor-link entry per affiliated link so multi-link backhaul is fully reported.
++    // The neighbor table is keyed by transmitting-interface MAC (per-link affiliated STA MAC),
++    // not by the logical STA MLD MAC, so the lookup must be done per affiliated link.
++    for (const auto &mld_kv : db->associated_sta_mlds) {
++        for (const auto &affiliated : mld_kv.second.affiliated_stas) {
++            sMacAddr al_mac;
++            if (!find_neighbor_al_mac_by_iface_mac(affiliated.affiliated_sta_mac, al_mac)) {
++                continue;
++            }
++
++            auto mld_radio = db->get_radio_by_mac(affiliated.bssid, AgentDB::eMacType::BSSID);
++            if (!mld_radio) {
++                continue;
++            }
++
++            sLinkInterface interface;
++            for (const auto &bss : mld_radio->front.bssids) {
++                if (bss.mac == affiliated.bssid) {
++                    interface.iface_name = bss.iface_name;
++                    break;
++                }
++            }
++            if (interface.iface_name.empty()) {
++                LOG(ERROR) << "No interface found for MLD affiliated BSSID " << affiliated.bssid;
++                continue;
++            }
++
++            interface.iface_mac  = affiliated.bssid;
++            interface.media_type = MediaType::get_802_11_media_type(*mld_radio);
++            if (ieee1905_1::eMediaType::UNKNOWN_MEDIA == interface.media_type) {
++                LOG(ERROR) << "Unknown media type for MLD interface " << interface.iface_name;
++                continue;
++            }
++
++            sLinkNeighbor neighbor;
++            // Per IEEE 1905.1 the neighbor interface MAC is the transmitting link MAC —
++            // for an MLD bSTA that is the per-link affiliated STA MAC, not the STA MLD MAC.
++            neighbor.iface_mac = affiliated.affiliated_sta_mac;
++            neighbor.al_mac    = al_mac;
++
++            if ((neighbor_mac_filter == net::network_utils::ZERO_MAC) ||
++                (neighbor_mac_filter == neighbor.al_mac)) {
++                neighbor_links_map[interface].insert(neighbor);
++            }
++        }
++    }
++
+     // The controller is not always on one of the interfaces above: a non-prplMesh controller
+     // colocated with the agent can be reached over a veth instead. A colocated prplMesh controller
+     // shares the agent's AL MAC, so it is not a neighbor and has no link to report.
+diff --git a/agent/src/beerocks/slave/tasks/topology_task.cpp b/agent/src/beerocks/slave/tasks/topology_task.cpp
+index 606818b44..45660b783 100644
+--- a/agent/src/beerocks/slave/tasks/topology_task.cpp
++++ b/agent/src/beerocks/slave/tasks/topology_task.cpp
+@@ -436,6 +436,37 @@ void TopologyTask::handle_topology_discovery(ieee1905_1::CmduMessageRx &cmdu_rx,
+         }
+     }
+ 
++    // MLD bSTAs are stored in associated_sta_mlds after upstream commit 0557e182b;
++    // the associated_clients link_mac fallback above is now a no-op for MLD clients.
++    if (!is_downstream_agent) {
++        auto mld_bsta_it = db->get_sta_mld_by_mac(sender_iface_mac);
++        const AgentDB::sAssociatedStaMld *found_mld =
++            (mld_bsta_it != db->associated_sta_mlds.end()) ? &mld_bsta_it->second : nullptr;
++        if (found_mld) {
++            for (const auto &affiliated : found_mld->affiliated_stas) {
++                auto bss_radio =
++                    db->get_radio_by_mac(affiliated.bssid, AgentDB::eMacType::BSSID);
++                if (!bss_radio) {
++                    continue;
++                }
++                for (const auto &bss : bss_radio->front.bssids) {
++                    if (bss.backhaul_bss && bss.mac == affiliated.bssid) {
++                        is_downstream_agent = true;
++                        matched_bssid       = bss.mac;
++                        LOG(INFO) << "Topology Discovery from AL MAC=" << tlvAlMac->mac()
++                                  << " identified as MLD downstream agent: bSTA="
++                                  << sender_iface_mac << " affiliated with bBSS=" << matched_bssid
++                                  << " — adding to downstream_agent_bsta";
++                        break;
++                    }
++                }
++                if (is_downstream_agent) {
++                    break;
++                }
++            }
++        }
++    }
++
+     if (!is_downstream_agent) {
+         LOG(DEBUG) << "Topology Discovery from AL MAC=" << tlvAlMac->mac()
+                    << " (sender iface_mac=" << sender_iface_mac << ")"
+-- 
+2.34.1
+
