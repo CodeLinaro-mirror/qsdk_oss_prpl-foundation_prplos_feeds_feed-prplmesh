@@ -1,0 +1,235 @@
+From b8a3631081b0af242bd1b322fc2af1ff18f12d31 Mon Sep 17 00:00:00 2001
+From: Gnanaprakash Elumalai <gelumala@qti.qualcomm.com>
+Date: Wed, 9 Dec 2026 23:27:01 +0530
+Subject: [PATCH] prplMesh: remove stale wireless and wired agents
+
+Problem:
+    Disconnected agents disappear from BML but remain in the controller
+    data model, qmesh-lib cache, and steering TD. A powered-off Ethernet
+    agent stays until a later BML request runs inactivity cleanup, and
+    that BML response still lists it once as Inactive.
+
+    During onboarding, BML conn omits the Ethernet agent. The controller
+    removes both the gateway and the Ethernet agent when a restarted
+    Wi-Fi agent sends a Topology Response with no 1905 neighbors, and
+    then rejects the Wi-Fi agent's join because the gateway's backhaul
+    BSS was removed with it.
+
+Root cause:
+    Associated-client cleanup can remove the backhaul STA before
+    missing-neighbor processing. The missing STA lookup then skips agent
+    deletion and the AgentDisconnected event.
+
+    An agent first reported in a Non-1905 Neighbor TLV, before it was
+    onboarded, is cached with ieee1905_flag=false. mac_map::add() returns
+    that existing neighbor for later 1905 Neighbor Device reports without
+    updating the flag, so get_1905_1_neighbors() skips the agent and
+    missing-neighbor processing never removes it.
+
+    send_bml_network_map_message() serializes every connected agent,
+    including those it has just selected for removal, and deletes them
+    only after the response is built.
+
+    An Ethernet agent's radio join can report backhaul_mac
+    00:00:00:00:00:00. The LAN-switch branch of the slave-joined handler
+    then adds a backhaul placeholder station with the zero MAC. The
+    gateway has no parent, so its parent_mac is also zero. That makes
+    get_station(gateway->parent_mac) return the placeholder, and
+    handle_dead_neighbors() treats the gateway as a wired child.
+    Removing it also expires the Ethernet agent's parent_agent, so the
+    Ethernet agent is removed as well.
+
+Fix:
+    Resolve the saved parent independently of the backhaul STA and
+    remove the agent when its parent no longer reports it as a neighbor.
+    Preserve parent and handoff checks, skip redundant STA cleanup,
+    and report agent removal failures.
+    Guard disconnect notification state updates against stale-parent
+    reports and backhaul handoffs.
+
+    Refresh the cached IEEE1905 classification in db::add_neighbor()
+    before updating the data model. Give the 1905 report precedence when
+    the same MAC also appears in a Non-1905 TLV of the same message.
+    Retain a wired agent when its known parent differs from the reporter,
+    so re-routed wired agents are not removed.
+
+    Do not add a wired backhaul placeholder for a zero backhaul MAC, and
+    never remove the gateway agent from missing-neighbor processing.
+
+    Skip BML serialization for agents selected for inactivity removal.
+
+Change-Id: I2b27f43317a3420ba76a74c9333dd8618b696d0f
+Signed-off-by: Gnanaprakash Elumalai <gelumala@qti.qualcomm.com>
+---
+ controller/src/beerocks/master/controller.cpp |  5 ++
+ controller/src/beerocks/master/db/db.cpp      | 11 ++++
+ .../src/beerocks/master/db/network_map.cpp    |  2 +
+ .../beerocks/master/tasks/topology_task.cpp   | 66 ++++++++++++++++---
+ 4 files changed, 76 insertions(+), 8 deletions(-)
+
+diff --git a/controller/src/beerocks/master/controller.cpp b/controller/src/beerocks/master/controller.cpp
+index 0e2306f86..ce39bcd64 100755
+--- a/controller/src/beerocks/master/controller.cpp
++++ b/controller/src/beerocks/master/controller.cpp
+@@ -4923,6 +4923,11 @@ bool Controller::handle_intel_slave_join(
+                        << ", bridge_mac = " << bridge_mac;
+             database.add_backhaul_station(tlvf::mac_from_string(backhaul_mac), parent_bssid_mac,
+                                           bridge_mac);
++        } else if (backhaul_mac == beerocks::net::network_utils::ZERO_MAC_STRING) {
++            // A zero-MAC placeholder would match every agent with no parent, including the
++            // gateway, and make it look like a wired child of the GW's LAN switch.
++            LOG(DEBUG) << "IRE " << bridge_mac
++                       << " reported no backhaul MAC, not adding a wired placeholder";
+         } else if (database.get_sta_state(backhaul_mac) != beerocks::STATE_CONNECTED) {
+             /* if the backhaul node doesn't exist, or is not already marked as connected,
+             * we assume it is connected to the GW's LAN switch
+diff --git a/controller/src/beerocks/master/db/db.cpp b/controller/src/beerocks/master/db/db.cpp
+index 9a544d7e1..8780cbf24 100644
+--- a/controller/src/beerocks/master/db/db.cpp
++++ b/controller/src/beerocks/master/db/db.cpp
+@@ -9011,6 +9011,17 @@ bool db::add_neighbor(const sMacAddr &device_mac, const sMacAddr &interface_mac,
+         return false;
+     }
+ 
++    // mac_map::add() returns an existing neighbor unchanged. A device first learned from a
++    // Non-1905 Neighbor TLV (before it was known as an agent) must be reclassified once it is
++    // reported in a 1905 Neighbor Device TLV, otherwise get_1905_1_neighbors() skips it and
++    // missing-neighbor processing never removes the agent.
++    if (neighbor->ieee1905_flag != is_IEEE1905) {
++        LOG(DEBUG) << "Neighbor " << neighbor_mac << " on interface " << interface_mac
++                   << " reclassified IEEE1905 " << neighbor->ieee1905_flag << " -> "
++                   << is_IEEE1905;
++        neighbor->ieee1905_flag = is_IEEE1905;
++    }
++
+     return dm_add_interface_neighbor(interface, neighbor);
+ }
+ 
+diff --git a/controller/src/beerocks/master/db/network_map.cpp b/controller/src/beerocks/master/db/network_map.cpp
+index 7c8e8e2e3..5ca02026f 100644
+--- a/controller/src/beerocks/master/db/network_map.cpp
++++ b/controller/src/beerocks/master/db/network_map.cpp
+@@ -188,6 +188,8 @@ void network_map::send_bml_network_map_message(db &database, int fd,
+                 << std::chrono::duration_cast<std::chrono::seconds>(inactive_duration).count()
+                 << " seconds";
+             agents_to_remove.push_back(agent->al_mac);
++            // Do not report an agent that is removed below in this same network map.
++            continue;
+         }
+         process_agent(agent);
+     }
+diff --git a/controller/src/beerocks/master/tasks/topology_task.cpp b/controller/src/beerocks/master/tasks/topology_task.cpp
+index 1b2dd3be5..a29f40a93 100644
+--- a/controller/src/beerocks/master/tasks/topology_task.cpp
++++ b/controller/src/beerocks/master/tasks/topology_task.cpp
+@@ -521,6 +521,15 @@ bool topology_task::handle_topology_response(const sMacAddr &src_mac,
+                 continue;
+             }
+ 
++            // A MAC reported in both TLVs of the same message (e.g. a bridge FDB entry for a
++            // not-yet-onboarded agent) keeps its 1905 classification.
++            if (reported_neighbor_al_macs.find(neighbor_al_mac) !=
++                reported_neighbor_al_macs.end()) {
++                LOG(DEBUG) << "MAC " << neighbor_al_mac
++                           << " is also reported as a 1905 neighbor — skipping non-1905 entry";
++                continue;
++            }
++
+             // MLO STA MLD MACs appear in the Non-1905 Neighbor TLV because they are
+             // not 1905 agents, but they are client stations — not infrastructure
+             // neighbors.  Adding them to the neighbor list causes the topology task
+@@ -1171,13 +1180,38 @@ void topology_task::handle_dead_neighbors(const sMacAddr &src_mac, const sMacAdd
+             LOG(ERROR) << "Failed to get neighbor instance";
+             continue;
+         }
++        // The gateway hosts the controller; a remote agent's neighbor report does not
++        // determine its presence.
++        if (neighbor->is_gateway) {
++            LOG(DEBUG) << "Retaining gateway agent " << neighbor->al_mac
++                       << " not reported by " << src_mac;
++            continue;
++        }
+         std::shared_ptr<Station> neighbor_bh_sta = database.get_station(neighbor->parent_mac);
+         if (!neighbor_bh_sta) {
+-            LOG(ERROR) << "Failed to get neighbor station instance";
++            // Associated-client cleanup may remove the backhaul STA before the next
++            // neighbor report. Resolve the saved parent independently of that STA so
++            // the agent's Device instance and AgentDisconnected event are not leaked.
++            auto neighbor_parent_agent = neighbor->backhaul.parent_agent.lock();
++            if (!neighbor_parent_agent &&
++                neighbor->backhaul.parent_interface != network_utils::ZERO_MAC) {
++                neighbor_parent_agent =
++                    database.get_agent_by_bssid(neighbor->backhaul.parent_interface);
++            }
++            if (!neighbor_parent_agent || neighbor_parent_agent->al_mac != src_mac) {
++                LOG(DEBUG) << "Retaining agent " << neighbor->al_mac
++                           << " with no backhaul STA: parent is unknown or differs from reporter "
++                           << src_mac;
++                continue;
++            }
++            LOG(INFO) << "Backhaul STA " << neighbor->parent_mac << " already absent for agent "
++                      << neighbor->al_mac << "; removing after missing-neighbor report from parent "
++                      << src_mac;
++        } else if (database.get_sta_handoff_flag(*neighbor_bh_sta)) {
++            LOG(DEBUG) << "Retaining agent " << neighbor->al_mac
++                       << " while its backhaul STA is in handoff";
+             continue;
+-        }
+-
+-        if (neighbor_bh_sta->get_bss()) {
++        } else if (neighbor_bh_sta->get_bss()) {
+             std::shared_ptr<Agent> neighbor_parent_agent =
+                 database.get_agent_by_radio_uid(neighbor_bh_sta->get_bss()->radio.radio_uid);
+             if (!neighbor_parent_agent) {
+@@ -1195,13 +1229,25 @@ void topology_task::handle_dead_neighbors(const sMacAddr &src_mac, const sMacAdd
+             }
+         } else {
+             LOG(INFO) << "Wired connection";
++            // A wired agent may have been re-routed behind another agent. Only its known
++            // wired parent may report it as gone; with no known parent, keep removing it.
++            auto wired_parent_agent = neighbor->backhaul.parent_agent.lock();
++            if (wired_parent_agent && wired_parent_agent->al_mac != src_mac) {
++                LOG(DEBUG) << "Retaining wired agent " << neighbor->al_mac << ": parent "
++                           << wired_parent_agent->al_mac << " differs from reporter " << src_mac;
++                continue;
++            }
+         }
+ 
+         LOG(DEBUG) << "known neighbor al_mac  " << neighbor_al_mac_on_db
+                    << " is not reported on 1905 Neighbor Device TLV, removing the al_mac node";
+-        son_actions::handle_dead_station(tlvf::mac_to_string(neighbor->parent_mac), true, database,
+-                                         tasks);
+-        database.remove_agent(neighbor->al_mac);
++        if (neighbor_bh_sta) {
++            son_actions::handle_dead_station(tlvf::mac_to_string(neighbor->parent_mac), true,
++                                             database, tasks);
++        }
++        if (!database.remove_agent(neighbor->al_mac)) {
++            LOG(ERROR) << "Failed to remove disconnected agent " << neighbor->al_mac;
++        }
+         // AGENT_REMOVED event is now fired automatically by db::remove_agent() via the hook
+         // registered in controller.cpp — no manual push needed here.
+     }
+@@ -1567,7 +1613,8 @@ bool topology_task::handle_topology_notification(const sMacAddr &src_mac,
+         // the Agent List maintained by the controller, and notify all remaining connected
+         // agents with an updated Agent List message.
+         auto disconnecting_agent = database.get_agent_by_parent(client_mac);
+-        if (disconnecting_agent) {
++        if (disconnecting_agent && reported_by_parent &&
++            !database.get_sta_handoff_flag(*client)) {
+             LOG(INFO) << "Agent " << disconnecting_agent->al_mac
+                       << " (backhaul STA: " << client_mac_str
+                       << ") disconnected, removing from Agent List";
+@@ -1578,6 +1625,9 @@ bool topology_task::handle_topology_notification(const sMacAddr &src_mac,
+                 LOG(WARNING) << "Failed to send Agent List after agent "
+                              << disconnecting_agent->al_mac << " disconnected";
+             }
++        } else if (disconnecting_agent) {
++            LOG(DEBUG) << "Retaining agent " << disconnecting_agent->al_mac
++                       << " after stale-parent or handoff backhaul disconnect notification";
+         } else {
+             LOG(DEBUG) << "No agent found with backhaul STA " << client_mac_str
+                        << ", skipping Agent List update";
+-- 
+2.34.1
+
