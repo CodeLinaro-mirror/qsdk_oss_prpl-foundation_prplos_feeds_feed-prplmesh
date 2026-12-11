@@ -1,0 +1,206 @@
+From 2d823a4e44cc10ad6aee3f9dc7842432872d1d77 Mon Sep 17 00:00:00 2001
+From: Manoj Sekar <sekar@qti.qualcomm.com>
+Date: Tue, 8 Dec 2026 14:43:28 +0530
+Subject: [PATCH] [pWHM][HAL][AP-Manager] Use clearBlockList RPC and defer ACS 
+ block-list restore until CBS-COMPLETE
+
+1. pWHM HAL: acs_clear_block_chan_list() now invokes the dedicated
+   WiFi.Radio.{i}.ACS.clearBlockChanList() RPC instead of writing an
+   empty string to BlockChanList via update_object(). Per the
+   Channel-Planning pWHM Enablement LLD (section 5.5) and bench
+   confirmation (DCS_Handling_LLD section 10), the RPC is the
+   documented/validated mechanism to empty the driver ACS block list;
+   writing an empty BlockChanList value is not equivalent.
+
+2. AP-Manager: move the ACS block-list restore (around a periodic CBS
+   trigger) from immediately after "CBS enable 1"/"CBS.Enable=1" to the
+   actual CBS-COMPLETE event (Event::ACS_Completed).
+
+   Root cause: the driver's CBS ranking logic still honors an active
+   ACS block list WHILE THE SCAN IS RUNNING - confirmed on real
+   hardware, where ranks were only generated for channels outside the
+   block list instead of a full scan across all channels.
+   trigger_cbs() only *initiates* the scan and returns immediately,
+   long before the scan itself finishes, so restoring the block list
+   right after the trigger call races the still-in-progress scan and
+   re-applies the block list mid-scan.
+
+   Fix: flush the block list before issuing the CBS trigger as before,
+   but defer the restore until the driver's CBS-COMPLETED event
+   (Event::ACS_Completed, which covers the "CBS-COMPLETED" wpaCtrl/
+   pWHM event identically on both the nl80211 and whm HAL backends).
+   A new m_cbs_restore_pending flag tracks the pending restore, and a
+   bounded 600s safety-timeout timer (m_cbs_restore_timeout_timer /
+   CBS_RESTORE_TIMEOUT_SEC) defensively restores the block list in case
+   the completion event is ever lost, so the block list is never left
+   flushed indefinitely.
+
+Signed-off-by: Manoj Sekar <sekar@qti.qualcomm.com>
+---
+ .../ap_manager/ap_manager.cpp                 | 65 ++++++++++++++-----
+ .../fronthaul_manager/ap_manager/ap_manager.h | 12 +++-
+ common/beerocks/bwl/whm/ap_wlan_hal_whm.cpp   | 16 +++--
+ 3 files changed, 68 insertions(+), 25 deletions(-)
+
+diff --git a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
+index 68c0dfa..1ea449a 100644
+--- a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
++++ b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
+@@ -418,6 +418,10 @@ auto ApManager::sApManagerState::operator=(eApManagerState state) -> eApManagerS
+ 
+ #undef EACH_AP_MAN_STATE
+ 
++// Out-of-line definition required because the member's address is taken (via add_timer()'s
++// const reference parameter).
++constexpr std::chrono::seconds ApManager::CBS_RESTORE_TIMEOUT_SEC;
++
+ #ifdef BEEROCKS_RDKB
+ // All ApManager instances run on the same single-threaded event loop, so no mutex is needed.
+ std::vector<ApManager::sBeaconMetricsResponse> ApManager::s_beacon_metrics_response_combined;
+@@ -2339,10 +2343,10 @@ void ApManager::handle_cmdu(ieee1905_1::CmduMessageRx &cmdu_rx)
+         // (where the AgentDB flag IS valid), so the decision has already been gated there; the
+         // ap_manager simply performs the trigger unconditionally when it receives this message.
+         //
+-        // CBS periodic-trigger work-around: some drivers will not run a fresh CBS scan while an
+-        // ACS block list is programmed. Flush the block list before the trigger and restore the
+-        // Agent-side cached copy afterwards so the driver's autonomous channel switch remains
+-        // confined to the controller-preferred set once CBS completes.
++        // The driver still applies the ACS block list while a CBS scan is running, which
++        // limits ranking to the unblocked channels. Flush the block list before the trigger
++        // and restore it only once the scan completes (Event::ACS_Completed below), with a
++        // bounded timeout as a safety net in case that event is missed.
+         const bool had_block_list = !m_cached_acs_block_chan_list.empty();
+         if (had_block_list) {
+             LOG(DEBUG) << "[CBS] TRIGGER_CBS: flushing cached block list ("
+@@ -2352,6 +2356,30 @@ void ApManager::handle_cmdu(ieee1905_1::CmduMessageRx &cmdu_rx)
+                 LOG(WARNING) << "[CBS] TRIGGER_CBS: acs_clear_block_chan_list() failed on iface="
+                              << m_iface;
+             }
++            m_cbs_restore_pending = true;
++
++            if (m_cbs_restore_timeout_timer != beerocks::net::FileDescriptor::invalid_descriptor) {
++                m_timer_manager->remove_timer(m_cbs_restore_timeout_timer);
++                m_cbs_restore_timeout_timer = beerocks::net::FileDescriptor::invalid_descriptor;
++            }
++            m_cbs_restore_timeout_timer = m_timer_manager->add_timer(
++                "cbs_restore_timeout", CBS_RESTORE_TIMEOUT_SEC, std::chrono::seconds(0),
++                [this](int, beerocks::EventLoop &) {
++                    if (m_cbs_restore_pending) {
++                        LOG(WARNING) << "[CBS] restore-timeout fired without a CBS completion "
++                                        "event; restoring cached block list ("
++                                     << m_cached_acs_block_chan_list.size()
++                                     << " channels) on iface=" << m_iface;
++                        if (!ap_wlan_hal->acs_set_block_chan_list(m_cached_acs_block_chan_list)) {
++                            LOG(WARNING) << "[CBS] restore-timeout: acs_set_block_chan_list("
++                                         << m_cached_acs_block_chan_list.size()
++                                         << " channels) failed on iface=" << m_iface;
++                        }
++                        m_cbs_restore_pending = false;
++                    }
++                    m_cbs_restore_timeout_timer = beerocks::net::FileDescriptor::invalid_descriptor;
++                    return true;
++                });
+         }
+ 
+         LOG(DEBUG) << "[CBS] TRIGGER_CBS: initiating one-shot driver CBS (cbs enable 1) on iface="
+@@ -2359,17 +2387,7 @@ void ApManager::handle_cmdu(ieee1905_1::CmduMessageRx &cmdu_rx)
+         if (!ap_wlan_hal->trigger_cbs()) {
+             LOG(WARNING) << "[CBS] TRIGGER_CBS: trigger_cbs() failed on iface=" << m_iface;
+         }
+-
+-        if (had_block_list) {
+-            LOG(DEBUG) << "[CBS] TRIGGER_CBS: restoring cached block list ("
+-                       << m_cached_acs_block_chan_list.size()
+-                       << " channels) after CBS trigger on iface=" << m_iface;
+-            if (!ap_wlan_hal->acs_set_block_chan_list(m_cached_acs_block_chan_list)) {
+-                LOG(WARNING) << "[CBS] TRIGGER_CBS: acs_set_block_chan_list("
+-                             << m_cached_acs_block_chan_list.size()
+-                             << " channels) failed on iface=" << m_iface;
+-            }
+-        }
++        // Block-list restore (when had_block_list) happens on Event::ACS_Completed below.
+         break;
+     }
+     case beerocks_message::ACTION_APMANAGER_CHANNELS_LIST_REQUEST: {
+@@ -4460,6 +4478,23 @@ bool ApManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t event_ptr)
+         }
+ #endif
+ 
++        if (event == Event::ACS_Completed && m_cbs_restore_pending) {
++            // Restore the block list now that the CBS scan has finished.
++            LOG(DEBUG) << "[CBS] ACS_Completed: restoring cached block list ("
++                       << m_cached_acs_block_chan_list.size()
++                       << " channels) on iface=" << m_iface;
++            if (!ap_wlan_hal->acs_set_block_chan_list(m_cached_acs_block_chan_list)) {
++                LOG(WARNING) << "[CBS] ACS_Completed: acs_set_block_chan_list("
++                             << m_cached_acs_block_chan_list.size()
++                             << " channels) failed on iface=" << m_iface;
++            }
++            m_cbs_restore_pending = false;
++            if (m_cbs_restore_timeout_timer != beerocks::net::FileDescriptor::invalid_descriptor) {
++                m_timer_manager->remove_timer(m_cbs_restore_timeout_timer);
++                m_cbs_restore_timeout_timer = beerocks::net::FileDescriptor::invalid_descriptor;
++            }
++        }
++
+         if (event == Event::ACS_Completed) {
+             // CBS-based channel selection: the driver CBS/ACS ranking was just parsed into
+             // m_radio_info.channels_list by read_acs_report() above. Proactively push a
+diff --git a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.h b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.h
+index 0f584eb..989a2dc 100644
+--- a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.h
++++ b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.h
+@@ -329,11 +329,17 @@ private:
+     std::chrono::steady_clock::time_point m_state_timeout;
+     std::vector<disallowed_client_t> m_disallowed_clients;
+ 
+-    // Agent-side cache of the last-programmed driver ACS block list for this radio. Used to
+-    // restore the block list around a CBS periodic trigger: the block list is cleared/saved
+-    // before "CBS enable 1" and restore it afterwards.
++    // Agent-side cache of the last-programmed driver ACS block list for this radio. Cleared
++    // before a CBS trigger and restored once the CBS scan completes.
+     std::vector<uint8_t> m_cached_acs_block_chan_list;
+ 
++    // True while a CBS-triggered scan is in flight and still owes a block-list restore.
++    bool m_cbs_restore_pending = false;
++
++    // Safety-timeout timer that restores the block list if the CBS-completed event is missed.
++    int m_cbs_restore_timeout_timer = beerocks::net::FileDescriptor::invalid_descriptor;
++    static constexpr std::chrono::seconds CBS_RESTORE_TIMEOUT_SEC{600};
++
+     struct pending_disable_vap_t {
+         int8_t vap_id;
+         std::chrono::steady_clock::time_point timeout;
+diff --git a/common/beerocks/bwl/whm/ap_wlan_hal_whm.cpp b/common/beerocks/bwl/whm/ap_wlan_hal_whm.cpp
+index 46b1d4d..2912eb1 100644
+--- a/common/beerocks/bwl/whm/ap_wlan_hal_whm.cpp
++++ b/common/beerocks/bwl/whm/ap_wlan_hal_whm.cpp
+@@ -4836,16 +4836,18 @@ bool ap_wlan_hal_whm::acs_clear_block_chan_list()
+         return false;
+     }
+ 
+-    // Clear the driver ACS block list by writing an empty BlockChanList.
+-    AmbiorixVariant new_obj(AMXC_VAR_ID_HTABLE);
+-    new_obj.add_child("BlockChanList", std::string());
+-    if (!m_ambiorix_cl.update_object(m_radio_path + "ACS.", new_obj)) {
+-        LOG(ERROR) << "acs_clear_block_chan_list: failed to clear BlockChanList for "
+-                   << m_radio_path << "ACS.";
++    // Clear the driver ACS block list via the dedicated clearBlockChanList() RPC; writing an
++    // empty BlockChanList value does not clear it on the driver.
++    const std::string acs_path = m_radio_path + "ACS.";
++    AmbiorixVariant args(AMXC_VAR_ID_HTABLE);
++    AmbiorixVariant result;
++    if (!m_ambiorix_cl.call(acs_path, "clearBlockChanList", args, result)) {
++        LOG(ERROR) << "acs_clear_block_chan_list: clearBlockChanList() RPC call failed for "
++                   << acs_path;
+         return false;
+     }
+ 
+-    LOG(DEBUG) << "acs_clear_block_chan_list: cleared BlockChanList for " << m_radio_path << "ACS.";
++    LOG(DEBUG) << "acs_clear_block_chan_list: called clearBlockChanList() for " << acs_path;
+     return true;
+ }
+ 
+-- 
+2.34.1
+
