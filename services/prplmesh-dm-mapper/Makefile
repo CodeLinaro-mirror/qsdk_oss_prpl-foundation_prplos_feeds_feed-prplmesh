@@ -4,10 +4,12 @@ PKG_NAME:=prplmesh-dm-mapper
 PKG_VERSION:=v0.6.0
 PKG_RELEASE:=1
 
-PKG_SOURCE:=prplmesh-dm-mapper-$(PKG_VERSION).tar.gz
-PKG_SOURCE_URL:=https://gitlab.com/prpl-foundation/prplmesh/prplmesh-dm-mapper/-/archive/$(PKG_VERSION)
-PKG_HASH:=ee69055a7b2c40f342531bc06cef711cd6b89a689037ca0a2cdf2b195b4e065d
-PKG_BUILD_DIR:=$(BUILD_DIR)/prplmesh-dm-mapper-$(PKG_VERSION)
+PKG_SOURCE:=prplmesh-dm-mapper-FEAT-69-AFC.tar.gz
+PKG_SOURCE_URL:=https://gitlab.com/prpl-foundation/prplmesh/prplmesh-dm-mapper.git
+PKG_SOURCE_VERSION:=feature/FEAT-69-AFC
+PKG_SOURCE_PROTO:=git
+PKG_MIRROR_HASH:=skip
+PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
 
 include $(INCLUDE_DIR)/package.mk
 include $(INCLUDE_DIR)/cmake.mk
