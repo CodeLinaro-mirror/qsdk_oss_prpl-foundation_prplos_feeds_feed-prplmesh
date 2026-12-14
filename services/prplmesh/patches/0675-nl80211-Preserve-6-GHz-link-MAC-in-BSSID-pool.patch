@@ -1,0 +1,182 @@
+From f4461533682f9f8a5861c065576bcd908e31df77 Mon Sep 17 00:00:00 2001
+From: Nirmal Raj S <nirm@qti.qualcomm.com>
+Date: Wed, 9 Dec 2026 16:58:09 +0530
+Subject: [PATCH] nl80211: Preserve 6 GHz MBSSID pool during MLO link restore
+
+Keep 6 GHz BSSID generation based on the preferred link MAC without
+global range-ID rewriting or range claims.
+
+Resolve the MLD-group interface before BSSID generation, and reuse its AP MLD MAC for a 6 GHz
+MLO link when that address is in the radio's assigned BSSID range.
+Otherwise, fall back to normal pool allocation. Log pool membership,
+usage, and range status.
+
+Signed-off-by: Nirmal Raj S <nirm@qti.qualcomm.com>
+---
+ .../bwl/nl80211/ap_wlan_hal_nl80211.cpp       | 105 +++++++++++++-----
+ .../bwl/nl80211/ap_wlan_hal_nl80211.h         |   1 +
+ 2 files changed, 81 insertions(+), 25 deletions(-)
+
+diff --git a/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp b/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
+index ff647b3ea..47e53cd81 100644
+--- a/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
++++ b/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
+@@ -162,16 +162,19 @@ static std::vector<std::vector<std::string>> build_bssid_range_candidates(
+ {
+     std::vector<std::vector<std::string>> candidates;
+ 
+-    // Create one global candidate slot per currently configured radio manager. Each slot contains
+-    // exactly the 16 BSSID addresses available to one radio. Only the selected slot is persisted
+-    // and exposed to this radio manager.
+-    const size_t range_candidate_count = std::max<size_t>(1, radio_count);
++    // MBSSID radios use the exact preferred base and their MBSSID index derivation. They do not
++    // use global range candidates; non-MBSSID radios retain the global range-ID allocation.
++    const size_t range_candidate_count = mbssid ? 1 : std::max<size_t>(1, radio_count);
+     candidates.reserve(range_candidate_count);
+     for (size_t range_id = 0; range_id < range_candidate_count; ++range_id) {
+         auto range_base = preferred_base;
+-        range_base.oct[0] = static_cast<uint8_t>(((range_id & 0x3) << 6) |
+-                                                  (preferred_base.oct[0] & 0x3c) | 0x2);
+-        range_base.oct[1] = static_cast<uint8_t>(preferred_base.oct[1] ^ (range_id >> 2));
++        range_base.oct[0] = mbssid
++                                ? preferred_base.oct[0]
++                                : static_cast<uint8_t>(((range_id & 0x3) << 6) |
++                                                       (preferred_base.oct[0] & 0x3c) | 0x2);
++        range_base.oct[1] = mbssid
++                                ? preferred_base.oct[1]
++                                : static_cast<uint8_t>(preferred_base.oct[1] ^ (range_id >> 2));
+ 
+         std::vector<std::string> range;
+         range.reserve(bssid_pool_registry::MAX_BSSID_ADDRESSES_PER_RADIO);
+@@ -5969,15 +5972,6 @@ bool ap_wlan_hal_nl80211::update_vap_credentials(
+ 
+             } // end if (new_vap_name.empty())
+ 
+-            sMacAddr new_bssid;
+-
+-            if (!ap_wlan_hal_nl80211::generate_new_bssid(new_bssid)) {
+-                LOG(ERROR) << " Failed to assign new bssid " ;
+-                continue;
+-            }
+-
+-            LOG(INFO) << "NEW VAP Ifname: "<< new_vap_name << " Index: " << new_vap_index <<  " BSSID: " << new_bssid;
+-
+             if (mld_id_val >= 0) {
+                 std::string mld_grp_bss_name = get_ifname_wrt_mld_grp(mld_id_val, new_vap_name,bss_it.ssid);
+                 if (mld_grp_bss_name == new_vap_name) {
+@@ -5990,6 +5984,22 @@ bool ap_wlan_hal_nl80211::update_vap_credentials(
+             }
+ 
+ 
++            sMacAddr new_bssid;
++            bool bssid_generated = false;
++            if ((bss_name_changed || beerocks::bpl::cfg_is_master() != 0) &&
++                mld_id_val > 0 &&
++                m_radio_info.frequency_band == beerocks::eFreqType::FREQ_6G) {
++                bssid_generated = generate_6g_mld_bssid(new_vap_name, new_bssid);
++            } else {
++                bssid_generated = generate_new_bssid(new_bssid);
++            }
++            if (bssid_generated == false) {
++                LOG(ERROR) << " Failed to assign new bssid for " << new_vap_name;
++                continue;
++            }
++            LOG(INFO) << "NEW VAP Ifname: " << new_vap_name << " Index: " << new_vap_index
++                      << " BSSID: " << new_bssid;
++
+             //to update uci with whatever update name we get
+             bss_it.old_iface_name = new_vap_name;
+ 
+@@ -11382,16 +11392,25 @@ void ap_wlan_hal_nl80211::generate_bssid_pool()
+     const auto range_candidates = build_bssid_range_candidates(
+         base_mac, get_current_radio_count(), mbssid, mbssid_group_size);
+     std::vector<std::string> assigned_range;
+-    if (radio_registry_id.empty() ||
+-        !bssid_pool_registry::claim_bssid_range(radio_registry_id, range_candidates,
+-                                                assigned_range)) {
+-        LOG(ERROR) << __func__ << " could not claim a globally disjoint BSSID range for radio "
+-                   << m_radio_info.phy_name;
+-        return;
+-    }
++    if (mbssid) {
++        // 6 GHz uses the MBSSID-derived pool directly from its preferred link MAC. It does not
++        // claim a globally disjoint range; generated BSSIDs are still checked against shared
++        // address reservations when allocated.
++        assigned_range = range_candidates.front();
++        LOG(INFO) << __func__ << " using local 6 GHz MBSSID pool for radio "
++                  << radio_registry_id << " with " << assigned_range.size() << " addresses";
++    } else {
++        if (radio_registry_id.empty() ||
++            !bssid_pool_registry::claim_bssid_range(radio_registry_id, range_candidates,
++                                                    assigned_range)) {
++            LOG(ERROR) << __func__ << " could not claim a globally disjoint BSSID range for radio "
++                       << m_radio_info.phy_name;
++            return;
++        }
+ 
+-    LOG(INFO) << __func__ << " claimed global BSSID range for radio " << radio_registry_id
+-              << " with " << assigned_range.size() << " addresses";
++        LOG(INFO) << __func__ << " claimed global BSSID range for radio " << radio_registry_id
++                  << " with " << assigned_range.size() << " addresses";
++    }
+ 
+     // The local map is only an allocation view of this manager's assigned range. Existing BSS and
+     // MLD addresses reported by hostapd may be outside the newly assigned range; retain them as
+@@ -11459,6 +11478,42 @@ void ap_wlan_hal_nl80211::generate_bssid_pool()
+ }
+ 
+ 
++bool ap_wlan_hal_nl80211::generate_6g_mld_bssid(const std::string &mld_iface,
++                                                    sMacAddr &new_bssid)
++{
++    nl80211_client::interface_info interface_info;
++    if (!m_nl80211_client->get_interface_info(mld_iface, interface_info)) {
++        LOG(ERROR) << __func__ << " failed to query MLD MAC for interface " << mld_iface;
++        return generate_new_bssid(new_bssid);
++    }
++
++    const std::string mld_mac = tlvf::mac_to_string(interface_info.addr);
++    auto pool_entry = m_radio_info.bssid_pool.find(mld_mac);
++    const bool is_in_assigned_range = m_bssid_pool_range.count(mld_mac) != 0;
++    const bool may_reuse_mld_mac =
++        pool_entry != m_radio_info.bssid_pool.end() && is_in_assigned_range;
++
++    LOG(INFO) << __func__ << " AP MLD MAC " << mld_mac
++              << " pool_present=" << (pool_entry != m_radio_info.bssid_pool.end() ? "true" : "false")
++              << " pool_used=" << (pool_entry != m_radio_info.bssid_pool.end() && pool_entry->second
++                                        ? "true"
++                                        : "false")
++              << " in_assigned_range=" << (is_in_assigned_range ? "true" : "false");
++
++    if (may_reuse_mld_mac) {
++        // Reuse the AP MLD MAC when it belongs to this radio's assigned pool range. It is
++        // normally marked occupied because link 0 and the AP MLD address are identical.
++        new_bssid = interface_info.addr;
++        LOG(INFO) << __func__ << " reusing AP MLD MAC " << mld_mac
++                  << " as 6 GHz link BSSID for " << mld_iface;
++        return true;
++    }
++
++    LOG(INFO) << __func__ << " AP MLD MAC " << mld_mac
++              << " is not reusable from this radio's assigned BSSID range; allocating from pool";
++    return generate_new_bssid(new_bssid);
++}
++
+ bool ap_wlan_hal_nl80211::generate_new_bssid(sMacAddr &new_bssid)
+ {
+     bool found = false;
+diff --git a/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.h b/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.h
+index 703337f10..4b6280138 100644
+--- a/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.h
++++ b/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.h
+@@ -204,6 +204,7 @@ public:
+                                      uint8_t dedicated_queue = 1) override;
+ 
+     bool generate_new_bssid(sMacAddr &new_bssid);
++    bool generate_6g_mld_bssid(const std::string &mld_iface, sMacAddr &new_bssid);
+     void generate_bssid_pool(void);
+ 
+     virtual bool remove_affiliated_ap(const sMacAddr &bssid) override;
+-- 
+2.34.1
+
