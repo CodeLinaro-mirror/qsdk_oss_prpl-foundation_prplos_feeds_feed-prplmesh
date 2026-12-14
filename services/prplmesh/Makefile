@@ -243,7 +243,7 @@ define Package/prplmesh/install
 	$(INSTALL_DIR) $(1)/etc/amx/tr181-device/extensions
 	$(INSTALL_DIR) $(1)/etc/amx/tr181-syslog/defaults.d
 	$(INSTALL_BIN) ./$(PRPLMESH_FILES_DIR)/etc/init.d/* $(1)/etc/init.d/
-ifeq ($(CONFIG_PACKAGE_prplmesh-process-manager),y)
+ifeq ($(CONFIG_USE_PRPLMESH_WHM),y)
 	echo 'enable() { return 0; }' >>$(1)/etc/init.d/prplmesh
 endif
 	$(INSTALL_BIN) ./$(PRPLMESH_FILES_DIR)/etc/uci-defaults/* $(1)/etc/uci-defaults/
