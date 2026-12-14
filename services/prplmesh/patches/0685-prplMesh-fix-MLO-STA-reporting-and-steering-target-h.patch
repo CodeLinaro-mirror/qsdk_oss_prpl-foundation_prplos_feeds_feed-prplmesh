@@ -1,0 +1,173 @@
+From d2e066e8288017a1f1504af4e10ef2123f3bdbfd Mon Sep 17 00:00:00 2001
+From: Gnanaprakash Elumalai <gelumala@qti.qualcomm.com>
+Date: Tue, 15 Dec 2026 00:55:30 +0530
+Subject: [PATCH] prplMesh: fix MLO STA reporting and steering target handling
+
+Emit TLV 0xe4 for MLO STAs from the agent MLD registry.
+The agent expanded TLV 0xe4 per affiliated link only when the monitor
+sent one. The NL80211 monitor raises STA_Connected without MLO
+identity, so after the monitor's 0xe4 builder became link_stats-driven
+it sent none, and the controller never received per-link traffic
+counters. The steering app then could not tell which link was active
+and fell back to the first link.
+When the monitor reports traffic stats or link metrics for an MLO STA
+in an AP Metrics Response but no TLV 0xe4, seed an entry keyed by the
+STA MLD MAC. The existing output loop expands it into one TLV 0xe4 per
+affiliated link, with counters read per link through
+get_link_sta_info_nl80211(), the query TLV 0x96 already uses. Monitor
+provided 0xe4 entries (pWHM) are unchanged.
+
+Report the MLO re-association JOIN after an MLD-level LEAVE.
+The agent drops a Topology Notification for an MLO STA when one was
+sent for the same STA MLD MAC less than 5 seconds earlier, so that the
+per-link association events of one MLD association produce a single
+JOIN. The timestamp was never cleared when the association ended. A
+client that re-associated to the same AP MLD within 5 seconds of the
+previous JOIN (disassociate on both links, then re-associate with
+swapped link MACs ~4.4 s later) had its new JOIN suppressed although
+the MLD-level LEAVE had been sent, and the controller kept it as
+disconnected while it was associated. Erase the dedup entry when the
+MLD association ends, on both the immediate and the deferred (last
+affiliated link removed) LEAVE paths.
+
+Document the link BSSID input for the MLO Client Steering target.
+For MLO STAs the controller resolves the requested link BSSID to the
+AP MLD MAC for the Steering Request target, while the target operating
+class and channel are taken from the radio owning the requested BSSID.
+A caller passing the AP MLD MAC instead gets the operating
+class/channel of the link sharing that address (a 5G target was sent
+as op_class 81/ch 11, a 2G target as op_class 137/ch 49). Document that
+the requested target must be the intended link BSSID.
+
+Signed-off-by: Gnanaprakash Elumalai <gelumala@qti.qualcomm.com>
+---
+ agent/src/beerocks/slave/son_slave_thread.cpp |  5 ++
+ agent/src/beerocks/slave/son_slave_thread.h   |  4 +-
+ .../tasks/link_metrics_collection_task.cpp    | 49 ++++++++++++++-----
+ .../master/tasks/client_steering_task.cpp     |  4 ++
+ 4 files changed, 49 insertions(+), 13 deletions(-)
+
+diff --git a/agent/src/beerocks/slave/son_slave_thread.cpp b/agent/src/beerocks/slave/son_slave_thread.cpp
+index c345e525f..3addaced9 100644
+--- a/agent/src/beerocks/slave/son_slave_thread.cpp
++++ b/agent/src/beerocks/slave/son_slave_thread.cpp
+@@ -4915,6 +4915,10 @@ bool slave_thread::handle_cmdu_ap_manager_message(const std::string &fronthaul_i
+         // preserved, so erase_client() is skipped exactly as before in that case.
+         if (!is_mld_client || send_leave) {
+             db->erase_client(client_mac);
++            if (is_mld_client) {
++                // The MLD association has ended: a following JOIN is a new association.
++                m_mlo_topo_notif_sent.erase(tlvf::mac_to_string(tlv_disc_client_mac));
++            }
+         } else {
+             // Partial MLO disconnect: remove only the disconnected link's per-radio entry
+             // while preserving the MLD record and the remaining affiliated links.
+@@ -5516,6 +5520,7 @@ bool slave_thread::handle_cmdu_ap_manager_message(const std::string &fronthaul_i
+             LOG(INFO) << "Last affiliated link removed after disconnect - STA MLD: "
+                       << sta_mld_mac << ", AP MLD: " << ap_mld_mac;
+             db->erase_client(sta_mld_mac); // also erases the associated_sta_mlds entry
++            m_mlo_topo_notif_sent.erase(tlvf::mac_to_string(sta_mld_mac));
+             return send_client_leave(fronthaul_iface, params, sta_mld_mac, ap_mld_mac);
+         }
+         default:
+diff --git a/agent/src/beerocks/slave/son_slave_thread.h b/agent/src/beerocks/slave/son_slave_thread.h
+index c6f3ac0fc..94785a40d 100644
+--- a/agent/src/beerocks/slave/son_slave_thread.h
++++ b/agent/src/beerocks/slave/son_slave_thread.h
+@@ -694,8 +694,8 @@ private:
+      * per MLD association (client_mac = STA MLD MAC, bssid = AP MLD MAC).
+      * This map records the last time a Topology Notification was sent for each STA MAC (string
+      * key) so duplicates within a 5-second window are suppressed.
+-     * The entry is NOT explicitly erased on disconnect — the 5-second TTL is sufficient since
+-     * a reconnect within 5 seconds would still be the same association event.
++     * The entry is erased when the MLD association ends (MLD-level LEAVE), so a client that
++     * re-associates within the 5-second window still gets its JOIN reported.
+      */
+     std::unordered_map<std::string, std::chrono::steady_clock::time_point>
+         m_mlo_topo_notif_sent;
+diff --git a/agent/src/beerocks/slave/tasks/link_metrics_collection_task.cpp b/agent/src/beerocks/slave/tasks/link_metrics_collection_task.cpp
+index 2336f7224..e74368054 100644
+--- a/agent/src/beerocks/slave/tasks/link_metrics_collection_task.cpp
++++ b/agent/src/beerocks/slave/tasks/link_metrics_collection_task.cpp
+@@ -1838,6 +1838,37 @@ void LinkMetricsCollectionTask::handle_ap_metrics_response(ieee1905_1::CmduMessa
+             }
+         }
+ 
++        /* The NL80211 monitor raises STA_Connected without MLO identity, so it
++         * never sends TLV 0xe4. Seed one entry per MLO STA this response reports
++         * traffic stats or link metrics for; the output loop expands it into one
++         * TLV 0xe4 per affiliated link, with counters read from that link via
++         * get_link_sta_info_nl80211() (the same query TLV 0x96 uses), so the
++         * seeded counters are never sent. */
++        auto seed_affiliated_sta_metrics = [&](const sMacAddr &sta_mac) {
++            auto mld_it = mac_to_mld.find(sta_mac);
++            if (mld_it == mac_to_mld.end()) {
++                return;
++            }
++            const AgentDB::sAssociatedStaMld *mld_info_ptr = mld_it->second;
++            const bool already_present = std::any_of(
++                affiliated_sta_metrics.begin(), affiliated_sta_metrics.end(),
++                [&](const sAffiliatedStaMetrics &entry) {
++                    auto entry_it = mac_to_mld.find(entry.sta_mac);
++                    return entry_it != mac_to_mld.end() && entry_it->second == mld_info_ptr;
++                });
++            if (already_present) {
++                return;
++            }
++            affiliated_sta_metrics.push_back(
++                {mld_info_ptr->mld_config.sta_mld_mac, 0, 0, 0, 0, 0});
++        };
++        for (const auto &traffic : traffic_stats_response) {
++            seed_affiliated_sta_metrics(traffic.sta_mac);
++        }
++        for (const auto &link_metric : link_metrics_response) {
++            seed_affiliated_sta_metrics(link_metric.sta_mac);
++        }
++
+         // Fill a response vector
+         m_ap_metric_response.push_back({metric, extended_metrics, traffic_stats_response,
+                                         link_metrics_response, qos_ctrl_response,
+@@ -2108,18 +2139,14 @@ void LinkMetricsCollectionTask::handle_ap_metrics_response(ieee1905_1::CmduMessa
+          * the affiliated link MAC in the STA MAC Address field and per-link
+          * traffic stats.
+          *
+-         * The monitor currently sends TLV 0xe4 with the MLD MAC (not the link
+-         * MAC) and zero counters (because nl80211 station entries are keyed by
+-         * link MAC, not MLD MAC).  The collection loop above therefore stores
+-         * multiple entries all with the same MLD MAC in affiliated_sta_metrics.
+-         *
+-         * Fix: in the output loop, look up the MLD STA in associated_sta_mlds
+-         * and emit one TLV 0xe4 per affiliated link MAC.  The counters from the
+-         * monitor entry are used as-is (they will be zero until the monitor is
+-         * fixed to query nl80211 with the link MAC).
++         * affiliated_sta_metrics holds, per MLO STA, either the monitor's TLV
++         * 0xe4 entries (link or MLD MAC) or the entry seeded by the collection
++         * loop when the monitor sent none. Either way, look up the MLD STA in
++         * associated_sta_mlds and emit one TLV 0xe4 per affiliated link MAC,
++         * with counters queried per link; the stored counters are not used.
+          *
+-         * Deduplication: track emitted MLD MACs so we only expand each MLD STA
+-         * once even if the collection loop stored it multiple times.
++         * Deduplication: track emitted affiliated link MACs so each link is
++         * emitted once even if several response entries resolve to its MLD.
+          */
+         for (auto &stat : response.affiliated_sta_metrics) {
+             /* NOTE: no dedup here on stat.sta_mac — for an MLO STA, different
+diff --git a/controller/src/beerocks/master/tasks/client_steering_task.cpp b/controller/src/beerocks/master/tasks/client_steering_task.cpp
+index 30d74c0de..f984f2121 100644
+--- a/controller/src/beerocks/master/tasks/client_steering_task.cpp
++++ b/controller/src/beerocks/master/tasks/client_steering_task.cpp
+@@ -527,6 +527,10 @@ bool client_steering_task::steer_sta()
+     // not a link-specific BSSID (EasyMesh R6 §17.2.14 / IEEE 802.11be §35.3.16).
+     // Resolve the link BSSID to the AP MLD MAC when the STA is an MLO STA.
+     // For legacy (non-MLO) STAs, effective_target_bssid stays as the link BSSID.
++    // m_target_bssid must be the link BSSID of the intended link: the target
++    // operating class/channel above are taken from that link's radio. The AP MLD
++    // MAC coincides with one link's BSSID, so passing it instead would describe
++    // that link's band rather than the intended one.
+     sMacAddr effective_target_bssid = tlvf::mac_from_string(m_target_bssid);
+     {
+         auto sta = m_database.get_station(tlvf::mac_from_string(m_sta_mac));
+-- 
+2.34.1
+
