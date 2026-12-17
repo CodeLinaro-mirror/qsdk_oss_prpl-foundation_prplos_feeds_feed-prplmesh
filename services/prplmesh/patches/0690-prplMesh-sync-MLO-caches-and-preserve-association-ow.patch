@@ -1,0 +1,3862 @@
+From 9ad8d5e2946339fc154c86c79e619d35f4d6f98c Mon Sep 17 00:00:00 2001
+From: Gnanaprakash Elumalai <gelumala@qti.qualcomm.com>
+Date: Tue, 15 Dec 2026 23:23:43 +0530
+Subject: [PATCH] prplMesh: sync MLO caches and preserve association ownership
+
+Problem:
+    Stale affiliate records and delayed reports from the previous AP
+    interrupt serving RSSI updates and recreate station DM objects.
+    Missing disconnect events can leave a departed MLD in agent caches.
+
+Root cause (RCA):
+    Agent caches are not consistently reconciled with current kernel
+    membership. Controller snapshots lack association ownership guards.
+    Libnl errors can be confused with authoritative kernel absence.
+
+Fix:
+    Separate kernel errors from transport failures and bound station
+    queries. Preserve legacy flat statistics and require verified MLO
+    membership before using per-link metrics.
+
+    Share affiliate retirement across metrics and topology reconciliation.
+    Bound reconciliation work, repair radio caches, retry final MLD LEAVE,
+    and supersede queued departures on fresh association.
+
+    Track association ownership and correlate topology revalidation by
+    transport MID, source and generation. Reject stale reports and metrics
+    from the previous AP before changing the current station DM object.
+
+    Publish MLD-added events after parameters and affiliate children are
+    populated, and preserve affiliate DM paths on first station creation.
+
+Change-Id: I3e6a6658f5fcc92ba9ae1fab26636428181ad64d
+Signed-off-by: Gnanaprakash Elumalai <gelumala@qti.qualcomm.com>
+---
+ .../ap_manager/ap_manager.cpp                 |   6 +-
+ agent/src/beerocks/slave/agent_db.cpp         | 518 ++++++++++++++
+ agent/src/beerocks/slave/agent_db.h           |  76 +-
+ agent/src/beerocks/slave/son_slave_thread.cpp | 334 ++++-----
+ agent/src/beerocks/slave/son_slave_thread.h   |   5 +-
+ .../tasks/link_metrics_collection_task.cpp    | 139 +++-
+ .../tasks/link_metrics_collection_task.h      |   9 +
+ .../beerocks/slave/tasks/topology_task.cpp    |  19 +
+ .../src/beerocks/slave/tasks/topology_task.h  |   1 +
+ .../beerocks/btl/include/btl/broker_client.h  |  10 +
+ .../btl/include/btl/broker_client_impl.h      |  21 +-
+ .../btl/source/broker_client_impl.cpp         |  81 ++-
+ .../beerocks/bwl/include/bwl/netlink_socket.h |  12 +
+ .../beerocks/bwl/include/bwl/nl80211_client.h |  13 +
+ .../beerocks/bwl/include/bwl/nl80211_socket.h |   6 +
+ common/beerocks/bwl/shared/netlink_socket.cpp |  69 +-
+ .../bwl/shared/nl80211_client_impl.cpp        | 104 ++-
+ common/beerocks/bwl/shared/nl80211_socket.cpp |  11 +-
+ controller/src/beerocks/master/controller.cpp |  28 +-
+ controller/src/beerocks/master/controller.h   |   3 +-
+ controller/src/beerocks/master/db/db.cpp      | 205 +++++-
+ controller/src/beerocks/master/db/db.h        |   7 +
+ controller/src/beerocks/master/db/station.cpp | 121 ++++
+ controller/src/beerocks/master/db/station.h   |  52 ++
+ .../src/beerocks/master/son_actions.cpp       | 136 ++--
+ controller/src/beerocks/master/son_actions.h  |  10 +-
+ .../beerocks/master/tasks/topology_task.cpp   | 651 ++++++++++++++----
+ .../src/beerocks/master/tasks/topology_task.h |  43 ++
+ .../ieee1905_transport_local_bus.cpp          |   3 +
+ .../transport/ieee1905_transport_messages.h   |   2 +
+ 30 files changed, 2235 insertions(+), 460 deletions(-)
+
+diff --git a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
+index 23a38ff5c..4f9a84f01 100644
+--- a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
++++ b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
+@@ -1981,11 +1981,15 @@ void ApManager::handle_cmdu(ieee1905_1::CmduMessageRx &cmdu_rx)
+         }
+ 
+         auto response = message_com::create_vs_message<
+-            beerocks_message::cACTION_APMANAGER_CLIENT_DISCONNECT_RESPONSE>(cmdu_tx);
++            beerocks_message::cACTION_APMANAGER_CLIENT_DISCONNECT_RESPONSE>(cmdu_tx,
++                                                                              beerocks_header->id());
+         if (response == nullptr) {
+             LOG(ERROR) << "Failed building message!";
+             return;
+         }
++        LOG(INFO) << "CLIENT_DISCONNECT command result: sta=" << sta_mac
++                  << " vap_id=" << int(vap_id) << " accepted=" << bool(res)
++                  << " request_id=" << beerocks_header->id();
+         response->params().error_code = res;
+         response->params().src        = request->src();
+         send_cmdu(cmdu_tx);
+diff --git a/agent/src/beerocks/slave/agent_db.cpp b/agent/src/beerocks/slave/agent_db.cpp
+index 471b92cf9..c8a591c5f 100644
+--- a/agent/src/beerocks/slave/agent_db.cpp
++++ b/agent/src/beerocks/slave/agent_db.cpp
+@@ -8,8 +8,24 @@
+ 
+ #include "agent_db.h"
+ 
++#include "traffic_separation/traffic_separation_utils.h"
++
++#include <bwl/nl80211_client.h>
++
++#include <cstring>
++#include <net/if.h>
++
+ #include <easylogging++.h>
+ 
++namespace {
++
++bool mac_address_less(const sMacAddr &lhs, const sMacAddr &rhs)
++{
++    return std::memcmp(lhs.oct, rhs.oct, sizeof(lhs.oct)) < 0;
++}
++
++} // namespace
++
+ namespace beerocks {
+ 
+ AgentDB::sRadio *AgentDB::radio(const std::string &iface_name)
+@@ -201,6 +217,508 @@ void AgentDB::erase_client(const sMacAddr &client_mac, sMacAddr bssid, bool eras
+     }
+ }
+ 
++// C++14: ODR-used static constexpr members need a namespace-scope definition.
++constexpr std::chrono::seconds AgentDB::MLO_DISCONNECTION_MAX_AGE;
++constexpr size_t AgentDB::MLO_DISCONNECTION_MAX_QUEUE;
++constexpr std::chrono::seconds AgentDB::MLO_BSS_REMOVAL_GRACE;
++constexpr std::chrono::minutes AgentDB::MLO_BSS_REMOVAL_MAX_AGE;
++constexpr std::chrono::seconds AgentDB::MLO_BSS_REMOVAL_RECHECK;
++constexpr size_t AgentDB::MLO_BSS_REMOVAL_MAX_RECORDS;
++
++void AgentDB::retire_mlo_client(const sMacAddr &sta_mld_mac)
++{
++    auto mld = associated_sta_mlds.find(sta_mld_mac);
++    if (mld == associated_sta_mlds.end()) {
++        return;
++    }
++    sMloDisconnection departure;
++    departure.sta_mld_mac     = sta_mld_mac;
++    departure.ap_mld_mac      = mld->second.mld_config.ap_mld_mac;
++    departure.association_time = mld->second.association_time;
++    departure.queued_at        = std::chrono::steady_clock::now();
++    departure.has_event        = mld->second.has_disconnect_event;
++    departure.event            = mld->second.disconnect_event;
++    if (pending_mlo_disconnections.size() >= MLO_DISCONNECTION_MAX_QUEUE) {
++        LOG(WARNING) << "MLO LEAVE queue full, dropping oldest: sta_mld="
++                     << pending_mlo_disconnections.front().sta_mld_mac;
++        pending_mlo_disconnections.erase(pending_mlo_disconnections.begin());
++    }
++    pending_mlo_disconnections.push_back(departure);
++    for (const auto &radio : m_radios) {
++        auto cached = radio.associated_clients.find(sta_mld_mac);
++        if (cached != radio.associated_clients.end() && !cached->second.wds_iface_name.empty()) {
++            retired_mlo_wds_ifaces.push_back(cached->second.wds_iface_name);
++        }
++    }
++    erase_client(sta_mld_mac);
++}
++
++std::string AgentDB::mlo_query_iface(const sRadio &radio, const sMacAddr &bssid) const
++{
++    auto vap = std::find_if(radio.front.bssids.begin(), radio.front.bssids.end(),
++                           [&](const auto &entry) { return entry.mac == bssid; });
++    if (vap == radio.front.bssids.end()) {
++        return {};
++    }
++    if (!vap->iface_name.empty()) {
++        return vap->iface_name;
++    }
++    // An empty name is not evidence of departure. Recover a query name without
++    // writing it back: the VAP snapshot owns iface_name, and replacement detection
++    // in process_mlo_bss_removals() compares it. Prefer the AP MLD netdev with the
++    // explicit link ID, so the query targets this link; an aliased link BSSID would
++    // otherwise resolve to the base netdev and never report NOT_ASSOCIATED.
++    std::string iface;
++    if (vap->apmld_mac != net::network_utils::ZERO_MAC && vap->link_id >= 0 &&
++        net::network_utils::linux_iface_get_name(vap->apmld_mac, iface)) {
++        return iface + "_link" + std::to_string(vap->link_id);
++    }
++    if (net::network_utils::linux_iface_get_name(bssid, iface)) {
++        return iface;
++    }
++    return {};
++}
++
++void AgentDB::record_mlo_bss_removal(const sMacAddr &bssid, const std::string &iface,
++                                    std::chrono::steady_clock::time_point before, bool replaced,
++                                    const sMacAddr &apmld_mac, int8_t link_id)
++{
++    const auto now = std::chrono::steady_clock::now();
++    if (!m_retired_mlo_bsses.count(bssid) &&
++        m_retired_mlo_bsses.size() >= MLO_BSS_REMOVAL_MAX_RECORDS) {
++        auto oldest = std::min_element(
++            m_retired_mlo_bsses.begin(), m_retired_mlo_bsses.end(),
++            [](const auto &a, const auto &b) { return a.second.recorded_at < b.second.recorded_at; });
++        LOG(WARNING) << "MLO BSS removal records full, dropping oldest: bssid=" << oldest->first;
++        m_retired_mlo_bsses.erase(oldest);
++    }
++    m_retired_mlo_bsses.emplace(bssid, RetiredMloBss{iface, before, replaced, apmld_mac, link_id,
++                                                     now, now, false});
++    process_mlo_bss_removals();
++}
++
++bool AgentDB::mlo_bss_referenced(const sMacAddr &bssid,
++                                 std::chrono::steady_clock::time_point before) const
++{
++    for (const auto &entry : associated_sta_mlds) {
++        // A newer JOIN replaces the MLD entry (and its timestamp) but refreshes only
++        // the reporting radio, so a radio record may predate the cutoff even when the
++        // MLD does not. Judge each record by its own timestamp.
++        if (entry.second.association_time <= before) {
++            for (const auto &link : entry.second.affiliated_stas) {
++                if (link.bssid == bssid) {
++                    return true;
++                }
++            }
++        }
++        for (const auto &radio : m_radios) {
++            auto cached = radio.associated_clients.find(entry.first);
++            if (cached != radio.associated_clients.end() &&
++                cached->second.association_time <= before &&
++                (cached->second.bssid == bssid || cached->second.link_mac == bssid)) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
++bool AgentDB::mlo_link_members_absent(const sMacAddr &bssid, const RetiredMloBss &removal,
++                                      bwl::nl80211_client &client) const
++{
++    if (removal.apmld_mac == net::network_utils::ZERO_MAC || removal.link_id < 0) {
++        return false;
++    }
++    std::string base;
++    if (!net::network_utils::linux_iface_get_name(removal.apmld_mac, base)) {
++        return false;
++    }
++    const auto link_iface = base + "_link" + std::to_string(removal.link_id);
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
++    for (const auto &entry : associated_sta_mlds) {
++        if (std::chrono::steady_clock::now() >= deadline) {
++            return false;
++        }
++        // A newer JOIN covers only its own affiliate list; an older radio record of
++        // the same STA is still subject to this removal and must be queried too.
++        bool member = entry.second.association_time <= removal.before &&
++                      std::any_of(entry.second.affiliated_stas.begin(),
++                                  entry.second.affiliated_stas.end(),
++                                  [&](const auto &link) { return link.bssid == bssid; });
++        for (const auto &radio : m_radios) {
++            auto cached = radio.associated_clients.find(entry.first);
++            member |= cached != radio.associated_clients.end() &&
++                      cached->second.association_time <= removal.before &&
++                      (cached->second.bssid == bssid || cached->second.link_mac == bssid);
++        }
++        if (!member) {
++            continue;
++        }
++        bwl::nl80211_client::sta_info info;
++        client.get_sta_info(link_iface, entry.first, info);
++        // ASSOCIATED or UNKNOWN keeps the record: only kernel absence is proof.
++        if (!info.station_absent &&
++            info.link_association_state !=
++                bwl::nl80211_client::eStaLinkAssociationState::NOT_ASSOCIATED) {
++            return false;
++        }
++    }
++    return true;
++}
++
++void AgentDB::process_mlo_bss_removals(bwl::nl80211_client *client)
++{
++    const auto now = std::chrono::steady_clock::now();
++    std::vector<sMacAddr> keys;
++    for (const auto &entry : m_retired_mlo_bsses) {
++        keys.push_back(entry.first);
++    }
++    std::sort(keys.begin(), keys.end(), mac_address_less);
++    const auto next =
++        std::upper_bound(keys.begin(), keys.end(), m_mlo_bss_removal_cursor, mac_address_less);
++    const size_t start = static_cast<size_t>(next - keys.begin());
++    std::unordered_set<sMacAddr> selected;
++    for (size_t i = 0; i < keys.size() && i < 4; ++i) {
++        const auto &key = keys[(start + i) % keys.size()];
++        selected.insert(key);
++        m_mlo_bss_removal_cursor = key;
++    }
++    for (auto it = m_retired_mlo_bsses.begin(); it != m_retired_mlo_bsses.end();) {
++        if (!selected.count(it->first)) {
++            ++it;
++            continue;
++        }
++        if (get_radio_by_mac(it->first, eMacType::BSSID)) {
++            it = m_retired_mlo_bsses.erase(it); // Restored or moved in a newer snapshot.
++            continue;
++        }
++        if (!mlo_bss_referenced(it->first, it->second.before)) {
++            it = m_retired_mlo_bsses.erase(it); // No cached member left to retire.
++            continue;
++        }
++        // A reconfiguration may first clear a VAP, then publish its replacement.
++        // Match the exact interface in a later complete snapshot as well.
++        bool replaced = it->second.replaced;
++        for (const auto &radio : m_radios) {
++            replaced |= std::any_of(radio.front.bssids.begin(), radio.front.bssids.end(),
++                                    [&](const auto &vap) {
++                return !it->second.iface.empty() && vap.iface_name == it->second.iface &&
++                       vap.mac != net::network_utils::ZERO_MAC && vap.mac != it->first;
++            });
++        }
++        const auto base_iface = net::strip_link_suffix(it->second.iface);
++        const bool netdev_gone =
++            !base_iface.empty() && if_nametoindex(base_iface.c_str()) == 0;
++        // The link VAP left the snapshot but its AP MLD netdev survives: after a
++        // grace period, retire only if the kernel shows every old member off the link.
++        // Past MLO_BSS_REMOVAL_MAX_AGE the record is still the only route that can
++        // query the vanished VAP (reconcile has no iface for it), so keep checking it,
++        // at a slower cadence.
++        const bool expired   = now - it->second.recorded_at >= MLO_BSS_REMOVAL_MAX_AGE;
++        const bool checkable = it->second.apmld_mac != net::network_utils::ZERO_MAC &&
++                               it->second.link_id >= 0;
++        const bool check_due =
++            !expired || now - it->second.last_checked >= MLO_BSS_REMOVAL_RECHECK;
++        const bool link_vacated = !replaced && !netdev_gone && client && check_due &&
++                                  now - it->second.recorded_at >= MLO_BSS_REMOVAL_GRACE &&
++                                  mlo_link_members_absent(it->first, it->second, *client);
++        if (client && check_due) {
++            it->second.last_checked = now;
++        }
++        if (replaced || netdev_gone || link_vacated) {
++            if (link_vacated) {
++                LOG(INFO) << "MLO removed link retired after kernel check: bssid=" << it->first
++                          << " link_id=" << int(it->second.link_id);
++            }
++            retire_mlo_bss(it->first, it->second.before);
++            it = m_retired_mlo_bsses.erase(it);
++        } else {
++            // Without an AP MLD and link ID the kernel cannot be asked, but dropping
++            // the record would strand the cached members: reconcile has no iface for
++            // a BSS that left the snapshot. Keep waiting for replacement or teardown.
++            if (expired && !it->second.overdue) {
++                it->second.overdue = true;
++                if (checkable) {
++                    LOG(WARNING) << "MLO BSS removal overdue, rechecking every "
++                                 << MLO_BSS_REMOVAL_RECHECK.count() << "s: bssid=" << it->first
++                                 << " link_id=" << int(it->second.link_id);
++                } else {
++                    LOG(WARNING) << "MLO BSS removal unresolved, awaiting replacement or "
++                                    "teardown: bssid="
++                                 << it->first;
++                }
++            }
++            ++it; // A temporary empty snapshot with a live netdev is not teardown.
++        }
++    }
++}
++
++void AgentDB::retire_mlo_bss(const sMacAddr &bssid,
++                            std::chrono::steady_clock::time_point before)
++{
++    if (bssid == net::network_utils::ZERO_MAC || get_radio_by_mac(bssid, eMacType::BSSID)) {
++        return;
++    }
++    // The caller supplies a lifecycle observation, not a failed station query.
++    std::vector<sMacAddr> clients;
++    for (const auto &entry : associated_sta_mlds) {
++        clients.push_back(entry.first);
++    }
++    for (const auto &sta : clients) {
++        const auto time = associated_sta_mlds.at(sta).association_time;
++        const auto links = associated_sta_mlds.at(sta).affiliated_stas;
++        for (const auto &link : links) {
++            if (time <= before && link.bssid == bssid) {
++                remove_mlo_affiliate(sta, link.affiliated_sta_mac, bssid, time);
++            }
++        }
++        for (auto &radio : m_radios) {
++            auto cached = radio.associated_clients.find(sta);
++            if (cached != radio.associated_clients.end() && cached->second.association_time <= before &&
++                (cached->second.bssid == bssid || cached->second.link_mac == bssid)) {
++                auto current = associated_sta_mlds.find(sta);
++                auto remaining = current == associated_sta_mlds.end()
++                    ? std::vector<sAssociatedStaMld::sAffiliatedSta>{}
++                    : current->second.affiliated_stas;
++                auto survivor = std::find_if(remaining.begin(), remaining.end(), [&](const auto &link) {
++                    return std::any_of(radio.front.bssids.begin(), radio.front.bssids.end(),
++                                       [&](const auto &vap) { return vap.mac == link.bssid; });
++                });
++                if (survivor != remaining.end()) {
++                    cached->second.bssid = survivor->bssid;
++                    cached->second.link_mac = survivor->bssid;
++                } else {
++                    if (!cached->second.wds_iface_name.empty()) {
++                        retired_mlo_wds_ifaces.push_back(cached->second.wds_iface_name);
++                    }
++                    radio.associated_clients.erase(cached);
++                }
++            }
++        }
++        auto current = associated_sta_mlds.find(sta);
++        if (current != associated_sta_mlds.end() && current->second.association_time <= before &&
++            current->second.affiliated_stas.empty() &&
++            std::none_of(m_radios.begin(), m_radios.end(), [&](const auto &radio) {
++                return radio.associated_clients.count(sta) != 0;
++            })) {
++            retire_mlo_client(sta);
++        }
++    }
++}
++
++bool AgentDB::remove_mlo_affiliate(const sMacAddr &sta_mld_mac,
++                                  const sMacAddr &affiliated_sta_mac, const sMacAddr &bssid,
++                                  std::chrono::steady_clock::time_point association_time)
++{
++    auto mld = associated_sta_mlds.find(sta_mld_mac);
++    if (mld == associated_sta_mlds.end() || mld->second.association_time != association_time) {
++        return false;
++    }
++    auto &links = mld->second.affiliated_stas;
++    auto link   = std::find_if(links.begin(), links.end(), [&](const auto &entry) {
++        return entry.bssid == bssid && entry.affiliated_sta_mac == affiliated_sta_mac;
++    });
++    if (link == links.end()) {
++        return false;
++    }
++    links.erase(link);
++
++    for (auto &radio : m_radios) {
++        for (auto it = radio.associated_clients.begin(); it != radio.associated_clients.end();) {
++            if ((it->first != sta_mld_mac && it->first != affiliated_sta_mac) ||
++                (it->second.bssid != bssid && it->second.link_mac != bssid)) {
++                ++it;
++                continue;
++            }
++            auto remaining = std::find_if(links.begin(), links.end(), [&](const auto &entry) {
++                return std::any_of(radio.front.bssids.begin(), radio.front.bssids.end(),
++                                   [&](const auto &vap) { return vap.mac == entry.bssid; });
++            });
++            if (it->first == sta_mld_mac && remaining != links.end()) {
++                // Several links can share a real radio/netdev. Preserve the live record.
++                it->second.bssid    = remaining->bssid;
++                it->second.link_mac = remaining->bssid;
++                ++it;
++            } else {
++                if (!it->second.wds_iface_name.empty()) {
++                    retired_mlo_wds_ifaces.push_back(it->second.wds_iface_name);
++                }
++                it = radio.associated_clients.erase(it);
++            }
++        }
++    }
++    LOG(INFO) << "MLO cache reconciled: sta_mld=" << sta_mld_mac
++              << " affiliated_sta=" << affiliated_sta_mac << " bssid=" << bssid
++              << " remaining_links=" << links.size();
++    // A newer JOIN may have omitted an old affiliate while leaving its radio record.
++    // Removing the last reported link does not establish absence on that old radio.
++    const bool has_cached_radio =
++        std::any_of(m_radios.begin(), m_radios.end(), [&](const sRadio &radio) {
++            return radio.associated_clients.count(sta_mld_mac) != 0;
++        });
++    if (links.empty() && !has_cached_radio) {
++        retire_mlo_client(sta_mld_mac);
++    }
++    return true;
++}
++
++bool AgentDB::reconcile_mlo_client(const sMacAddr &sta_mld_mac, bwl::nl80211_client &client)
++{
++    const auto pending_departures = pending_mlo_disconnections.size();
++    const auto query_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
++    auto query = [&](const std::string &iface, const sMacAddr &mac) {
++        bwl::nl80211_client::sta_info info;
++        if (std::chrono::steady_clock::now() >= query_deadline) {
++            return info; // Unchecked membership remains UNKNOWN for the next round.
++        }
++        client.get_sta_info(iface, mac, info);
++        return info;
++    };
++    auto mld = associated_sta_mlds.find(sta_mld_mac);
++    if (mld == associated_sta_mlds.end()) {
++        return pending_mlo_disconnections.size() != pending_departures;
++    }
++    const auto association_time = mld->second.association_time;
++    const auto links            = mld->second.affiliated_stas;
++    // With zero reported links, query retained radio records instead. Live or
++    // UNKNOWN membership must keep ownership visible until absence is proven;
++    // otherwise a controller snapshot could discard an old-AP cleanup target.
++    bool changed               = false;
++    for (const auto &link : links) {
++        auto radio = get_radio_by_mac(link.bssid, eMacType::BSSID);
++        if (!radio) {
++            continue;
++        }
++        auto vap = std::find_if(radio->front.bssids.begin(), radio->front.bssids.end(),
++                                [&](const auto &entry) { return entry.mac == link.bssid; });
++        const auto iface = mlo_query_iface(*radio, link.bssid);
++        if (vap == radio->front.bssids.end() || iface.empty()) {
++            continue;
++        }
++        const auto membership = query(iface, sta_mld_mac);
++        if (vap->mac != link.bssid || mlo_query_iface(*radio, link.bssid) != iface) {
++            continue;
++        }
++        if (membership.station_absent ||
++            membership.link_association_state ==
++                bwl::nl80211_client::eStaLinkAssociationState::NOT_ASSOCIATED) {
++            changed |= remove_mlo_affiliate(sta_mld_mac, link.affiliated_sta_mac, link.bssid,
++                                            association_time);
++        }
++    }
++    // JOIN replaces affiliated_stas but updates only the reporting radio. Inspect
++    // records omitted from that list as well, otherwise a late old-link disconnect
++    // can no longer find the affiliate and the old radio record survives forever.
++    for (auto &radio : m_radios) {
++        auto current = associated_sta_mlds.find(sta_mld_mac);
++        if (current == associated_sta_mlds.end() ||
++            current->second.association_time != association_time) {
++            return changed;
++        }
++        auto cached = radio.associated_clients.find(sta_mld_mac);
++        if (cached == radio.associated_clients.end()) {
++            continue;
++        }
++        const auto cached_bssid = cached->second.bssid;
++        const auto cached_link  = cached->second.link_mac;
++        const auto cached_time  = cached->second.association_time;
++        const auto &affiliates  = current->second.affiliated_stas;
++        if (std::any_of(affiliates.begin(), affiliates.end(), [&](const auto &link) {
++                return link.bssid == cached_bssid || link.bssid == cached_link;
++            })) {
++            continue;
++        }
++        auto vap = std::find_if(radio.front.bssids.begin(), radio.front.bssids.end(),
++                               [&](const auto &entry) { return entry.mac == cached_bssid; });
++        const auto cached_iface = mlo_query_iface(radio, cached_bssid);
++        if (vap == radio.front.bssids.end() || cached_iface.empty()) {
++            continue;
++        }
++        const auto membership   = query(cached_iface, sta_mld_mac);
++        if (!membership.station_absent &&
++            (links.empty() || membership.link_association_state !=
++                                  bwl::nl80211_client::eStaLinkAssociationState::NOT_ASSOCIATED)) {
++            continue;
++        }
++        current = associated_sta_mlds.find(sta_mld_mac);
++        cached  = radio.associated_clients.find(sta_mld_mac);
++        if (current == associated_sta_mlds.end() ||
++            current->second.association_time != association_time) {
++            return changed;
++        }
++        if (cached == radio.associated_clients.end() || cached->second.bssid != cached_bssid ||
++            cached->second.link_mac != cached_link ||
++            cached->second.association_time != cached_time || vap->mac != cached_bssid ||
++            mlo_query_iface(radio, cached_bssid) != cached_iface) {
++            continue;
++        }
++        const auto &remaining_links = current->second.affiliated_stas;
++        auto remaining =
++            std::find_if(remaining_links.begin(), remaining_links.end(), [&](const auto &link) {
++                return std::any_of(radio.front.bssids.begin(), radio.front.bssids.end(),
++                                   [&](const auto &entry) { return entry.mac == link.bssid; });
++            });
++        if (remaining != remaining_links.end()) {
++            // Keep the live radio record and its WDS state; only repair its link binding.
++            cached->second.bssid    = remaining->bssid;
++            cached->second.link_mac = remaining->bssid;
++        } else {
++            if (!cached->second.wds_iface_name.empty()) {
++                retired_mlo_wds_ifaces.push_back(cached->second.wds_iface_name);
++            }
++            radio.associated_clients.erase(cached);
++        }
++        changed = true;
++        LOG(INFO) << "MLO orphan radio cache reconciled: sta_mld=" << sta_mld_mac
++                  << " bssid=" << cached_bssid << " radio=" << radio.front.iface_name;
++    }
++    auto current = associated_sta_mlds.find(sta_mld_mac);
++    if (current != associated_sta_mlds.end() &&
++        current->second.association_time == association_time &&
++        current->second.affiliated_stas.empty() &&
++        std::none_of(m_radios.begin(), m_radios.end(), [&](const sRadio &radio) {
++            return radio.associated_clients.count(sta_mld_mac) != 0;
++        })) {
++        retire_mlo_client(sta_mld_mac);
++        changed = true;
++    }
++    return changed;
++}
++
++bool AgentDB::reconcile_mlo_clients(bwl::nl80211_client &client, bool force)
++{
++    // The periodic sweep and Topology Query handling share this timestamp. A
++    // Topology Query forces the sweep: its response may be the fresh evidence a
++    // controller revalidation waits for, so it must not be served from a stale cache.
++    const auto now = std::chrono::steady_clock::now();
++    if (!force && now - m_last_mlo_reconciliation < std::chrono::seconds(1)) {
++        return false;
++    }
++    m_last_mlo_reconciliation = now;
++    const auto departures_before = pending_mlo_disconnections.size();
++    process_mlo_bss_removals(&client);
++    std::vector<sMacAddr> clients;
++    for (const auto &entry : associated_sta_mlds) {
++        clients.push_back(entry.first);
++    }
++    bool changed = pending_mlo_disconnections.size() != departures_before;
++    std::sort(clients.begin(), clients.end(), mac_address_less);
++    auto next = std::upper_bound(clients.begin(), clients.end(), m_mlo_reconciliation_cursor,
++                                 mac_address_less);
++    const size_t start = static_cast<size_t>(next - clients.begin());
++    constexpr size_t max_clients_per_round = 4;
++    const auto deadline = now + std::chrono::milliseconds(200);
++    for (size_t i = 0; i < clients.size() && i < max_clients_per_round; ++i) {
++        const auto &sta_mac = clients[(start + i) % clients.size()];
++        changed |= reconcile_mlo_client(sta_mac, client);
++        m_mlo_reconciliation_cursor = sta_mac;
++        if (std::chrono::steady_clock::now() >= deadline) {
++            break;
++        }
++    }
++    return changed;
++}
++
+ bool AgentDB::get_mac_by_ssid(const sMacAddr &ruid, const std::string &ssid, sMacAddr &value)
+ {
+     value      = net::network_utils::ZERO_MAC;
+diff --git a/agent/src/beerocks/slave/agent_db.h b/agent/src/beerocks/slave/agent_db.h
+index db8cdef68..c4664f3d2 100644
+--- a/agent/src/beerocks/slave/agent_db.h
++++ b/agent/src/beerocks/slave/agent_db.h
+@@ -44,6 +44,10 @@
+ 
+ #endif // ENABLE_NBAPI
+ 
++namespace bwl {
++class nl80211_client;
++}
++
+ namespace beerocks {
+ 
+ /**
+@@ -1440,12 +1444,8 @@ public:
+         std::vector<sAffiliatedSta> affiliated_stas;
+         std::chrono::steady_clock::time_point association_time = std::chrono::steady_clock::now();
+ 
+-        //! Set when the client disconnect was received while other links were still listed.
+-        //! The LEAVE is then sent once the last link is removed.
+-        struct {
+-            bool pending = false;
+-            beerocks_message::sClientDisconnectionParams params{};
+-        } pending_disconnect;
++        bool has_disconnect_event = false;
++        beerocks_message::sClientDisconnectionParams disconnect_event{};
+     } sAssociatedStaMld;
+ 
+     std::vector<sAPMLDConfiguration> ap_mld_configurations;
+@@ -1494,6 +1494,70 @@ public:
+      */
+     std::unordered_map<sMacAddr, sAssociatedStaMld> associated_sta_mlds;
+ 
++    /** Remove one confirmed absent affiliate, guarding against a newer local association. */
++    bool remove_mlo_affiliate(const sMacAddr &sta_mld_mac, const sMacAddr &affiliated_sta_mac,
++                              const sMacAddr &bssid,
++                              std::chrono::steady_clock::time_point association_time);
++    bool reconcile_mlo_client(const sMacAddr &sta_mld_mac, bwl::nl80211_client &client);
++    bool reconcile_mlo_clients(bwl::nl80211_client &client, bool force = false);
++
++    // Retire only identities from a completed local VAP replacement/removal.
++    void retire_mlo_bss(const sMacAddr &bssid,
++                        std::chrono::steady_clock::time_point before);
++    void record_mlo_bss_removal(const sMacAddr &bssid, const std::string &iface,
++                                std::chrono::steady_clock::time_point before, bool replaced,
++                                const sMacAddr &apmld_mac, int8_t link_id);
++    // Queued LEAVEs older than this are dropped instead of being sent late.
++    static constexpr std::chrono::seconds MLO_DISCONNECTION_MAX_AGE{30};
++    static constexpr size_t MLO_DISCONNECTION_MAX_QUEUE = 64;
++    struct sMloDisconnection {
++        sMacAddr sta_mld_mac;
++        sMacAddr ap_mld_mac;
++        std::chrono::steady_clock::time_point association_time;
++        std::chrono::steady_clock::time_point queued_at;
++        bool has_event = false;
++        beerocks_message::sClientDisconnectionParams event{};
++    };
++    std::vector<sMloDisconnection> pending_mlo_disconnections;
++    std::vector<std::string> retired_mlo_wds_ifaces;
++
++private:
++    void retire_mlo_client(const sMacAddr &sta_mld_mac);
++    std::string mlo_query_iface(const sRadio &radio, const sMacAddr &bssid) const;
++    std::chrono::steady_clock::time_point m_last_mlo_reconciliation{};
++    sMacAddr m_mlo_reconciliation_cursor{};
++    struct RetiredMloBss {
++        std::string iface;
++        std::chrono::steady_clock::time_point before;
++        bool replaced;
++        sMacAddr apmld_mac;
++        int8_t link_id;
++        std::chrono::steady_clock::time_point recorded_at;
++        std::chrono::steady_clock::time_point last_checked;
++        bool overdue;
++    };
++    std::unordered_map<sMacAddr, RetiredMloBss> m_retired_mlo_bsses;
++    sMacAddr m_mlo_bss_removal_cursor{};
++    // A removed link VAP whose AP MLD netdev survives is retired only after this
++    // grace period and a kernel query proving the old members left that link.
++    static constexpr std::chrono::seconds MLO_BSS_REMOVAL_GRACE{10};
++    // After this age a record is still kept while a cached member references it,
++    // because it is the only retirement route for a BSS that left the snapshot.
++    // A kernel-checkable link is re-queried at the slower MLO_BSS_REMOVAL_RECHECK
++    // cadence; other records wait for replacement or netdev teardown, bounded by
++    // MLO_BSS_REMOVAL_MAX_RECORDS.
++    static constexpr std::chrono::minutes MLO_BSS_REMOVAL_MAX_AGE{5};
++    static constexpr std::chrono::seconds MLO_BSS_REMOVAL_RECHECK{30};
++    // Bound on outstanding removal records, so the map cannot grow forever.
++    static constexpr size_t MLO_BSS_REMOVAL_MAX_RECORDS = 64;
++    void process_mlo_bss_removals(bwl::nl80211_client *client = nullptr);
++    bool mlo_bss_referenced(const sMacAddr &bssid,
++                            std::chrono::steady_clock::time_point before) const;
++    bool mlo_link_members_absent(const sMacAddr &bssid, const RetiredMloBss &removal,
++                                 bwl::nl80211_client &client) const;
++
++public:
++
+     std::string em_handle_third_party;
+     bool em_ap_controller_found = false;
+ 
+diff --git a/agent/src/beerocks/slave/son_slave_thread.cpp b/agent/src/beerocks/slave/son_slave_thread.cpp
+index 3addaced9..463b157e2 100644
+--- a/agent/src/beerocks/slave/son_slave_thread.cpp
++++ b/agent/src/beerocks/slave/son_slave_thread.cpp
+@@ -6,6 +6,7 @@
+  * See LICENSE file for more details.
+  */
+ #include "son_slave_thread.h"
++#include <bwl/nl80211_client_factory.h>
+ 
+ #include "agent_db.h"
+ #include "dpp_bootstrap_utils.h"
+@@ -497,6 +498,7 @@ bool slave_thread::thread_init()
+         [&, tasks_timer_period](int fd, beerocks::EventLoop &loop) {
+             // Allow tasks to execute up to 80% of the timer period
+             m_task_pool.run_tasks(int(double(tasks_timer_period.count()) * 0.8));
++            process_mlo_cache_events();
+             return true;
+         });
+ 
+@@ -3474,6 +3476,15 @@ bool slave_thread::process_client_association(
+     auto &bssid      = notification_in->bssid();
+     auto &link_mac   = notification_in->link_mac();
+ 
++    // A queued retirement belongs to the previous association. Permit the new
++    // JOIN even when the old LEAVE could not be delivered before this event.
++    if (std::any_of(db->pending_mlo_disconnections.begin(),
++                    db->pending_mlo_disconnections.end(), [&](const auto &departure) {
++                        return departure.sta_mld_mac == client_mac;
++                    })) {
++        m_mlo_topo_notif_sent.erase(tlvf::mac_to_string(client_mac));
++    }
++
+     // Handle MLO client
+     if (notification_in->is_mlo()) {
+         const auto num_affiliated = notification_in->num_affiliated_sta();
+@@ -4052,7 +4063,8 @@ bool slave_thread::affiliated_link_add(AgentDB::sAssociatedStaMld &mld_info,
+                                        const sMacAddr &affiliated_sta_mac, const sMacAddr &bssid)
+ {
+     // A link is (re)added: the client is attached again, drop any deferred LEAVE.
+-    mld_info.pending_disconnect.pending = false;
++    mld_info.has_disconnect_event = false;
++    mld_info.disconnect_event = {};
+ 
+     for (const auto &link : mld_info.affiliated_stas) {
+         if (link.affiliated_sta_mac == affiliated_sta_mac && link.bssid == bssid) {
+@@ -4070,32 +4082,27 @@ bool slave_thread::affiliated_link_add(AgentDB::sAssociatedStaMld &mld_info,
+     return true;
+ }
+ 
+-bool slave_thread::affiliated_link_remove(AgentDB::sAssociatedStaMld &mld_info,
++bool slave_thread::affiliated_link_remove(AgentDB::sAssociatedStaMld &,
+                                           const sMacAddr &sta_mld_mac,
+                                           const sMacAddr &affiliated_sta_mac, const sMacAddr &bssid)
+ {
+-    const auto before = mld_info.affiliated_stas.size();
+-    auto it = std::remove_if(mld_info.affiliated_stas.begin(), mld_info.affiliated_stas.end(),
+-                             [&](const AgentDB::sAssociatedStaMld::sAffiliatedSta &link) {
+-                                 return link.affiliated_sta_mac == affiliated_sta_mac &&
+-                                        link.bssid == bssid;
+-                             });
+-    if (it == mld_info.affiliated_stas.end()) {
+-        LOG(WARNING) << "Affiliated link not found for removal - STA MLD: " << sta_mld_mac
+-                     << ", Affiliated MAC: " << affiliated_sta_mac << ", BSSID: " << bssid;
+-        return true;
++    LOG(DEBUG) << "MLO affiliate removal membership check: sta_mld=" << sta_mld_mac
++               << " affiliated_sta=" << affiliated_sta_mac << " bssid=" << bssid;
++    auto db = AgentDB::get();
++    // The REMOVE may have been queued before a newer association. Reconcile
++    // current membership instead of deleting the current affiliate on receipt.
++    auto client = bwl::nl80211_client_factory::create_instance();
++    if (client) {
++        db->reconcile_mlo_client(sta_mld_mac, *client);
+     }
+-    mld_info.affiliated_stas.erase(it, mld_info.affiliated_stas.end());
+-    LOG(INFO) << "Affiliated link removed - STA MLD: " << sta_mld_mac
+-              << ", Affiliated MAC: " << affiliated_sta_mac << ", BSSID: " << bssid
+-              << ", Remaining links: " << mld_info.affiliated_stas.size();
+-    LOG(DEBUG) << "Removed " << (before - mld_info.affiliated_stas.size()) << " link(s)";
++    process_mlo_cache_events();
+     return true;
+ }
+ 
+ bool slave_thread::send_client_leave(const std::string &fronthaul_iface,
+                                      const beerocks_message::sClientDisconnectionParams &params,
+-                                     const sMacAddr &client_mac, const sMacAddr &bssid)
++                                     const sMacAddr &client_mac, const sMacAddr &bssid,
++                                     bool has_event)
+ {
+     auto db = AgentDB::get();
+ 
+@@ -4123,7 +4130,7 @@ bool slave_thread::send_client_leave(const std::string &fronthaul_iface,
+     client_association_event_tlv->association_event() =
+         wfa_map::tlvClientAssociationEvent::CLIENT_HAS_LEFT_THE_BSS;
+ 
+-    if (!db->controller_info.prplmesh_controller) {
++    if (!has_event || !db->controller_info.prplmesh_controller) {
+         LOG(DEBUG) << "non-prplMesh, not adding ClientAssociationEvent VS TLV";
+     } else {
+         // Add vendor specific tlv
+@@ -4143,9 +4150,7 @@ bool slave_thread::send_client_leave(const std::string &fronthaul_iface,
+         vs_tlv->disconnect_type()   = params.type;
+     }
+ 
+-    send_cmdu_to_controller(fronthaul_iface, cmdu_tx);
+-
+-    return true;
++    return send_cmdu_to_controller(fronthaul_iface, cmdu_tx);
+ }
+ 
+ bool slave_thread::handle_cmdu_ap_manager_message(const std::string &fronthaul_iface, int fd,
+@@ -4807,139 +4812,64 @@ bool slave_thread::handle_cmdu_ap_manager_message(const std::string &fronthaul_i
+         sMacAddr tlv_disc_client_mac = notification_in->params().mac;
+         sMacAddr tlv_disc_bssid      = notification_in->params().bssid;
+         bool send_leave    = true;
+-        bool is_mld_client = false;
+-
+-        // A partial MLD disconnect defers the LEAVE until the remaining links are removed.
+-        const auto defer_leave = [&](AgentDB::sAssociatedStaMld &mld_entry) {
+-            mld_entry.pending_disconnect.pending = true;
+-            mld_entry.pending_disconnect.params  = notification_in->params();
+-        };
+ 
+-        // Case A: notification MAC is the MLD MAC itself
+-        //         (driver sends MLD MAC in AP-STA-DISCONNECTED events).
+-        {
+-            auto mld_it = db->associated_sta_mlds.find(notification_in->params().mac);
+-            if (mld_it != db->associated_sta_mlds.end()) {
+-                is_mld_client = true;
+-                auto &mld_entry       = mld_it->second;
+-                auto &affiliated_stas = mld_entry.affiliated_stas;
+-
+-                // Remove the disconnecting link from affiliated_stas using the link BSSID.
+-                affiliated_stas.erase(
+-                    std::remove_if(affiliated_stas.begin(), affiliated_stas.end(),
+-                                   [&](const auto &a) {
+-                                       return a.bssid == notification_in->params().bssid;
+-                                   }),
+-                    affiliated_stas.end());
+-
+-                if (affiliated_stas.empty()) {
+-                    // All links gone — send MLD-level LEAVE and erase the entry.
+-                    tlv_disc_client_mac = mld_it->first;
+-                    tlv_disc_bssid      = mld_entry.mld_config.ap_mld_mac;
+-                    LOG(DEBUG) << "MLO LEAVE (MLD MAC): all links disconnected,"
+-                               << " STA MLD MAC=" << tlv_disc_client_mac
+-                               << " AP MLD MAC=" << tlv_disc_bssid
+-                               << " (disconnecting BSSID=" << notification_in->params().bssid << ")";
+-                    db->associated_sta_mlds.erase(mld_it);
+-                } else {
+-                    // Some links still up — skip LEAVE, do NOT erase the MLD entry.
+-                    defer_leave(mld_entry);
+-                    send_leave = false;
+-                    LOG(DEBUG) << "MLO LEAVE (MLD MAC): " << affiliated_stas.size()
+-                               << " links still connected — skipping TOPOLOGY_NOTIFICATION"
+-                               << " for MLD MAC=" << notification_in->params().mac;
+-                }
+-                // Do NOT call erase_client(mld_mac) — that removes the entire MLD entry.
+-            }
++        auto mld_it = db->associated_sta_mlds.find(client_mac);
++        if (mld_it == db->associated_sta_mlds.end()) {
++            mld_it = std::find_if(db->associated_sta_mlds.begin(), db->associated_sta_mlds.end(),
++                                  [&](const auto &entry) {
++                return std::any_of(entry.second.affiliated_stas.begin(),
++                                    entry.second.affiliated_stas.end(), [&](const auto &link) {
++                    return link.affiliated_sta_mac == client_mac && link.bssid == bssid;
++                });
++            });
+         }
+-
+-        // Case B: notification MAC is a link MAC (search affiliated_stas).
+-        if (!is_mld_client) {
+-            for (auto &sta_mld_entry : db->associated_sta_mlds) {
+-                bool found = false;
+-                for (const auto &aff : sta_mld_entry.second.affiliated_stas) {
+-                    if (aff.affiliated_sta_mac == notification_in->params().mac) {
+-                        found = true;
+-                        break;
+-                    }
++        if (mld_it != db->associated_sta_mlds.end()) {
++            const auto sta_mld_mac = mld_it->first;
++            const auto ap_mld_mac = mld_it->second.mld_config.ap_mld_mac;
++            const auto association_time = mld_it->second.association_time;
++            mld_it->second.has_disconnect_event = true;
++            mld_it->second.disconnect_event = notification_in->params();
++            // A driver may remove the whole MLD but deliver only one link event.
++            // Reconcile the remaining links from driver membership, sharing the metrics path.
++            auto client = bwl::nl80211_client_factory::create_instance();
++            if (client) {
++                db->reconcile_mlo_client(sta_mld_mac, *client);
++            }
++            send_leave = db->associated_sta_mlds.find(sta_mld_mac) == db->associated_sta_mlds.end();
++            if (send_leave) {
++                tlv_disc_client_mac = sta_mld_mac;
++                tlv_disc_bssid      = ap_mld_mac;
++                LOG(DEBUG) << "MLO LEAVE: all links confirmed absent, STA MLD=" << sta_mld_mac
++                           << " AP MLD=" << ap_mld_mac;
++            }
++            // Both immediate and later reconciliations deliver one final MLD LEAVE.
++            for (auto &departure : db->pending_mlo_disconnections) {
++                if (departure.sta_mld_mac == sta_mld_mac &&
++                    departure.association_time == association_time) {
++                    departure.has_event = true;
++                    departure.event = notification_in->params();
+                 }
+-                if (!found) continue;
+-
+-                is_mld_client = true;
+-                auto &mld_entry       = sta_mld_entry.second;
+-                auto &affiliated_stas = mld_entry.affiliated_stas;
+-
+-                affiliated_stas.erase(
+-                    std::remove_if(affiliated_stas.begin(), affiliated_stas.end(),
+-                                   [&](const auto &a) {
+-                                       return a.affiliated_sta_mac == notification_in->params().mac;
+-                                   }),
+-                    affiliated_stas.end());
+-
+-                if (affiliated_stas.empty()) {
+-                    tlv_disc_client_mac = sta_mld_entry.first;
+-                    tlv_disc_bssid      = mld_entry.mld_config.ap_mld_mac;
+-                    LOG(DEBUG) << "MLO LEAVE (link MAC): all links disconnected,"
+-                               << " STA MLD MAC=" << tlv_disc_client_mac
+-                               << " AP MLD MAC=" << tlv_disc_bssid;
+-                    db->associated_sta_mlds.erase(sta_mld_entry.first);
+-                } else {
+-                    defer_leave(mld_entry);
+-                    send_leave = false;
+-                    LOG(DEBUG) << "MLO LEAVE (link MAC): " << affiliated_stas.size()
+-                               << " links still connected — skipping TOPOLOGY_NOTIFICATION";
++            }
++            process_mlo_cache_events();
++            send_leave = false;
++        } else {
++            auto radio = db->get_radio_by_mac(bssid, AgentDB::eMacType::BSSID);
++            if (radio) {
++                auto cached = radio->associated_clients.find(client_mac);
++                if (cached != radio->associated_clients.end() && cached->second.bssid == bssid &&
++                    !cached->second.wds_iface_name.empty()) {
++                    const auto wds_iface = cached->second.wds_iface_name;
++                    task_pool_try_send_event(eTaskType::TRAFFIC_SEPARATION,
++                                             TrafficSeparationTask::eEvent::TS_CLEAR_WDS_IFACE,
++                                             wds_iface.c_str());
++                    task_pool_try_send_event(eTaskType::SERVICE_PRIORITIZATION,
++                                             ServicePrioritizationTask::eEvent::QOS_CLEAR_WDS_IFACE,
++                                             wds_iface.c_str());
+                 }
+-                break;
+             }
+-        }
+-        // For non-MLD clients: call erase_client to remove from radio->associated_clients.
+-        //
+-        // For MLD clients: erase_client() must still be called once ALL affiliated links
+-        // have disconnected (send_leave == true), to remove the stale
+-        // radio->associated_clients[mld_mac] entry created on connect (see
+-        // process_client_association()).  Calling erase_client() here is safe even though
+-        // the associated_sta_mlds entry was already explicitly erased above (Case A/B) —
+-        // that second erase is simply a no-op.
+-        //
+-        // BUG FIXED: previously this call was skipped unconditionally for ANY MLD client
+-        // (is_mld_client == true), so radio->associated_clients[mld_mac] was NEVER cleared
+-        // on disconnect.  The agent's own TOPOLOGY_RESPONSE tlvAssociatedClients (built from
+-        // radio->associated_clients — see add_associated_clients_tlv()) then kept reporting
+-        // this stale, long-disconnected bSTA to the Controller indefinitely (elapsed_sec kept
+-        // climbing in logs).  When the bSTA later associated with a *different* agent, the
+-        // Controller received this stale report from the OLD agent and incorrectly
+-        // overwrote the bSTA's correct BSS/agent association and ServingBSSID in the
+-        // backhaul Data Model, and fired a wrong StationConnected NBAPI event.
+-        //
+-        // While still connected on other links (send_leave == false), the entry must be
+-        // preserved, so erase_client() is skipped exactly as before in that case.
+-        if (!is_mld_client || send_leave) {
+             db->erase_client(client_mac);
+-            if (is_mld_client) {
+-                // The MLD association has ended: a following JOIN is a new association.
+-                m_mlo_topo_notif_sent.erase(tlvf::mac_to_string(tlv_disc_client_mac));
+-            }
+-        } else {
+-            // Partial MLO disconnect: remove only the disconnected link's per-radio entry
+-            // while preserving the MLD record and the remaining affiliated links.
+-            db->erase_client(client_mac, notification_in->params().bssid,
+-                             /*erase_mlo_entry=*/false);
+         }
+ 
+-        auto radio = db->get_radio_by_mac(bssid, AgentDB::eMacType::BSSID);
+-        if (radio) {
+-            auto client_it = radio->associated_clients.find(client_mac);
+-            if (client_it != radio->associated_clients.end() && client_it->second.bssid == bssid &&
+-                !client_it->second.wds_iface_name.empty()) {
+-                const auto &wds_iface_name = client_it->second.wds_iface_name;
+-                task_pool_try_send_event(eTaskType::TRAFFIC_SEPARATION,
+-                                         TrafficSeparationTask::eEvent::TS_CLEAR_WDS_IFACE,
+-                                         wds_iface_name.c_str());
+-                task_pool_try_send_event(eTaskType::SERVICE_PRIORITIZATION,
+-                                         ServicePrioritizationTask::eEvent::QOS_CLEAR_WDS_IFACE,
+-                                         wds_iface_name.c_str());
+-            }
+-        }
+         erase_pending_wds_notification(client_mac, bssid);
+ 
+         // notify master
+@@ -5430,6 +5360,15 @@ bool slave_thread::handle_cmdu_ap_manager_message(const std::string &fronthaul_i
+                 }
+             }
+         }
++        if (notification_in->is_mlo()) {
++            auto ap_mld = std::find_if(db->ap_mld_configurations.begin(),
++                                      db->ap_mld_configurations.end(), [&](const auto &entry) {
++                                          return entry.mld_config.mld_mac == tlv_bssid;
++                                      });
++            if (ap_mld == db->ap_mld_configurations.end()) {
++                LOG(WARNING) << "MLO JOIN precedes AP MLD configuration: ap_mld=" << tlv_bssid;
++            }
++        }
+         client_association_event_tlv->client_mac() = notification_in->mac();
+         client_association_event_tlv->bssid()      = tlv_bssid;
+         client_association_event_tlv->association_event() =
+@@ -5508,21 +5447,8 @@ bool slave_thread::handle_cmdu_ap_manager_message(const std::string &fronthaul_i
+         switch (action) {
+         case bwl::AFFILIATED_LINK_ACTION_ADD:
+             return affiliated_link_add(mld_info, sta_mld_mac, affiliated_sta_mac, bssid);
+-        case bwl::AFFILIATED_LINK_ACTION_REMOVE: {
+-            affiliated_link_remove(mld_info, sta_mld_mac, affiliated_sta_mac, bssid);
+-            if (!mld_info.pending_disconnect.pending || !mld_info.affiliated_stas.empty()) {
+-                return true;
+-            }
+-            // The client disconnect was already received and this was its last link:
+-            // finish the departure that was deferred.
+-            const auto ap_mld_mac = mld_info.mld_config.ap_mld_mac;
+-            const auto params     = mld_info.pending_disconnect.params;
+-            LOG(INFO) << "Last affiliated link removed after disconnect - STA MLD: "
+-                      << sta_mld_mac << ", AP MLD: " << ap_mld_mac;
+-            db->erase_client(sta_mld_mac); // also erases the associated_sta_mlds entry
+-            m_mlo_topo_notif_sent.erase(tlvf::mac_to_string(sta_mld_mac));
+-            return send_client_leave(fronthaul_iface, params, sta_mld_mac, ap_mld_mac);
+-        }
++        case bwl::AFFILIATED_LINK_ACTION_REMOVE:
++            return affiliated_link_remove(mld_info, sta_mld_mac, affiliated_sta_mac, bssid);
+         default:
+             LOG(WARNING) << "Unknown affiliated link action: " << int(action);
+             return true;
+@@ -5582,7 +5508,8 @@ bool slave_thread::handle_cmdu_ap_manager_message(const std::string &fronthaul_i
+         }
+ 
+         auto notification_out = message_com::create_vs_message<
+-            beerocks_message::cACTION_CONTROL_CLIENT_DISCONNECT_RESPONSE>(cmdu_tx);
++            beerocks_message::cACTION_CONTROL_CLIENT_DISCONNECT_RESPONSE>(cmdu_tx,
++                                                                            beerocks_header->id());
+         if (notification_out == nullptr) {
+             LOG(ERROR) << "Failed building message!";
+             return false;
+@@ -8962,6 +8889,65 @@ void slave_thread::save_cac_capabilities_params_to_db(const std::string &frontha
+     }
+ }
+ 
++void slave_thread::process_mlo_cache_events()
++{
++    auto db = AgentDB::get();
++    std::unordered_set<std::string> retired_ifaces(db->retired_mlo_wds_ifaces.begin(),
++                                                  db->retired_mlo_wds_ifaces.end());
++    db->retired_mlo_wds_ifaces.clear();
++    for (const auto &iface : retired_ifaces) {
++        bool in_use = false;
++        for (const auto &radio : db->get_radios_list()) {
++            for (const auto &entry : radio->associated_clients) {
++                in_use |= entry.second.wds_iface_name == iface;
++            }
++        }
++        if (!in_use) {
++            task_pool_try_send_event(eTaskType::TRAFFIC_SEPARATION,
++                                     TrafficSeparationTask::eEvent::TS_CLEAR_WDS_IFACE,
++                                     iface.c_str());
++            task_pool_try_send_event(eTaskType::SERVICE_PRIORITIZATION,
++                                     ServicePrioritizationTask::eEvent::QOS_CLEAR_WDS_IFACE,
++                                     iface.c_str());
++        }
++    }
++    for (auto it = db->pending_mlo_disconnections.begin();
++         it != db->pending_mlo_disconnections.end();) {
++        const auto &departure = *it;
++        // A newer JOIN supersedes a queued local departure. Do not disconnect it.
++        if (db->associated_sta_mlds.count(departure.sta_mld_mac)) {
++            it = db->pending_mlo_disconnections.erase(it);
++            continue;
++        }
++        // Do not replay an old departure after a long controller outage. After
++        // reconnecting, the controller re-learns the topology and its revalidation
++        // removes the station (with a disassociation event) from a fresh reply.
++        if (std::chrono::steady_clock::now() - departure.queued_at >
++            AgentDB::MLO_DISCONNECTION_MAX_AGE) {
++            LOG(WARNING) << "MLO LEAVE expired: sta_mld=" << departure.sta_mld_mac
++                         << " ap_mld=" << departure.ap_mld_mac;
++            it = db->pending_mlo_disconnections.erase(it);
++            continue;
++        }
++        if (!m_broker_client || db->bridge.mac == network_utils::ZERO_MAC ||
++            (!link_to_controller() && !db->statuses.controller_discovery_completed &&
++             db->controller_info.bridge_mac != db->bridge.mac)) {
++            break;
++        }
++        const auto params = departure.has_event
++                                ? departure.event
++                                : beerocks_message::sClientDisconnectionParams{};
++        if (!send_client_leave({}, params, departure.sta_mld_mac, departure.ap_mld_mac,
++                                departure.has_event)) {
++            break;
++        }
++        m_mlo_topo_notif_sent.erase(tlvf::mac_to_string(departure.sta_mld_mac));
++        LOG(INFO) << "MLO cache retirement LEAVE: sta_mld=" << departure.sta_mld_mac
++                  << " ap_mld=" << departure.ap_mld_mac;
++        it = db->pending_mlo_disconnections.erase(it);
++    }
++}
++
+ bool slave_thread::update_vaps_info(const std::string &iface,
+                                     const beerocks_message::sVapInfo *vaps)
+ {
+@@ -8970,6 +8956,15 @@ bool slave_thread::update_vaps_info(const std::string &iface,
+     if (!radio) {
+         return false;
+     }
++    struct RetiredBss {
++        sMacAddr bssid;
++        std::string iface;
++        bool replaced;
++        sMacAddr apmld_mac;
++        int8_t link_id;
++    };
++    std::vector<RetiredBss> retired_bsses;
++    const auto snapshot_time = std::chrono::steady_clock::now();
+     for (uint8_t vap_idx = 0; vap_idx < eBeeRocksIfaceIds::IFACE_TOTAL_VAPS; vap_idx++) {
+         auto &bss = radio->front.bssids[vap_idx];
+ 
+@@ -9001,6 +8996,10 @@ bool slave_thread::update_vaps_info(const std::string &iface,
+         const bool disallow_profile2_was = bss.backhaul_bss_disallow_profile2_agent_association;
+         const auto previous_bssid        = bss.mac;
+         const std::string previous_iface_name = bss.iface_name;
++        if (previous_bssid != network_utils::ZERO_MAC && previous_bssid != vaps[vap_idx].mac) {
++            retired_bsses.push_back(
++                {previous_bssid, previous_iface_name, has_bssid, bss.apmld_mac, bss.link_id});
++        }
+ #ifdef USE_PRPLMESH_NLHAL
+         const std::string base_interface = net::strip_link_suffix(iface_name);
+         const bool kernel_iface_up =
+@@ -9146,6 +9145,15 @@ bool slave_thread::update_vaps_info(const std::string &iface,
+             }
+         }
+     }
++    // Wait until the complete snapshot is installed: a BSS may move VAP slots.
++    // An empty startup snapshot alone is not a lifecycle proof. Require either
++    // replacement by a known BSSID or removal of its previously known real netdev.
++    for (const auto &retired : retired_bsses) {
++        db->record_mlo_bss_removal(retired.bssid, retired.iface, snapshot_time, retired.replaced,
++                                   retired.apmld_mac, retired.link_id);
++    }
++    process_mlo_cache_events();
++
+     return true;
+ }
+ 
+diff --git a/agent/src/beerocks/slave/son_slave_thread.h b/agent/src/beerocks/slave/son_slave_thread.h
+index 94785a40d..9486aa9cd 100644
+--- a/agent/src/beerocks/slave/son_slave_thread.h
++++ b/agent/src/beerocks/slave/son_slave_thread.h
+@@ -132,6 +132,8 @@ public:
+      * @param vaps the array of VAPs to use for the update.
+      * @return true on success, false on failure.
+      */
++    void process_mlo_cache_events();
++
+     bool update_vaps_info(const std::string &iface, const beerocks_message::sVapInfo vaps[]);
+ 
+     /**
+@@ -786,7 +788,8 @@ private:
+     */
+     bool send_client_leave(const std::string &fronthaul_iface,
+                            const beerocks_message::sClientDisconnectionParams &params,
+-                           const sMacAddr &client_mac, const sMacAddr &bssid);
++                           const sMacAddr &client_mac, const sMacAddr &bssid,
++                           bool has_event = true);
+ 
+     /**
+     * @brief Add an affiliated STA link to an associated MLO client entry.
+diff --git a/agent/src/beerocks/slave/tasks/link_metrics_collection_task.cpp b/agent/src/beerocks/slave/tasks/link_metrics_collection_task.cpp
+index e74368054..85e66a404 100644
+--- a/agent/src/beerocks/slave/tasks/link_metrics_collection_task.cpp
++++ b/agent/src/beerocks/slave/tasks/link_metrics_collection_task.cpp
+@@ -68,6 +68,8 @@
+ namespace {
+ 
+ struct sPerLinkStaInfo {
++    bwl::nl80211_client::eStaLinkAssociationState association_state =
++        bwl::nl80211_client::eStaLinkAssociationState::UNKNOWN;
+     int8_t   signal_dbm       = 0;      ///< per-link instantaneous signal (dBm)
+     bool     signal_valid     = false;  ///< true if signal_dbm < 0 dBm (link is active)
+     int8_t   signal_avg_dbm   = 0;      ///< per-link averaged signal (dBm)
+@@ -97,7 +99,18 @@ static bool get_link_sta_info_nl80211(const std::string &link_iface,
+ 
+     auto client = bwl::nl80211_client_factory::create_instance();
+     bwl::nl80211_client::sta_info sta_info;
+-    if (!client || !client->get_sta_info(link_iface, link_sta_mac, sta_info)) {
++    if (!client) {
++        return false;
++    }
++    const bool got_info = client->get_sta_info(link_iface, link_sta_mac, sta_info);
++    info.association_state = sta_info.link_association_state;
++    if (got_info && !sta_info.mlo_link_membership_verified) {
++        // This helper is used for known MLD clients. Do not borrow flat primary-link
++        // statistics when the driver did not supply per-link membership.
++        info.association_state = bwl::nl80211_client::eStaLinkAssociationState::UNKNOWN;
++        return false;
++    }
++    if (!got_info) {
+         return false;
+     }
+ 
+@@ -1197,6 +1210,7 @@ bool LinkMetricsCollectionTask::send_ap_metric_query_message(
+      * TLV. */
+     m_collected_link_sta_macs.clear();
+     m_collected_traffic_sta_macs.clear();
++    m_mlo_link_association_updates.clear();
+ 
+     for (const auto radio : db->get_radios_list()) {
+         if (!radio) {
+@@ -1376,6 +1390,38 @@ void LinkMetricsCollectionTask::handle_ap_metrics_response(ieee1905_1::CmduMessa
+     auto &collected_link_sta_macs    = m_collected_link_sta_macs;
+     auto &collected_traffic_sta_macs = m_collected_traffic_sta_macs;
+ 
++    auto record_mlo_link_association = [&](const sMacAddr &sta_mld_mac,
++                                           const AgentDB::sAssociatedStaMld::sAffiliatedSta &link,
++                                           bwl::nl80211_client::eStaLinkAssociationState state) {
++        if (state == bwl::nl80211_client::eStaLinkAssociationState::UNKNOWN) {
++            return;
++        }
++
++        auto mld = db->associated_sta_mlds.find(sta_mld_mac);
++        if (mld == db->associated_sta_mlds.end()) {
++            return;
++        }
++        const auto association_time = mld->second.association_time;
++        auto update = std::find_if(
++            m_mlo_link_association_updates.begin(), m_mlo_link_association_updates.end(),
++            [&](const sMloLinkAssociationUpdate &entry) {
++                return entry.sta_mld_mac == sta_mld_mac &&
++                       entry.affiliated_sta_mac == link.affiliated_sta_mac &&
++                       entry.bssid == link.bssid &&
++                       entry.association_time == association_time;
++            });
++        const bool associated =
++            state == bwl::nl80211_client::eStaLinkAssociationState::ASSOCIATED;
++        if (update == m_mlo_link_association_updates.end()) {
++            m_mlo_link_association_updates.push_back(
++                {sta_mld_mac, link.affiliated_sta_mac, link.bssid, associated, association_time});
++        } else {
++            // A later authoritative sample in this response round supersedes an
++            // earlier one. Unknown samples never erase a confirmed observation.
++            update->associated = associated;
++        }
++    };
++
+     /* Build a response-local index for both STA MLD MACs and affiliated-link
+      * MACs. Several metric TLVs may refer to either form, so avoid repeatedly
+      * scanning the complete MLD registry and every affiliated-link list for
+@@ -1661,6 +1707,17 @@ void LinkMetricsCollectionTask::handle_ap_metrics_response(ieee1905_1::CmduMessa
+                      * passing the link MAC here matches no dump entry at all. */
+                     const bool got_link_info = get_link_sta_info_nl80211(
+                         link_iface, mld_info_ptr->mld_config.sta_mld_mac, link_info);
++                    record_mlo_link_association(mld_info_ptr->mld_config.sta_mld_mac, aff_sta,
++                                                link_info.association_state);
++
++                    if (link_info.association_state ==
++                        bwl::nl80211_client::eStaLinkAssociationState::NOT_ASSOCIATED) {
++                        LOG(INFO) << "Skipping disconnected MLO affiliate in TLV 0x96: sta_mld="
++                                  << mld_info_ptr->mld_config.sta_mld_mac
++                                  << " affiliated_sta=" << aff_sta.affiliated_sta_mac
++                                  << " bssid=" << aff_sta.bssid;
++                        continue;
++                    }
+ 
+                     int  link_signal_dbm  = 0;
+                     bool link_signal_used = false;
+@@ -1897,6 +1954,37 @@ void LinkMetricsCollectionTask::handle_ap_metrics_response(ieee1905_1::CmduMessa
+         return;
+     }
+ 
++    /* Apply authoritative link-membership observations after all monitor
++     * responses in this round have been collected. This keeps the MLD lookup
++     * pointers valid during collection and avoids pruning on transient query
++     * failures (which are represented by UNKNOWN and never recorded). */
++    std::unordered_set<sMacAddr> removed_mlo_link_macs;
++    auto apply_mlo_link_association_updates = [&]() {
++        for (const auto &update : m_mlo_link_association_updates) {
++            if (update.associated) {
++                continue;
++            }
++
++            if (db->remove_mlo_affiliate(update.sta_mld_mac, update.affiliated_sta_mac,
++                                          update.bssid, update.association_time)) {
++                removed_mlo_link_macs.insert(update.affiliated_sta_mac);
++            }
++        }
++        m_mlo_link_association_updates.clear();
++    };
++    apply_mlo_link_association_updates();
++
++    // The cache may have changed above. Rebuild this index before serializing
++    // data collected by earlier monitor callbacks in this response round.
++    mac_to_mld.clear();
++    for (const auto &mld_entry : db->associated_sta_mlds) {
++        const auto &mld_info = mld_entry.second;
++        mac_to_mld.emplace(mld_info.mld_config.sta_mld_mac, &mld_info);
++        for (const auto &aff_sta : mld_info.affiliated_stas) {
++            mac_to_mld.emplace(aff_sta.affiliated_sta_mac, &mld_info);
++        }
++    }
++
+     if (!ap_metric_queries_map->second.empty()) {
+         LOG(WARNING) << "Missing " << ap_metric_queries_map->second.size()
+                      << " AP metrics entries for MID : " << std::hex << mid_index
+@@ -2004,8 +2092,9 @@ void LinkMetricsCollectionTask::handle_ap_metrics_response(ieee1905_1::CmduMessa
+              * use affiliated link MACs. Search by affiliated link MAC if direct match fails. */
+             auto lm_it = std::find_if(response.sta_link_metrics.begin(),
+                                       response.sta_link_metrics.end(),
+-                                      [&stat](const sStaLinkMetrics &lm) {
+-                                          return lm.sta_mac == stat.sta_mac;
++                                      [&stat, &removed_mlo_link_macs](const sStaLinkMetrics &lm) {
++                                          return lm.sta_mac == stat.sta_mac &&
++                                                 !removed_mlo_link_macs.count(lm.sta_mac);
+                                       });
+             if (lm_it == response.sta_link_metrics.end()) {
+                 /* stat.sta_mac may be MLD MAC; search by affiliated link MACs */
+@@ -2015,8 +2104,10 @@ void LinkMetricsCollectionTask::handle_ap_metrics_response(ieee1905_1::CmduMessa
+                     for (const auto &aff_sta : mld_info.affiliated_stas) {
+                         lm_it = std::find_if(response.sta_link_metrics.begin(),
+                                              response.sta_link_metrics.end(),
+-                                             [&aff_sta](const sStaLinkMetrics &lm) {
+-                                                 return lm.sta_mac == aff_sta.affiliated_sta_mac;
++                                             [&aff_sta, &removed_mlo_link_macs](
++                                                 const sStaLinkMetrics &lm) {
++                                                 return lm.sta_mac == aff_sta.affiliated_sta_mac &&
++                                                        !removed_mlo_link_macs.count(lm.sta_mac);
+                                              });
+                         if (lm_it != response.sta_link_metrics.end()) { break; }
+                     }
+@@ -2047,6 +2138,9 @@ void LinkMetricsCollectionTask::handle_ap_metrics_response(ieee1905_1::CmduMessa
+         }
+ 
+         for (auto &link_metric : response.sta_link_metrics) {
++            if (removed_mlo_link_macs.count(link_metric.sta_mac)) {
++                continue;
++            }
+             auto sta_link_metric_response_tlv =
+                 m_cmdu_tx.addClass<wfa_map::tlvAssociatedStaLinkMetrics>();
+ 
+@@ -2164,6 +2258,9 @@ void LinkMetricsCollectionTask::handle_ap_metrics_response(ieee1905_1::CmduMessa
+              * (correct monitor behaviour).  Handle both cases. */
+             const AgentDB::sAssociatedStaMld *mld_info_ptr = nullptr;
+             auto mld_it = mac_to_mld.find(stat.sta_mac);
++            if (removed_mlo_link_macs.count(stat.sta_mac) && mld_it == mac_to_mld.end()) {
++                continue;
++            }
+             if (mld_it != mac_to_mld.end()) {
+                 mld_info_ptr = mld_it->second;
+             }
+@@ -2185,14 +2282,6 @@ void LinkMetricsCollectionTask::handle_ap_metrics_response(ieee1905_1::CmduMessa
+                         continue;
+                     }
+ 
+-                    auto affiliated_sta_metrics_tlv =
+-                        m_cmdu_tx.addClass<wfa_map::tlvAffiliatedStaMetrics>();
+-                    if (!affiliated_sta_metrics_tlv) {
+-                        LOG(ERROR) << "Failed addClass<wfa_map::tlvAffiliatedStaMetrics>";
+-                        continue;
+-                    }
+-                    affiliated_sta_metrics_tlv->sta_mac_addr() = aff_sta.affiliated_sta_mac;
+-
+                     /* Look up per-link counters via a direct nl80211 query on
+                      * this link's own BSS interface. */
+                     uint64_t link_tx_bytes   = 0;
+@@ -2208,6 +2297,16 @@ void LinkMetricsCollectionTask::handle_ap_metrics_response(ieee1905_1::CmduMessa
+                      * in link_iface_e4 — see the TLV 0x96 site above. */
+                     const bool got_link_info_e4 = get_link_sta_info_nl80211(
+                         link_iface_e4, mld_info_ptr->mld_config.sta_mld_mac, link_info_e4);
++                    record_mlo_link_association(mld_info_ptr->mld_config.sta_mld_mac, aff_sta,
++                                                link_info_e4.association_state);
++                    if (link_info_e4.association_state ==
++                        bwl::nl80211_client::eStaLinkAssociationState::NOT_ASSOCIATED) {
++                        LOG(INFO) << "Skipping disconnected MLO affiliate in TLV 0xe4: sta_mld="
++                                  << mld_info_ptr->mld_config.sta_mld_mac
++                                  << " affiliated_sta=" << aff_sta.affiliated_sta_mac
++                                  << " bssid=" << aff_sta.bssid;
++                        continue;
++                    }
+                     if (got_link_info_e4) {
+                         link_tx_bytes   = link_info_e4.tx_bytes;
+                         link_rx_bytes   = link_info_e4.rx_bytes;
+@@ -2216,6 +2315,14 @@ void LinkMetricsCollectionTask::handle_ap_metrics_response(ieee1905_1::CmduMessa
+                         link_tx_failed  = link_info_e4.tx_failed;
+                     }
+ 
++                    auto affiliated_sta_metrics_tlv =
++                        m_cmdu_tx.addClass<wfa_map::tlvAffiliatedStaMetrics>();
++                    if (!affiliated_sta_metrics_tlv) {
++                        LOG(ERROR) << "Failed addClass<wfa_map::tlvAffiliatedStaMetrics>";
++                        continue;
++                    }
++                    affiliated_sta_metrics_tlv->sta_mac_addr() = aff_sta.affiliated_sta_mac;
++
+                     /* TLV 0xe4 must carry bytes_sent()/bytes_received() in the
+                      * unit declared via this agent's Profile-2 ByteCounterUnits
+                      * (KIBIBYTES per spec) — the controller multiplies back up
+@@ -2261,6 +2368,11 @@ void LinkMetricsCollectionTask::handle_ap_metrics_response(ieee1905_1::CmduMessa
+         }
+     }
+ 
++    // The TLV 0xe4 output pass also checks per-link association membership.
++    // Apply any new confirmations now that no response-loop MLD pointers are
++    // being used, so subsequent topology reports use the refreshed cache.
++    apply_mlo_link_association_updates();
++
+     // add radios tlv
+     for (auto &response : m_radio_ap_metric_response) {
+         auto out_radio_metrics_tlv = m_cmdu_tx.addClass<wfa_map::tlvProfile2RadioMetrics>();
+@@ -2823,6 +2935,7 @@ void LinkMetricsCollectionTask::ap_metrics_reporting_cb(void)
+      */
+     m_ap_metric_response.clear();
+     m_radio_ap_metric_response.clear();
++    m_mlo_link_association_updates.clear();
+ 
+     /* Send ap_metrics query on all bssids exists on the Agent */
+     send_ap_metric_query_message(UINT16_MAX);
+diff --git a/agent/src/beerocks/slave/tasks/link_metrics_collection_task.h b/agent/src/beerocks/slave/tasks/link_metrics_collection_task.h
+index 46630ac01..71e66cbab 100644
+--- a/agent/src/beerocks/slave/tasks/link_metrics_collection_task.h
++++ b/agent/src/beerocks/slave/tasks/link_metrics_collection_task.h
+@@ -243,6 +243,15 @@ private:
+      */
+     std::unordered_map<uint16_t, size_t> m_ap_metric_query_pending_responses;
+ 
++    struct sMloLinkAssociationUpdate {
++        sMacAddr sta_mld_mac;
++        sMacAddr affiliated_sta_mac;
++        sMacAddr bssid;
++        bool associated;
++        std::chrono::steady_clock::time_point association_time;
++    };
++    std::vector<sMloLinkAssociationUpdate> m_mlo_link_association_updates;
++
+     struct sStaTrafficStats {
+         sMacAddr sta_mac;
+         uint32_t byte_sent;
+diff --git a/agent/src/beerocks/slave/tasks/topology_task.cpp b/agent/src/beerocks/slave/tasks/topology_task.cpp
+index cabc54472..614f42dfe 100644
+--- a/agent/src/beerocks/slave/tasks/topology_task.cpp
++++ b/agent/src/beerocks/slave/tasks/topology_task.cpp
+@@ -15,6 +15,7 @@
+ 
+ #include <bcl/network/network_utils.h>
+ #include <bpl/bpl_cfg.h>
++#include <bwl/nl80211_client_factory.h>
+ 
+ #include <beerocks/tlvf/beerocks_message_backhaul.h>
+ 
+@@ -123,6 +124,18 @@ void TopologyTask::work()
+ 
+     auto now = std::chrono::steady_clock::now();
+ 
++    if (now - m_last_mlo_reconciliation >= std::chrono::seconds(5)) {
++        m_last_mlo_reconciliation = now;
++        if (!db->associated_sta_mlds.empty()) {
++            auto client = bwl::nl80211_client_factory::create_instance();
++            if (client && db->reconcile_mlo_clients(*client)) {
++                // Notify the controller to query the refreshed topology, without inventing
++                // a per-link LEAVE or conflating cache removal with a hostapd command.
++                send_topology_notification();
++            }
++        }
++    }
++
+     if (m_pending_to_send_topology_notification) {
+         send_topology_notification();
+         return;
+@@ -466,6 +479,12 @@ void TopologyTask::handle_topology_query(ieee1905_1::CmduMessageRx &cmdu_rx,
+     auto db = AgentDB::get();
+ 
+     bool wireless_backhaul  = false;
++    if (!db->associated_sta_mlds.empty()) {
++        auto client = bwl::nl80211_client_factory::create_instance();
++        if (client) {
++            db->reconcile_mlo_clients(*client, true);
++        }
++    }
+     bool operating_bsta_mld = false;
+     {
+         wireless_backhaul = db->backhaul.connection_type ==
+diff --git a/agent/src/beerocks/slave/tasks/topology_task.h b/agent/src/beerocks/slave/tasks/topology_task.h
+index 041e0a4ed..cbc017576 100644
+--- a/agent/src/beerocks/slave/tasks/topology_task.h
++++ b/agent/src/beerocks/slave/tasks/topology_task.h
+@@ -111,6 +111,7 @@ private:
+     /* Helper functions */
+     void send_topology_discovery();
+     void send_topology_notification();
++    std::chrono::steady_clock::time_point m_last_mlo_reconciliation{};
+ 
+     /**
+      * @brief Send a 1905.1 Topology Query to a specific downstream agent.
+diff --git a/common/beerocks/btl/include/btl/broker_client.h b/common/beerocks/btl/include/btl/broker_client.h
+index 441f4bdb1..066752963 100644
+--- a/common/beerocks/btl/include/btl/broker_client.h
++++ b/common/beerocks/btl/include/btl/broker_client.h
+@@ -181,6 +181,16 @@ public:
+     virtual bool send_cmdu(ieee1905_1::CmduMessageTx &cmdu_tx, const sMacAddr &dst_mac,
+                            const sMacAddr &src_mac, uint32_t iface_index = 0) = 0;
+ 
++    using MidAssignedHandler = std::function<void(uint16_t)>;
++
++    // MID 0 requests transport allocation. Implementations without confirmation
++    // support fail conservatively instead of supplying an uncorrelated MID.
++    virtual bool send_cmdu_with_mid(ieee1905_1::CmduMessageTx &, const sMacAddr &,
++                                    const sMacAddr &, MidAssignedHandler, uint32_t = 0)
++    {
++        return false;
++    }
++
+     /**
+      * @brief Forwards a CMDU message to the transport process for dispatching.
+      *
+diff --git a/common/beerocks/btl/include/btl/broker_client_impl.h b/common/beerocks/btl/include/btl/broker_client_impl.h
+index f8e976b76..db7ec01bd 100644
+--- a/common/beerocks/btl/include/btl/broker_client_impl.h
++++ b/common/beerocks/btl/include/btl/broker_client_impl.h
+@@ -11,6 +11,9 @@
+ 
+ #include <btl/broker_client.h>
+ 
++#include <chrono>
++#include <unordered_map>
++
+ #include <btl/message_parser.h>
+ #include <btl/message_serializer.h>
+ 
+@@ -91,6 +94,11 @@ public:
+     bool send_cmdu(ieee1905_1::CmduMessageTx &cmdu_tx, const sMacAddr &dst_mac,
+                    const sMacAddr &src_mac, uint32_t iface_index = 0) override;
+ 
++    // Send using the transport MID allocator and receive its assigned ID.
++    bool send_cmdu_with_mid(ieee1905_1::CmduMessageTx &cmdu_tx, const sMacAddr &dst_mac,
++                            const sMacAddr &src_mac, MidAssignedHandler handler,
++                            uint32_t iface_index = 0) override;
++
+     /**
+      * @brief Forwards a CMDU message to the transport process for dispatching.
+      *
+@@ -165,7 +173,7 @@ private:
+      * @return true on success and false otherwise.
+      */
+     bool send_cmdu_message(ieee1905_1::CmduMessage &cmdu, const sMacAddr &dst_mac,
+-                           const sMacAddr &src_mac, uint32_t iface_index);
++                           const sMacAddr &src_mac, uint32_t iface_index, uint16_t cookie = 0);
+     /**
+      * @brief Sends a transport message to the server.
+      *
+@@ -199,6 +207,17 @@ private:
+      */
+     std::shared_ptr<EventLoop> m_event_loop;
+ 
++    struct PendingMid {
++        MidAssignedHandler handler;
++        sMacAddr src_mac;
++        sMacAddr dst_mac;
++        uint16_t msg_type;
++        std::chrono::steady_clock::time_point deadline;
++    };
++    std::unordered_map<uint16_t, PendingMid> m_pending_mids;
++    uint16_t m_confirmation_cookie = 0;
++    bool m_confirmation_subscribed = false;
++
+     /**
+      * Buffer to hold data received through the socket connection.
+      * If connection uses a stream-oriented socket, it needs its own buffer to hold received
+diff --git a/common/beerocks/btl/source/broker_client_impl.cpp b/common/beerocks/btl/source/broker_client_impl.cpp
+index 07de8360f..b3699140a 100644
+--- a/common/beerocks/btl/source/broker_client_impl.cpp
++++ b/common/beerocks/btl/source/broker_client_impl.cpp
+@@ -14,8 +14,8 @@
+ 
+ #include <easylogging++.h>
+ 
+-#include <array>
+ #include <algorithm>
++#include <array>
+ 
+ namespace beerocks {
+ 
+@@ -154,6 +154,57 @@ bool BrokerClientImpl::send_cmdu(ieee1905_1::CmduMessageTx &cmdu_tx, const sMacA
+     return send_cmdu_message(cmdu_tx, dst_mac, src_mac, iface_index);
+ }
+ 
++bool BrokerClientImpl::send_cmdu_with_mid(ieee1905_1::CmduMessageTx &cmdu_tx,
++                                          const sMacAddr &dst_mac, const sMacAddr &src_mac,
++                                          MidAssignedHandler handler, uint32_t iface_index)
++{
++    if (!handler || cmdu_tx.getMessageId() != 0) {
++        return false;
++    }
++    if (!m_confirmation_subscribed) {
++        beerocks::transport::messages::SubscribeMessage subscription;
++        subscription.metadata()->type =
++            beerocks::transport::messages::SubscribeMessage::ReqType::SUBSCRIBE;
++        subscription.metadata()->msg_types_count = 1;
++        subscription.metadata()->msg_types[0].bits = {
++            .internal = 1, .vendor_specific = 0, .reserved = 0,
++            .type = uint16_t(beerocks::transport::messages::Type::CmduTxConfirmationMessage)};
++        if (!send_message(subscription)) {
++            return false;
++        }
++        m_confirmation_subscribed = true;
++    }
++    const auto now = std::chrono::steady_clock::now();
++    for (auto it = m_pending_mids.begin(); it != m_pending_mids.end();) {
++        if (now >= it->second.deadline) {
++            it = m_pending_mids.erase(it);
++        } else {
++            ++it;
++        }
++    }
++    constexpr size_t max_pending_confirmations = 128;
++    if (m_pending_mids.size() >= max_pending_confirmations) {
++        return false;
++    }
++    do {
++        if (++m_confirmation_cookie == 0) {
++            ++m_confirmation_cookie;
++        }
++    } while (m_pending_mids.count(m_confirmation_cookie));
++    const auto cookie = m_confirmation_cookie;
++    const auto type = static_cast<uint16_t>(cmdu_tx.getMessageType());
++    if (!cmdu_tx.is_finalized() && !cmdu_tx.finalize()) {
++        return false;
++    }
++    m_pending_mids.emplace(cookie, PendingMid{std::move(handler), src_mac, dst_mac, type,
++                                              now + std::chrono::seconds(10)});
++    if (!send_cmdu_message(cmdu_tx, dst_mac, src_mac, iface_index, cookie)) {
++        m_pending_mids.erase(cookie);
++        return false;
++    }
++    return true;
++}
++
+ bool BrokerClientImpl::forward_cmdu(ieee1905_1::CmduMessageRx &cmdu_rx, const sMacAddr &dst_mac,
+                                     const sMacAddr &src_mac, uint32_t iface_index)
+ {
+@@ -228,6 +279,28 @@ void BrokerClientImpl::handle_close(int fd)
+ 
+ void BrokerClientImpl::handle_message(const beerocks::transport::messages::Message &message)
+ {
++    if (message.type() == beerocks::transport::messages::Type::CmduTxConfirmationMessage) {
++        const auto &confirmation =
++            static_cast<const beerocks::transport::messages::CmduTxConfirmationMessage &>(message);
++        const auto metadata = confirmation.metadata();
++        auto pending = m_pending_mids.find(metadata->cookie);
++        if (pending == m_pending_mids.end()) {
++            return;
++        }
++        // Confirmations are broadcast internally; validate the origin/destination
++        // as well as the cookie and message type before completing this send.
++        if (metadata->ether_type != ETH_P_1905_1 || metadata->msg_id == 0 ||
++            metadata->msg_type != pending->second.msg_type ||
++            metadata->src_mac != pending->second.src_mac ||
++            metadata->dst_mac != pending->second.dst_mac ||
++            std::chrono::steady_clock::now() >= pending->second.deadline) {
++            return;
++        }
++        auto handler = std::move(pending->second.handler);
++        m_pending_mids.erase(pending);
++        handler(metadata->msg_id);
++        return;
++    }
+     // Check if received message contains a CMDU
+     if (beerocks::transport::messages::Type::CmduRxMessage != message.type()) {
+         LOG(ERROR) << "Received non CmduRxMessage:\n\tMessage: " << message
+@@ -286,6 +359,9 @@ void BrokerClientImpl::handle_message(const beerocks::transport::messages::Messa
+ 
+ void BrokerClientImpl::close_connection(bool remove_handlers)
+ {
++    m_pending_mids.clear();
++    m_confirmation_subscribed = false;
++
+     // If connection with server is still open ...
+     if (m_connection) {
+ 
+@@ -300,7 +376,7 @@ void BrokerClientImpl::close_connection(bool remove_handlers)
+ }
+ 
+ bool BrokerClientImpl::send_cmdu_message(ieee1905_1::CmduMessage &cmdu, const sMacAddr &dst_mac,
+-                                         const sMacAddr &src_mac, uint32_t iface_index)
++                                         const sMacAddr &src_mac, uint32_t iface_index, uint16_t cookie)
+ {
+     if (beerocks::net::network_utils::ZERO_MAC == dst_mac) {
+         LOG(ERROR) << "Destination MAC address is empty!";
+@@ -317,6 +393,7 @@ bool BrokerClientImpl::send_cmdu_message(ieee1905_1::CmduMessage &cmdu, const sM
+     tlvf::mac_to_array(src_mac, message.metadata()->src);
+     tlvf::mac_to_array(dst_mac, message.metadata()->dst);
+ 
++    message.metadata()->cookie            = cookie;
+     message.metadata()->ether_type        = ETH_P_1905_1;
+     message.metadata()->length            = cmdu.getMessageLength();
+     message.metadata()->msg_type          = static_cast<uint16_t>(cmdu.getMessageType());
+diff --git a/common/beerocks/bwl/include/bwl/netlink_socket.h b/common/beerocks/bwl/include/bwl/netlink_socket.h
+index 779533458..6f169921f 100644
+--- a/common/beerocks/bwl/include/bwl/netlink_socket.h
++++ b/common/beerocks/bwl/include/bwl/netlink_socket.h
+@@ -39,6 +39,13 @@ namespace bwl {
+ class netlink_socket {
+ 
+ public:
++    struct Result {
++        enum class Status { SUCCESS, KERNEL_ERROR, TRANSPORT_ERROR, LOCAL_ERROR, TIMEOUT };
++        Status status = Status::LOCAL_ERROR;
++        // Kernel errno and libnl transport codes use different domains; status identifies it.
++        int error = 0;
++        bool success() const { return status == Status::SUCCESS; }
++    };
+     /**
+      * @brief Class constructor.
+      *
+@@ -90,6 +97,11 @@ public:
+     virtual bool send_receive_msg(std::function<bool(struct nl_msg *msg)> msg_create,
+                                   std::function<void(struct nl_msg *msg)> msg_handle);
+ 
++    /** Return the actual per-transaction kernel error separately from transport failures. */
++    virtual Result send_receive_msg_result(std::function<bool(struct nl_msg *msg)> msg_create,
++                                          std::function<void(struct nl_msg *msg)> msg_handle,
++                                          int timeout_ms = 0);
++
+ protected:
+     /**
+      * Netlink socket structure containing the netlink socket and all related attributes,
+diff --git a/common/beerocks/bwl/include/bwl/nl80211_client.h b/common/beerocks/bwl/include/bwl/nl80211_client.h
+index 684bd1ea4..04a2bf06c 100644
+--- a/common/beerocks/bwl/include/bwl/nl80211_client.h
++++ b/common/beerocks/bwl/include/bwl/nl80211_client.h
+@@ -71,6 +71,12 @@ namespace bwl {
+ class nl80211_client {
+ 
+ public:
++    enum class eStaLinkAssociationState : uint8_t {
++        UNKNOWN,
++        ASSOCIATED,
++        NOT_ASSOCIATED,
++    };
++
+     /**
+      * @brief Interface information
+      *
+@@ -438,6 +444,13 @@ public:
+      * See NL80211_STA_INFO_* in <linux/nl80211.h> for a description of each field.
+      */
+     struct sta_info {
++        // Association membership is distinct from per-link statistics availability.
++        // UNKNOWN means the query did not provide authoritative link membership.
++        eStaLinkAssociationState link_association_state = eStaLinkAssociationState::UNKNOWN;
++        // The complete station is absent on the queried real netdev, not just one MLO link.
++        bool station_absent = false;
++        // A link-specific MLO membership list was parsed; flat legacy stats do not set this.
++        bool mlo_link_membership_verified = false;
+         uint32_t inactive_time_ms   = 0;
+         uint32_t rx_bytes           = 0;
+         uint32_t rx_packets         = 0;
+diff --git a/common/beerocks/bwl/include/bwl/nl80211_socket.h b/common/beerocks/bwl/include/bwl/nl80211_socket.h
+index c03a22168..597d426b6 100644
+--- a/common/beerocks/bwl/include/bwl/nl80211_socket.h
++++ b/common/beerocks/bwl/include/bwl/nl80211_socket.h
+@@ -60,6 +60,12 @@ public:
+                                   std::function<bool(struct nl_msg *msg)> msg_create,
+                                   std::function<void(struct nl_msg *msg)> msg_handle);
+ 
++    using netlink_socket::send_receive_msg_result;
++    virtual Result send_receive_msg_result(int command, int flags,
++                                          std::function<bool(struct nl_msg *msg)> msg_create,
++                                          std::function<void(struct nl_msg *msg)> msg_handle,
++                                          int timeout_ms = 0);
++
+ private:
+     /**
+      * NL80211 family id
+diff --git a/common/beerocks/bwl/shared/netlink_socket.cpp b/common/beerocks/bwl/shared/netlink_socket.cpp
+index 8b9be0604..300a3b048 100644
+--- a/common/beerocks/bwl/shared/netlink_socket.cpp
++++ b/common/beerocks/bwl/shared/netlink_socket.cpp
+@@ -10,8 +10,12 @@
+ 
+ #include <netlink/msg.h>
+ #include <netlink/netlink.h>
++#include <netlink/socket.h>
+ 
+ #include <easylogging++.h>
++#include <cerrno>
++#include <chrono>
++#include <poll.h>
+ 
+ namespace bwl {
+ 
+@@ -50,23 +54,32 @@ void netlink_socket::close()
+ bool netlink_socket::send_receive_msg(std::function<bool(struct nl_msg *msg)> msg_create,
+                                       std::function<void(struct nl_msg *msg)> msg_handle)
+ {
++    return send_receive_msg_result(msg_create, msg_handle).success();
++}
++
++netlink_socket::Result netlink_socket::send_receive_msg_result(
++    std::function<bool(struct nl_msg *msg)> msg_create,
++    std::function<void(struct nl_msg *msg)> msg_handle, int timeout_ms)
++{
++    const auto deadline = std::chrono::steady_clock::now() +
++                          std::chrono::milliseconds(timeout_ms);
+     if (!m_nl_socket) {
+         LOG(ERROR) << "Cannot use unallocated socket!";
+-        return false;
++        return {Result::Status::LOCAL_ERROR, 0};
+     }
+ 
+     // The Netlink message to send
+     std::unique_ptr<nl_msg, void (*)(nl_msg *)> nl_message(nlmsg_alloc(), nlmsg_free);
+     if (!nl_message) {
+         LOG(ERROR) << "Failed creating netlink message!";
+-        return false;
++        return {Result::Status::LOCAL_ERROR, 0};
+     }
+ 
+     // The Netlink callback set
+     std::unique_ptr<nl_cb, void (*)(nl_cb *)> nl_callback(nl_cb_alloc(NL_CB_DEFAULT), nl_cb_put);
+     if (!nl_callback) {
+         LOG(ERROR) << "Failed creating netlink callback!";
+-        return false;
++        return {Result::Status::LOCAL_ERROR, 0};
+     }
+ 
+     // Termination flag for the loop that receives the response messages. Possible values are:
+@@ -74,13 +87,17 @@ bool netlink_socket::send_receive_msg(std::function<bool(struct nl_msg *msg)> ms
+     // error == 0: response has been successfully received
+     // error < 0: some error occurred while receiving response
+     // Final value is used to compute the result code of this method.
+-    int error = 1;
++    struct Transaction {
++        int error = 1;
++        int kernel_error = 0;
++    } transaction;
++    auto &error = transaction.error;
+ 
+     // Create standard callbacks
+     static auto nl_err_cb = [](struct sockaddr_nl *nla, struct nlmsgerr *err, void *arg) -> int {
+-        int *error = (int *)arg;
+-        *error     = err->error;
+-        LOG(ERROR) << "Failed to process netlink message! Error: " << *error;
++        auto result = static_cast<Transaction *>(arg);
++        result->error = result->kernel_error = err->error;
++        LOG(ERROR) << "Failed to process netlink message! Kernel error: " << err->error;
+         return NL_STOP;
+     };
+ 
+@@ -108,11 +125,11 @@ bool netlink_socket::send_receive_msg(std::function<bool(struct nl_msg *msg)> ms
+     // Call the user's message create function
+     if (!msg_create(nl_message.get())) {
+         LOG(ERROR) << "User's netlink create function failed!";
+-        return false;
++        return {Result::Status::LOCAL_ERROR, 0};
+     }
+ 
+     // Set the callbacks to handle the events fired by the Netlink library
+-    nl_cb_err(nl_callback.get(), NL_CB_CUSTOM, nl_err_cb, &error);
++    nl_cb_err(nl_callback.get(), NL_CB_CUSTOM, nl_err_cb, &transaction);
+     nl_cb_set(nl_callback.get(), NL_CB_FINISH, NL_CB_CUSTOM, nl_finish_cb, &error);
+     nl_cb_set(nl_callback.get(), NL_CB_ACK, NL_CB_CUSTOM, nl_ack_cb, &error);
+     nl_cb_set(nl_callback.get(), NL_CB_VALID, NL_CB_CUSTOM, nl_handler_cb, &msg_handle);
+@@ -121,7 +138,7 @@ bool netlink_socket::send_receive_msg(std::function<bool(struct nl_msg *msg)> ms
+     int rc = nl_send_auto_complete(m_nl_socket.get(), nl_message.get());
+     if (rc < 0) {
+         LOG(ERROR) << "Failed to send netlink message! Error: " << rc;
+-        return false;
++        return {Result::Status::TRANSPORT_ERROR, rc};
+     }
+ 
+     // Receive the response messages
+@@ -133,15 +150,43 @@ bool netlink_socket::send_receive_msg(std::function<bool(struct nl_msg *msg)> ms
+     // Loop is required just in case more than one message is received. Handling callback must
+     // process them all.
+     while (error > 0) {
++        if (timeout_ms > 0) {
++            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
++                deadline - std::chrono::steady_clock::now()).count();
++            if (left <= 0) {
++                return {Result::Status::TIMEOUT, 0};
++            }
++            struct pollfd fd { nl_socket_get_fd(m_nl_socket.get()), POLLIN, 0 };
++            const int ready = poll(&fd, 1, static_cast<int>(left));
++            if (ready < 0 && errno == EINTR) {
++                continue;
++            }
++            if (ready < 0) {
++                return {Result::Status::LOCAL_ERROR, -errno};
++            }
++            if (ready == 0) {
++                return {Result::Status::TIMEOUT, 0};
++            }
++            if (!(fd.revents & POLLIN)) {
++                return {Result::Status::LOCAL_ERROR, 0};
++            }
++        }
+         int rc = nl_recvmsgs(m_nl_socket.get(), nl_callback.get());
+         if (rc < 0) {
+             LOG(ERROR) << "Failed to receive netlink messages! Error: " << rc;
+-            return false;
++            // libnl may return an error after invoking the kernel error callback.
++            if (transaction.kernel_error != 0) {
++                return {Result::Status::KERNEL_ERROR, transaction.kernel_error};
++            }
++            return {Result::Status::TRANSPORT_ERROR, rc};
+         }
+     }
+ 
+     // Return true on success and false otherwise
+-    return (0 == error);
++    if (transaction.kernel_error != 0) {
++        return {Result::Status::KERNEL_ERROR, transaction.kernel_error};
++    }
++    return {Result::Status::SUCCESS, 0};
+ }
+ 
+ } // namespace bwl
+diff --git a/common/beerocks/bwl/shared/nl80211_client_impl.cpp b/common/beerocks/bwl/shared/nl80211_client_impl.cpp
+index a7ef1b724..79a26cf58 100644
+--- a/common/beerocks/bwl/shared/nl80211_client_impl.cpp
++++ b/common/beerocks/bwl/shared/nl80211_client_impl.cpp
+@@ -43,6 +43,8 @@
+ 
+ #include <easylogging++.h>
+ 
++#include <cerrno>
++
+ #include <linux/if_ether.h>
+ #include <linux/nl80211.h>
+ #include <linux/version.h>
+@@ -1396,8 +1398,13 @@ bool nl80211_client_impl::get_sta_info(const std::string &interface_name,
+      * while MLO-specific statistics are selected below from NL80211_ATTR_MLO_LINKS
+      * using the link ID encoded in interface_name. */
+     bool sta_found = false;
++    bool station_returned = false;
++    bool stats_found = false;
++    bool malformed_reply = false;
++    int target_link_id = -1;
++    bwl::base_wlan_hal::extractLinkId(interface_name, target_link_id);
+ 
+-    const bool msg_ok = m_socket.get()->send_receive_msg(
++    const auto result = m_socket->send_receive_msg_result(
+         NL80211_CMD_GET_STATION, 0,
+         [&](struct nl_msg *msg) -> bool {
+             nla_put_u32(msg, NL80211_ATTR_IFINDEX, iface_index);
+@@ -1413,11 +1420,13 @@ bool nl80211_client_impl::get_sta_info(const std::string &interface_name,
+             if (nla_parse(tb, NL80211_ATTR_MAX, genlmsg_attrdata(gnlh, 0), genlmsg_attrlen(gnlh, 0),
+                           NULL)) {
+                 LOG(ERROR) << "Failed to parse netlink message!";
++                malformed_reply = true;
+                 return;
+             }
+ 
+             /* Validate the returned station identity defensively. */
+-            if (!tb[NL80211_ATTR_MAC] || nla_len(tb[NL80211_ATTR_MAC]) < ETH_ALEN) {
++            if (!tb[NL80211_ATTR_MAC] || nla_len(tb[NL80211_ATTR_MAC]) != ETH_ALEN) {
++                malformed_reply = true;
+                 return;
+             }
+             sMacAddr response_sta_mac;
+@@ -1427,50 +1436,78 @@ bool nl80211_client_impl::get_sta_info(const std::string &interface_name,
+                 return;
+             }
+             sta_found = true;
++            station_returned = true;
+ 
+             struct nlattr *sta_info_attr = tb[NL80211_ATTR_STA_INFO];
+ 
+-            /* MLO AP: the kernel always fills the flat NL80211_ATTR_STA_INFO
+-             * from the STA's primary/deflink only (see net/mac80211/sta_info.c
+-             * sta_set_sinfo()), even though the real per-link breakdown is
+-             * separately nested under NL80211_ATTR_MLO_LINKS, keyed by
+-             * NL80211_ATTR_MLO_LINK_ID. So whenever interface_name resolves to
+-             * a specific link ID, the nested per-link block must take priority
+-             * over the flat (primary-link-only) one, not just act as a
+-             * fallback when the flat block happens to be absent. */
+-            int target_link_id = -1;
+-            bwl::base_wlan_hal::extractLinkId(interface_name, target_link_id);
+-
+-            if (tb[NL80211_ATTR_MLO_LINKS] && target_link_id != -1) {
++            /* MLO stations provide per-link stats under NL80211_ATTR_MLO_LINKS.
++             * Prefer those for a link-specific query because flat STA_INFO is
++             * from the primary/deflink and can make a disconnected affiliate
++             * appear associated. Non-MLO stations do not provide MLO_LINKS, so
++             * their flat STA_INFO remains the valid response for a link query. */
++            if (target_link_id != -1 && tb[NL80211_ATTR_MLO_LINKS]) {
+                 struct nlattr *attrs, *link[NL80211_ATTR_MAX + 1];
+-                int ret = 0;
++                int  ret            = 0;
++                bool target_present = false;
+                 nla_for_each_nested(attrs, tb[NL80211_ATTR_MLO_LINKS], ret) {
+-                    nla_parse_nested(link, NL80211_ATTR_MAX, attrs, NULL);
+-                    if (!link[NL80211_ATTR_MLO_LINK_ID]) {
+-                        continue;
++                    if (nla_parse_nested(link, NL80211_ATTR_MAX, attrs, NULL)) {
++                        LOG(ERROR) << "Failed to parse MLO link info for STA "
++                                   << sta_mac_address;
++                        malformed_reply = true;
++                        return;
++                    }
++                    if (!link[NL80211_ATTR_MLO_LINK_ID] ||
++                        nla_len(link[NL80211_ATTR_MLO_LINK_ID]) != sizeof(uint8_t)) {
++                        malformed_reply = true;
++                        return;
+                     }
+                     int link_id = nla_get_u8(link[NL80211_ATTR_MLO_LINK_ID]);
+                     if (link_id != target_link_id) {
+                         continue;
+                     }
++                    target_present = true;
++                    sta_info.mlo_link_membership_verified = true;
++                    sta_info.link_association_state =
++                        eStaLinkAssociationState::ASSOCIATED;
+                     if (link[NL80211_ATTR_STA_INFO]) {
+                         sta_info_attr = link[NL80211_ATTR_STA_INFO];
++                    } else {
++                        sta_info_attr = nullptr;
+                     }
+                     break;
+                 }
+-            } else if (!sta_info_attr && tb[NL80211_ATTR_MLO_LINKS]) {
++                if (!target_present) {
++                    if (ret != 0) {
++                        malformed_reply = true;
++                        return;
++                    }
++                    sta_info.mlo_link_membership_verified = true;
++                    sta_info.link_association_state =
++                        eStaLinkAssociationState::NOT_ASSOCIATED;
++                    sta_found = false;
++                    LOG(DEBUG) << "STA " << sta_mac_address << " is not associated on link_id="
++                               << target_link_id;
++                    return;
++                }
++            } else if (tb[NL80211_ATTR_MLO_LINKS] && !sta_info_attr) {
+                 /* No specific link ID could be extracted (e.g. interface_name
+                  * is a bare base interface) — fall back to the first nested
+                  * link's stats rather than nothing. */
+                 struct nlattr *attrs, *link[NL80211_ATTR_MAX + 1];
+                 int ret = 0;
+                 nla_for_each_nested(attrs, tb[NL80211_ATTR_MLO_LINKS], ret) {
+-                    nla_parse_nested(link, NL80211_ATTR_MAX, attrs, NULL);
++                    if (nla_parse_nested(link, NL80211_ATTR_MAX, attrs, NULL)) {
++                        malformed_reply = true;
++                        return;
++                    }
++                    sta_info.link_association_state = eStaLinkAssociationState::ASSOCIATED;
+                     if (link[NL80211_ATTR_STA_INFO]) {
+                         sta_info_attr = link[NL80211_ATTR_STA_INFO];
+                     }
+                     break;
+                 }
++            } else {
++                sta_info.link_association_state = eStaLinkAssociationState::ASSOCIATED;
+             }
+ 
+             if (!sta_info_attr) {
+@@ -1504,9 +1541,11 @@ bool nl80211_client_impl::get_sta_info(const std::string &interface_name,
+             if (nla_parse_nested(sinfo, NL80211_STA_INFO_MAX, sta_info_attr,
+                                  stats_policy())) {
+                 LOG(ERROR) << "Failed to parse nested STA attributes!";
++                malformed_reply = true;
+                 return;
+             }
+ 
++            stats_found = true;
+             if (sinfo[NL80211_STA_INFO_INACTIVE_TIME]) {
+                 sta_info.inactive_time_ms = nla_get_u32(sinfo[NL80211_STA_INFO_INACTIVE_TIME]);
+             } else {
+@@ -1625,9 +1664,28 @@ bool nl80211_client_impl::get_sta_info(const std::string &interface_name,
+             } else {
+                 LOG(DEBUG) << "NL80211_STA_INFO_RX_BITRATE attribute is missing";
+             }
+-        });
+-
+-    return msg_ok && sta_found;
++        }, 150);
++
++    // A missing station is authoritative only when the kernel explicitly returned
++    // ENOENT for this targeted query and the real interface still has the same index.
++    // A libnl code, timeout or synthetic-interface lookup failure is never absence.
++    if (!result.success()) {
++        sta_info = {};
++        if (result.status == netlink_socket::Result::Status::KERNEL_ERROR &&
++            result.error == -ENOENT && !station_returned && !malformed_reply && iface_index != 0 &&
++            iface_index == static_cast<int>(if_nametoindex(base_interface.c_str()))) {
++            sta_info.link_association_state = eStaLinkAssociationState::NOT_ASSOCIATED;
++            sta_info.station_absent = true;
++            LOG(DEBUG) << "Kernel confirmed station absent: sta=" << sta_mac_address
++                       << " interface=" << base_interface << " ifindex=" << iface_index;
++        }
++        return false;
++    }
++    if (malformed_reply) {
++        sta_info = {};
++        return false;
++    }
++    return sta_found && stats_found;
+ }
+ 
+ bool nl80211_client_impl::get_survey_info(const std::string &interface_name,
+diff --git a/common/beerocks/bwl/shared/nl80211_socket.cpp b/common/beerocks/bwl/shared/nl80211_socket.cpp
+index 5c9b21f22..67940650d 100644
+--- a/common/beerocks/bwl/shared/nl80211_socket.cpp
++++ b/common/beerocks/bwl/shared/nl80211_socket.cpp
+@@ -67,7 +67,14 @@ bool nl80211_socket::send_receive_msg(int command, int flags,
+                                       std::function<bool(struct nl_msg *msg)> msg_create,
+                                       std::function<void(struct nl_msg *msg)> msg_handle)
+ {
+-    return netlink_socket::send_receive_msg(
++    return send_receive_msg_result(command, flags, msg_create, msg_handle).success();
++}
++
++netlink_socket::Result nl80211_socket::send_receive_msg_result(
++    int command, int flags, std::function<bool(struct nl_msg *msg)> msg_create,
++    std::function<void(struct nl_msg *msg)> msg_handle, int timeout_ms)
++{
++    return netlink_socket::send_receive_msg_result(
+         [&](struct nl_msg *msg) -> bool {
+             // Initialize the netlink message
+             if (!genlmsg_put(msg, NL_AUTO_PORT, NL_AUTO_SEQ, m_family_id, 0, flags, command, 0)) {
+@@ -78,7 +85,7 @@ bool nl80211_socket::send_receive_msg(int command, int flags,
+             // Call the user's message create function
+             return msg_create(msg);
+         },
+-        msg_handle);
++        msg_handle, timeout_ms);
+ }
+ 
+ } // namespace bwl
+diff --git a/controller/src/beerocks/master/controller.cpp b/controller/src/beerocks/master/controller.cpp
+index fcb3f1808..c51ec2082 100755
+--- a/controller/src/beerocks/master/controller.cpp
++++ b/controller/src/beerocks/master/controller.cpp
+@@ -605,7 +605,8 @@ bool Controller::send_cmdu(int fd, ieee1905_1::CmduMessageTx &cmdu_tx)
+ }
+ 
+ bool Controller::send_cmdu_to_broker(ieee1905_1::CmduMessageTx &cmdu_tx, const sMacAddr &dst_mac,
+-                                     const sMacAddr &src_mac, const std::string &iface_name)
++                                     const sMacAddr &src_mac, const std::string &iface_name,
++                                     beerocks::btl::BrokerClient::MidAssignedHandler mid_handler)
+ {
+     if (!m_broker_client) {
+         LOG(ERROR) << "Unable to send CMDU to broker server";
+@@ -618,6 +619,10 @@ bool Controller::send_cmdu_to_broker(ieee1905_1::CmduMessageTx &cmdu_tx, const s
+     }
+ 
+     // Send the CMDU
++    if (mid_handler) {
++        return m_broker_client->send_cmdu_with_mid(cmdu_tx, dst_mac, src_mac,
++                                                   std::move(mid_handler), iface_index);
++    }
+     return m_broker_client->send_cmdu(cmdu_tx, dst_mac, src_mac, iface_index);
+ }
+ 
+@@ -3792,6 +3797,12 @@ bool Controller::handle_tlv_associated_sta_link_metrics(const sMacAddr &src_mac,
+     bool ret_val = true;
+ 
+     for (auto &sta_link_metric : cmdu_rx.getClassList<wfa_map::tlvAssociatedStaLinkMetrics>()) {
++        if (!database.is_sta_reporter_current_owner(sta_link_metric->sta_mac(), src_mac)) {
++            LOG(DEBUG) << "Ignoring STA metrics from non-serving agent: sta="
++                       << sta_link_metric->sta_mac() << " reporting_agent=" << src_mac;
++            continue;
++        }
++
+ 
+         LOG(DEBUG) << "[CONTROLLER][TLV 0x96] received from agent=" << src_mac
+                    << " sta_mac=" << sta_link_metric->sta_mac()
+@@ -3927,6 +3938,12 @@ bool Controller::handle_tlv_associated_sta_traffic_stats(const sMacAddr &src_mac
+     }
+ 
+     for (auto &sta_traffic_stat : cmdu_rx.getClassList<wfa_map::tlvAssociatedStaTrafficStats>()) {
++        if (!database.is_sta_reporter_current_owner(sta_traffic_stat->sta_mac(), src_mac)) {
++            LOG(DEBUG) << "Ignoring STA metrics from non-serving agent: sta="
++                       << sta_traffic_stat->sta_mac() << " reporting_agent=" << src_mac;
++            continue;
++        }
++
+ 
+         db::sAssociatedStaTrafficStats stats;
+ 
+@@ -4055,6 +4072,12 @@ bool Controller::handle_tlv_affiliated_sta_metrics(const sMacAddr &src_mac,
+     }
+ 
+     for (auto &affiliated_sta_metrics : cmdu_rx.getClassList<wfa_map::tlvAffiliatedStaMetrics>()) {
++        if (!database.is_sta_reporter_current_owner(affiliated_sta_metrics->sta_mac_addr(), src_mac)) {
++            LOG(DEBUG) << "Ignoring STA metrics from non-serving agent: sta="
++                       << affiliated_sta_metrics->sta_mac_addr() << " reporting_agent=" << src_mac;
++            continue;
++        }
++
+ 
+         LOG(DEBUG) << "AffiliatedStaMetrics TLV (0xE4): agent=" << src_mac
+                    << " affiliated_sta=" << affiliated_sta_metrics->sta_mac_addr();
+@@ -7041,6 +7064,9 @@ bool Controller::handle_cmdu_control_message(
+             LOG(ERROR) << "addClass cACTION_CONTROL_CLIENT_DISCONNECT_RESPONSE failed";
+             return false;
+         }
++        LOG(INFO) << "Client disconnect command response: agent=" << src_mac
++                  << " radio=" << radio_mac_str << " request_id=" << beerocks_header->id()
++                  << " result=" << int(notification->params().error_code);
+ #ifdef FEATURE_PRE_ASSOCIATION_STEERING
+         if (notification->params().src == eClient_Disconnect_Source_Pre_Association_Steering_Task) {
+             //push event to pre association steering task
+diff --git a/controller/src/beerocks/master/controller.h b/controller/src/beerocks/master/controller.h
+index e03b0b330..5061895f5 100644
+--- a/controller/src/beerocks/master/controller.h
++++ b/controller/src/beerocks/master/controller.h
+@@ -96,7 +96,8 @@ public:
+      * @return true on success and false otherwise.
+      */
+     bool send_cmdu_to_broker(ieee1905_1::CmduMessageTx &cmdu_tx, const sMacAddr &dst_mac,
+-                             const sMacAddr &src_mac, const std::string &iface_name = "");
++                             const sMacAddr &src_mac, const std::string &iface_name = "",
++                             beerocks::btl::BrokerClient::MidAssignedHandler mid_handler = {});
+ 
+     /**
+      * @brief Forward a generic event to a task registered in the task pool.
+diff --git a/controller/src/beerocks/master/db/db.cpp b/controller/src/beerocks/master/db/db.cpp
+index a6d1e99a7..83da75c67 100644
+--- a/controller/src/beerocks/master/db/db.cpp
++++ b/controller/src/beerocks/master/db/db.cpp
+@@ -695,6 +695,11 @@ std::shared_ptr<Station> db::add_station(const sMacAddr &al_mac, const sMacAddr
+     }
+     auto station = m_stations.add(mac);
+     auto bss     = get_bss(parent_mac, al_mac);
++    if (!bss && parent_mac != network_utils::ZERO_MAC) {
++        const auto owner = get_association_owner(al_mac, parent_mac, true);
++        bss = get_bss(owner.bssid, al_mac);
++    }
++    const auto parent_bssid = bss ? bss->bssid : parent_mac;
+     LOG(DEBUG) << "Adding Station node "
+                << " for AL-MAC " << al_mac << " station mac " << mac
+                << " parent mac: " << parent_mac;
+@@ -710,11 +715,11 @@ std::shared_ptr<Station> db::add_station(const sMacAddr &al_mac, const sMacAddr
+         LOG(DEBUG) << "Skip data model insertion for not-yet-connected persistent clients";
+         return station;
+     }
+-    station->parent_mac = tlvf::mac_to_string(parent_mac);
++    station->parent_mac = tlvf::mac_to_string(parent_bssid);
+ 
+     // Add STA to the controller data model via m_ambiorix_datamodel
+     // for connected station (WiFi client)
+-    if (!dm_add_sta_element(al_mac, parent_mac, *station, dm_reused)) {
++    if (!dm_add_sta_element(al_mac, parent_bssid, *station, dm_reused)) {
+         LOG(ERROR) << "Failed to add station datamodel, mac: " << station->mac;
+     }
+ 
+@@ -735,6 +740,109 @@ void db::set_station_bss(std::shared_ptr<Station> station, std::shared_ptr<Agent
+     bss->connected_stations.add(station);
+ }
+ 
++sMacAddr db::resolve_association_sta_mac(const sMacAddr &mac)
++{
++    auto direct = m_stations.get(mac);
++    if (direct && direct->sta_mld_configuration.mld_config.sta_mld_mac == mac) {
++        return mac;
++    }
++    for (const auto &entry : m_stations) {
++        if (!entry.second ||
++            entry.second->sta_mld_configuration.mld_config.sta_mld_mac == network_utils::ZERO_MAC) {
++            continue;
++        }
++        for (const auto &link : entry.second->sta_mld_configuration.affiliated_stas) {
++            if (link.affiliated_sta_mac == mac) {
++                return entry.first;
++            }
++        }
++    }
++    return mac;
++}
++
++bool db::is_sta_reporter_current_owner(const sMacAddr &sta_mac, const sMacAddr &agent_mac)
++{
++    auto station = m_stations.get(resolve_association_sta_mac(sta_mac));
++    if (!station) {
++        return false;
++    }
++    const auto &owner = station->association.owner();
++    if (owner.valid()) {
++        return station->association.connected() && owner.agent_mac == agent_mac;
++    }
++    auto bss = station->get_bss();
++    return bss && get_bss_parent_agent(bss->bssid) == agent_mac;
++}
++
++std::unordered_map<sMacAddr, sMacAddr> db::association_sta_mac_map() const
++{
++    std::unordered_map<sMacAddr, sMacAddr> aliases;
++    for (const auto &entry : m_stations) {
++        if (!entry.second || entry.second->sta_mld_configuration.mld_config.sta_mld_mac ==
++                                 network_utils::ZERO_MAC) {
++            continue;
++        }
++        aliases.emplace(entry.first, entry.first);
++        for (const auto &link : entry.second->sta_mld_configuration.affiliated_stas) {
++            aliases.emplace(link.affiliated_sta_mac, entry.first);
++        }
++    }
++    return aliases;
++}
++
++prplmesh::controller::db::AssociationOwner
++db::get_association_owner(const sMacAddr &agent_mac, const sMacAddr &bssid, bool mlo_client)
++{
++    prplmesh::controller::db::AssociationOwner owner;
++    owner.agent_mac = agent_mac;
++    owner.bssid     = bssid;
++    auto agent      = m_agents.get(agent_mac);
++    if (!agent) {
++        return {};
++    }
++
++    auto bss = get_bss(bssid, agent_mac);
++    // A distinct AP MLD address is unambiguous. An aliased link BSSID needs
++    // explicit STA MLO metadata, otherwise legacy 11ax/SLO keeps link scope.
++    const bool distinct_ap_mld = !bss && agent->ap_mlds.count(bssid);
++    if (mlo_client || distinct_ap_mld) {
++        for (const auto &entry : agent->ap_mlds) {
++            bool member = entry.first == bssid;
++            for (const auto &link : entry.second.affiliated_aps) {
++                member |= link.second.bssid == bssid;
++            }
++            if (!member) {
++                continue;
++            }
++            owner.ap_mld_mac = entry.first;
++            for (const auto &link : entry.second.affiliated_aps) {
++                owner.affiliated_bssids.push_back(link.second.bssid);
++            }
++            std::sort(owner.affiliated_bssids.begin(), owner.affiliated_bssids.end(),
++                      [](const auto &a, const auto &b) {
++                          return tlvf::mac_to_string(a) < tlvf::mac_to_string(b);
++                      });
++            if (!bss) {
++                for (const auto &affiliated_bssid : owner.affiliated_bssids) {
++                    auto affiliated_bss = get_bss(affiliated_bssid, agent_mac);
++                    if (affiliated_bss && affiliated_bss->get_vap_id() >= 0) {
++                        bss = affiliated_bss;
++                        owner.bssid = affiliated_bssid;
++                        break;
++                    }
++                }
++            }
++            break;
++        }
++    }
++    if (!bss) {
++        return {}; // Identity without an actionable radio/VAP is not an owner.
++    }
++    owner.radio_mac = bss->radio.radio_uid;
++    owner.vap_id = bss->get_vap_id();
++    return owner;
++}
++
+ bool db::remove_sta(const sMacAddr &mac)
+ {
+     m_stations.erase(mac);
+@@ -11352,6 +11460,29 @@ bool db::update_assoc_sta_mld(
+         &affiliated_sta_vector,
+     const Agent::sMLDInfo::mode &mld_mode)
+ {
++    auto existing_station = m_stations.get(sta_mld_mac);
++    if (existing_station && !existing_station->association.owner().valid()) {
++        auto parent = existing_station->get_bss();
++        if (parent) {
++            existing_station->association.bootstrap(get_association_owner(
++                get_bss_parent_agent(parent->bssid), parent->bssid, true));
++        }
++    }
++    if (existing_station &&
++        ((!existing_station->association.connected() &&
++          existing_station->association.owner().valid()) ||
++         !existing_station->association.allows_report(
++             get_association_owner(agent.al_mac, ap_mld_mac, true)))) {
++        LOG(WARNING) << "Ignoring conflicting STA MLD topology report: sta=" << sta_mld_mac
++                     << " reporting_agent=" << agent.al_mac << " ap_mld=" << ap_mld_mac
++                     << " owner=" << existing_station->association.owner().agent_mac
++                     << " generation=" << existing_station->association.generation();
++        return true;
++    }
++    if (existing_station) {
++        existing_station->association.refresh(
++            get_association_owner(agent.al_mac, ap_mld_mac, true));
++    }
+     if (agent.dm_path.empty()) {
+         LOG(DEBUG) << "agent.dm_path is empty";
+         return true;
+@@ -11468,30 +11599,6 @@ bool db::update_assoc_sta_mld(
+     }
+     std::string sta_mld_instance_path = sta_mld->dm_path;
+ 
+-    /* Always fire STAMLD_ADDED — for both newly-created AND reused STAMLD instances.
+-     *
+-     * Background: qmesh-lib maintains an internal DB of STAMLD paths (db_add_sta_mld).
+-     * When the STA steers away from an AP, STAMLD_REMOVED fires and qmesh-lib removes
+-     * the STAMLD path from its DB.  When the STA steers back to the same AP, the STAMLD
+-     * DM instance already exists (sta_mld->dm_path is not empty), so previously only
+-     * newly-created instances fired STAMLD_ADDED.  As a result, qmesh-lib's DB was never
+-     * updated for the reused instance — db_get_sta_mld_path() failed, causing
+-     * qmesh_get_assoc_sta_mld_config() to return false, est_apply_assoc_sta_mld_config()
+-     * to print "no config available", affiliated STA paths to remain unpopulated, the
+-     * per-link getter to fail, and the BreachMonitor to be permanently blocked.
+-     *
+-     * Fix: fire STAMLD_ADDED unconditionally so qmesh-lib always re-populates its DB
+-     * with the current STAMLD path, regardless of whether the DM instance is new or reused.
+-     * dm_trigger_sta_mld_added_event() is idempotent from qmesh-lib's perspective —
+-     * db_add_sta_mld() updates the path in place if the entry already exists. */
+-    dm_trigger_sta_mld_added_event(sta_mld_mac, sta_mld_instance_path, ap_mld_mac,
+-                                   agent.al_mac);
+-    if (!sta_mld_newly_created) {
+-        LOG(INFO) << "STAMLD_ADDED re-fired for reused instance: sta_mld=" << sta_mld_mac
+-                  << " ap_mld=" << ap_mld_mac << " path=" << sta_mld_instance_path
+-                  << " (qmesh-lib DB re-sync after steer/roam back to same AP)";
+-    }
+-
+     // Update data model STA MLD parameters.
+     if (!m_ambiorix_datamodel->set(sta_mld_instance_path, "MLDMACAddress", sta_mld_mac)) {
+         LOG(ERROR) << "Failed to set MLDMACAddress " << sta_mld_mac;
+@@ -11627,7 +11734,51 @@ bool db::update_assoc_sta_mld(
+         LOG(INFO) << "update_assoc_sta_mld: MLD STA " << sta_mld_mac
+                   << " not in m_stations — adding (agent=" << agent.al_mac
+                   << " bssid=" << serving_bssid << ")";
+-        add_station(agent.al_mac, sta_mld_mac, serving_bssid);
++        auto created = add_station(agent.al_mac, sta_mld_mac, serving_bssid);
++        if (created) {
++            created->sta_mld_configuration.dm_path = sta_mld->dm_path;
++            created->sta_mld_configuration.mld_config.sta_mld_mac = sta_mld_mac;
++            created->sta_mld_configuration.mld_config.ap_mld_mac = ap_mld_mac;
++            created->sta_mld_configuration.mld_config.mld_mode = Station::sMLDConfiguration::mode(mld_mode);
++            created->sta_mld_configuration.affiliated_stas.clear();
++            for (const auto &entry : sta_mld->affiliated_stas) {
++                if (!entry.second) {
++                    continue;
++                }
++                Station::sAssociatedStaMldConfiguration::sAffiliatedSta link;
++                link.dm_path = entry.second->dm_path;
++                link.bssid = entry.second->bssid;
++                link.affiliated_sta_mac = entry.second->mac;
++                created->sta_mld_configuration.affiliated_stas.push_back(link);
++            }
++        }
++    }
++
++    if (ret_val) {
++        /* Always fire STAMLD_ADDED — for both newly-created AND reused STAMLD instances.
++         *
++         * Background: qmesh-lib maintains an internal DB of STAMLD paths (db_add_sta_mld).
++         * When the STA steers away from an AP, STAMLD_REMOVED fires and qmesh-lib removes
++         * the STAMLD path from its DB.  When the STA steers back to the same AP, the STAMLD
++         * DM instance already exists (sta_mld->dm_path is not empty), so previously only
++         * newly-created instances fired STAMLD_ADDED.  As a result, qmesh-lib's DB was never
++         * updated for the reused instance — db_get_sta_mld_path() failed, causing
++         * qmesh_get_assoc_sta_mld_config() to return false, est_apply_assoc_sta_mld_config()
++         * to print "no config available", affiliated STA paths to remain unpopulated, the
++         * per-link getter to fail, and the BreachMonitor to be permanently blocked.
++         *
++         * Fix: fire STAMLD_ADDED unconditionally so qmesh-lib always re-populates its DB
++         * with the current STAMLD path, regardless of whether the DM instance is new or reused.
++         * dm_trigger_sta_mld_added_event() is idempotent from qmesh-lib's perspective —
++         * db_add_sta_mld() updates the path in place if the entry already exists. */
++        dm_trigger_sta_mld_added_event(sta_mld_mac, sta_mld_instance_path, ap_mld_mac,
++                                       agent.al_mac);
++        if (!sta_mld_newly_created) {
++            LOG(INFO) << "STAMLD_ADDED re-fired for reused instance: sta_mld=" << sta_mld_mac
++                      << " ap_mld=" << ap_mld_mac << " path=" << sta_mld_instance_path
++                      << " (qmesh-lib DB re-sync after steer/roam back to same AP)";
++        }
++
+     }
+ 
+     /* Fire AssocStaMldConfigReport vendor event after writing all MLD config to DM.
+diff --git a/controller/src/beerocks/master/db/db.h b/controller/src/beerocks/master/db/db.h
+index 6095f7e31..c783cbfa3 100644
+--- a/controller/src/beerocks/master/db/db.h
++++ b/controller/src/beerocks/master/db/db.h
+@@ -787,6 +787,13 @@ public:
+     void set_station_bss(std::shared_ptr<Station> station,
+                          std::shared_ptr<Agent::sRadio::sBss> bss);
+ 
++    prplmesh::controller::db::AssociationOwner get_association_owner(const sMacAddr &agent_mac,
++                                                                    const sMacAddr &bssid,
++                                                                    bool mlo_client = false);
++    sMacAddr resolve_association_sta_mac(const sMacAddr &mac);
++    bool is_sta_reporter_current_owner(const sMacAddr &sta_mac, const sMacAddr &agent_mac);
++    std::unordered_map<sMacAddr, sMacAddr> association_sta_mac_map() const;
++
+     bool remove_sta(const sMacAddr &mac);
+ 
+     /**
+diff --git a/controller/src/beerocks/master/db/station.cpp b/controller/src/beerocks/master/db/station.cpp
+index d08f011c8..1c3142614 100644
+--- a/controller/src/beerocks/master/db/station.cpp
++++ b/controller/src/beerocks/master/db/station.cpp
+@@ -9,6 +9,7 @@
+ #include "station.h"
+ 
+ #include <bcl/beerocks_defines.h>
++#include <algorithm>
+ #include <chrono>
+ #include <easylogging++.h>
+ 
+@@ -31,6 +32,123 @@ namespace prplmesh {
+ namespace controller {
+ namespace db {
+ 
++bool AssociationOwner::valid() const { return agent_mac != sMacAddr{} && bssid != sMacAddr{}; }
++
++bool AssociationOwner::same_ap(const AssociationOwner &other) const
++{
++    if (!valid() || !other.valid() || agent_mac != other.agent_mac) {
++        return false;
++    }
++    // An MLD MAC may alias a link BSSID. Only explicit membership establishes MLD scope.
++    if (ap_mld_mac != sMacAddr{} && other.ap_mld_mac != sMacAddr{}) {
++        return ap_mld_mac == other.ap_mld_mac;
++    }
++    return bssid == other.bssid ||
++           (ap_mld_mac != sMacAddr{} && matches(other.agent_mac, other.bssid)) ||
++           (other.ap_mld_mac != sMacAddr{} && other.matches(agent_mac, bssid));
++}
++
++bool AssociationOwner::matches(const sMacAddr &agent, const sMacAddr &reported_bssid) const
++{
++    return valid() && agent_mac == agent &&
++           (bssid == reported_bssid ||
++            (ap_mld_mac != sMacAddr{} && ap_mld_mac == reported_bssid) ||
++            std::find(affiliated_bssids.begin(), affiliated_bssids.end(), reported_bssid) !=
++                affiliated_bssids.end());
++}
++
++bool AssociationOwnership::allows_report(const AssociationOwner &reported) const
++{
++    return !m_owner.valid() || m_owner.same_ap(reported);
++}
++
++void AssociationOwnership::bootstrap(const AssociationOwner &reported)
++{
++    if (!m_owner.valid()) {
++        confirm(reported);
++    }
++}
++
++void AssociationOwnership::refresh(const AssociationOwner &reported)
++{
++    if (m_owner.same_ap(reported)) {
++        const auto previous = m_owner;
++        m_owner = reported;
++        if (m_owner.ap_mld_mac == sMacAddr{}) {
++            m_owner.ap_mld_mac = previous.ap_mld_mac;
++        }
++        if (m_owner.affiliated_bssids.empty()) {
++            m_owner.affiliated_bssids = previous.affiliated_bssids;
++        }
++        if (m_owner.radio_mac == sMacAddr{} || m_owner.vap_id < 0) {
++            m_owner.radio_mac = previous.radio_mac;
++            m_owner.vap_id = previous.vap_id;
++        }
++    }
++}
++
++bool AssociationOwnership::confirm(const AssociationOwner &joined)
++{
++    if (!joined.valid()) {
++        return false;
++    }
++    if (m_connected && m_owner.same_ap(joined)) {
++        // Refresh newly learned MLO/routing metadata without losing the old cleanup target.
++        refresh(joined);
++        return false;
++    }
++
++    ++m_generation;
++    // A rapid A->B->A move must never leave a pending command targeting the current AP.
++    m_cleanup.erase(std::remove_if(m_cleanup.begin(), m_cleanup.end(),
++                                  [&](const Cleanup &entry) {
++                                      return entry.target.same_ap(joined);
++                                  }),
++                    m_cleanup.end());
++    if (m_connected && m_owner.valid() && !m_owner.same_ap(joined)) {
++        auto existing = std::find_if(m_cleanup.begin(), m_cleanup.end(),
++                                     [&](const Cleanup &entry) {
++                                         return entry.target.same_ap(m_owner);
++                                     });
++        if (existing == m_cleanup.end()) {
++            m_cleanup.push_back({m_owner, m_generation, false});
++        }
++    }
++    m_owner     = joined;
++    m_connected = true;
++    return true;
++}
++
++void AssociationOwnership::mark_requested(uint64_t generation, const AssociationOwner &target)
++{
++    for (auto &entry : m_cleanup) {
++        if (entry.generation == generation && entry.target.same_ap(target)) {
++            entry.requested = true;
++        }
++    }
++}
++
++bool AssociationOwnership::leave(const sMacAddr &agent, const sMacAddr &bssid)
++{
++    m_cleanup.erase(std::remove_if(m_cleanup.begin(), m_cleanup.end(),
++                                  [&](const Cleanup &entry) {
++                                      return entry.target.matches(agent, bssid);
++                                  }),
++                    m_cleanup.end());
++    if (!m_owner.matches(agent, bssid)) {
++        return false;
++    }
++    // Keep the last owner for attribution and recovery; departure is local cleanup evidence.
++    m_connected = false;
++    return true;
++}
++
++bool AssociationOwnership::confirm_absence(const AssociationOwner &queried_owner, uint64_t generation)
++{
++    return generation == m_generation && m_owner.same_ap(queried_owner) &&
++           leave(queried_owner.agent_mac, queried_owner.bssid);
++}
++
+ Station::~Station()
+ {
+     std::shared_ptr<Agent::sRadio::sBss> bss = get_bss();
+@@ -149,6 +267,9 @@ void Station::set_bSta(bool bSta) { m_is_bSta = bSta; }
+ 
+ void Station::set_bss(std::shared_ptr<Agent::sRadio::sBss> bss)
+ {
++    if (m_bss.lock() == bss) {
++        return;
++    }
+     m_previous_bss = m_bss;
+     m_bss          = bss;
+ }
+diff --git a/controller/src/beerocks/master/db/station.h b/controller/src/beerocks/master/db/station.h
+index 0a768acf2..f74923108 100644
+--- a/controller/src/beerocks/master/db/station.h
++++ b/controller/src/beerocks/master/db/station.h
+@@ -17,6 +17,7 @@
+ #include <tlvf/AssociationRequestFrame/AssocReqFrame.h>
+ #include <tlvf/common/sMacAddr.h>
+ #include <unordered_map>
++#include <vector>
+ 
+ #include "agent.h"
+ 
+@@ -36,6 +37,55 @@ namespace prplmesh {
+ namespace controller {
+ namespace db {
+ 
++/** Association identity and the old AP's command destination, independent of BSS lifetime. */
++struct AssociationOwner {
++    sMacAddr agent_mac{};
++    sMacAddr bssid{};
++    sMacAddr ap_mld_mac{};
++    sMacAddr radio_mac{};
++    int8_t vap_id = -1;
++    std::vector<sMacAddr> affiliated_bssids;
++
++    bool valid() const;
++    bool same_ap(const AssociationOwner &other) const;
++    bool matches(const sMacAddr &agent, const sMacAddr &reported_bssid) const;
++};
++
++/**
++ * Confirmed association ownership is separate from topology observations and Station::m_bss.
++ * A pending target survives repeated JOINs and a failed send. LEAVE/verified absence completes it.
++ */
++class AssociationOwnership {
++public:
++    struct Cleanup {
++        AssociationOwner target;
++        uint64_t generation;
++        bool requested = false;
++    };
++
++    const AssociationOwner &owner() const { return m_owner; }
++    uint64_t generation() const { return m_generation; }
++    bool connected() const { return m_connected; }
++    const std::vector<Cleanup> &pending_cleanup() const { return m_cleanup; }
++
++    bool allows_report(const AssociationOwner &reported) const;
++    void bootstrap(const AssociationOwner &reported);
++    void refresh(const AssociationOwner &reported);
++    bool confirm(const AssociationOwner &joined);
++    void mark_requested(uint64_t generation, const AssociationOwner &target);
++    bool leave(const sMacAddr &agent, const sMacAddr &bssid);
++
++    // The caller must correlate the reply with a query sent after this generation's JOIN.
++    // An unsolicited snapshot omission alone is not departure evidence.
++    bool confirm_absence(const AssociationOwner &queried_owner, uint64_t generation);
++
++private:
++    AssociationOwner m_owner;
++    uint64_t m_generation = 0;
++    bool m_connected     = false;
++    std::vector<Cleanup> m_cleanup;
++};
++
+ /**
+  * @brief Station struct.
+  *
+@@ -166,6 +216,8 @@ public:
+ 
+     std::string assoc_timestamp;
+ 
++    AssociationOwnership association;
++
+     std::string assoc_event_path; /**< assoc event data model path */
+ 
+     void assign_client_locating_task_id(int new_task_id, bool new_connection);
+diff --git a/controller/src/beerocks/master/son_actions.cpp b/controller/src/beerocks/master/son_actions.cpp
+index a32519744..467c19a88 100644
+--- a/controller/src/beerocks/master/son_actions.cpp
++++ b/controller/src/beerocks/master/son_actions.cpp
+@@ -58,56 +58,45 @@ void son_actions::handle_completed_connection(db &database, ieee1905_1::CmduMess
+     new_event.mac = client_mac;
+     tasks.push_event(database.get_bml_task_id(), bml_task::CONNECTION_CHANGE, &new_event);
+ 
+-    auto new_hostap_mac      = database.get_sta_parent(client_mac);
+-    auto previous_hostap_mac = client->get_previous_bss()
+-                                   ? tlvf::mac_to_string(client->get_previous_bss()->bssid)
+-                                   : network_utils::ZERO_MAC_STRING;
+-    auto hostaps = database.get_active_radios();
+-
+-    hostaps.erase(new_hostap_mac); //next operations will be done only on the other APs
+-
+     if (database.is_sta_wireless(client_mac)) {
+-        LOG(DEBUG) << "node " << client_mac << " is wireless";
+-        /*
+-         * send disassociate request to previous hostap to clear STA mac from its list
+-         */
+-        LOG(DEBUG) << "new_hostap_mac: " << new_hostap_mac << " prev:" << previous_hostap_mac;
+-        if ((!previous_hostap_mac.empty()) &&
+-            (previous_hostap_mac != network_utils::ZERO_MAC_STRING) &&
+-            (!new_hostap_mac.empty()) &&
+-            (new_hostap_mac != network_utils::ZERO_MAC_STRING) &&
+-            (previous_hostap_mac != new_hostap_mac)) {
+-            // Fix B: MLO-aware DISASSOCIATE — skip if new and previous BSSIDs are affiliated
+-            // APs of the same AP MLD on the same agent.
+-            // Without this check, the controller treats each per-link JOIN notification as a
+-            // "roam" and disassociates the previous link, causing an infinite join/leave loop
+-            // for MLO clients (IEEE 802.11be §17.2.6).
+-            bool is_mlo_partner_link = false;
+-            auto new_agent_mac  = database.get_bss_parent_agent(tlvf::mac_from_string(new_hostap_mac));
+-            auto prev_agent_mac = database.get_bss_parent_agent(tlvf::mac_from_string(previous_hostap_mac));
+-            if (new_agent_mac == prev_agent_mac && new_agent_mac != network_utils::ZERO_MAC) {
+-                auto agent = database.m_agents.get(new_agent_mac);
+-                if (agent) {
+-                    for (const auto &ap_mld_entry : agent->ap_mlds) {
+-                        bool found_new = false, found_prev = false;
+-                        for (const auto &affl_ap : ap_mld_entry.second.affiliated_aps) {
+-                            auto bssid_str = tlvf::mac_to_string(affl_ap.second.bssid);
+-                            if (bssid_str == new_hostap_mac)      found_new  = true;
+-                            if (bssid_str == previous_hostap_mac) found_prev = true;
+-                        }
+-                        if (found_new && found_prev) {
+-                            is_mlo_partner_link = true;
+-                            LOG(DEBUG) << "MLO multi-link: skipping DISASSOCIATE for "
+-                                       << previous_hostap_mac << " (MLO partner of "
+-                                       << new_hostap_mac << ")";
+-                            break;
+-                        }
+-                    }
+-                }
++        // Topology JOIN handling saves ownership before add_station() changes the BSS.
++        // Keep the other completed-connection callers working during backhaul discovery.
++        auto bss = client->get_bss();
++        if (!bss) {
++            return;
++        }
++        const bool mlo_client = client->association.owner().ap_mld_mac != network_utils::ZERO_MAC ||
++                                client->sta_mld_configuration.mld_config.sta_mld_mac !=
++                                    network_utils::ZERO_MAC;
++        if (!client->association.owner().valid()) {
++            auto previous = client->get_previous_bss();
++            if (previous) {
++                client->association.bootstrap(database.get_association_owner(
++                    database.get_bss_parent_agent(previous->bssid), previous->bssid, mlo_client));
+             }
+-            if (!is_mlo_partner_link) {
+-                disconnect_client(database, cmdu_tx, client_mac, previous_hostap_mac,
+-                                  eDisconnect_Type_Disassoc, 0);
++        }
++        client->association.confirm(database.get_association_owner(
++            database.get_bss_parent_agent(bss->bssid), bss->bssid, mlo_client));
++
++        // Sending is synchronous. Do not retry an accepted command without a correlated
++        // association token: a late retry could disconnect a client that has returned.
++        for (const auto &cleanup : client->association.pending_cleanup()) {
++            if (cleanup.requested || cleanup.target.same_ap(client->association.owner())) {
++                continue;
++            }
++            LOG(INFO) << "Roam cleanup requested: sta=" << client_mac
++                      << " old_agent=" << cleanup.target.agent_mac
++                      << " old_bssid=" << cleanup.target.bssid
++                      << " new_agent=" << client->association.owner().agent_mac
++                      << " new_bssid=" << client->association.owner().bssid
++                      << " generation=" << cleanup.generation;
++            if (disconnect_client(database, cmdu_tx, client_mac, cleanup.target,
++                                  eDisconnect_Type_Disassoc, 0)) {
++                client->association.mark_requested(cleanup.generation, cleanup.target);
++            } else {
++                LOG(ERROR) << "Roam cleanup send failed: sta=" << client_mac
++                           << " old_agent=" << cleanup.target.agent_mac
++                           << " generation=" << cleanup.generation;
+             }
+         }
+ 
+@@ -239,25 +228,43 @@ void son_actions::disconnect_client(db &database, ieee1905_1::CmduMessageTx &cmd
+                                     eClientDisconnectSource src)
+ {
+ 
+-    auto agent_mac = database.get_bss_parent_agent(tlvf::mac_from_string(bssid));
++    disconnect_client(database, cmdu_tx, client_mac,
++                      database.get_association_owner(
++                          database.get_bss_parent_agent(tlvf::mac_from_string(bssid)),
++                          tlvf::mac_from_string(bssid)),
++                      type, reason, src);
++}
+ 
++bool son_actions::disconnect_client(
++    db &database, ieee1905_1::CmduMessageTx &cmdu_tx, const std::string &client_mac,
++    const prplmesh::controller::db::AssociationOwner &target, eDisconnectType type,
++    uint32_t reason, eClientDisconnectSource src)
++{
++    if (!target.valid() || target.radio_mac == network_utils::ZERO_MAC ||
++        target.vap_id == IFACE_ID_INVALID) {
++        LOG(ERROR) << "Invalid disconnect destination: sta=" << client_mac
++                   << " agent=" << target.agent_mac << " bssid=" << target.bssid
++                   << " radio=" << target.radio_mac << " vap_id=" << int(target.vap_id);
++        return false;
++    }
+     auto request =
+         message_com::create_vs_message<beerocks_message::cACTION_CONTROL_CLIENT_DISCONNECT_REQUEST>(
+             cmdu_tx);
+-
+-    if (request == nullptr) {
++    if (!request) {
+         LOG(ERROR) << "Failed building ACTION_CONTROL_CLIENT_DISCONNECT_REQUEST message!";
+-        return;
++        return false;
+     }
+     request->mac()    = tlvf::mac_from_string(client_mac);
+-    request->vap_id() = database.get_bss_vap_id(tlvf::mac_from_string(bssid));
++    request->vap_id() = target.vap_id;
+     request->type()   = type;
+     request->reason() = reason;
+     request->src()    = src;
+-
+-    const auto parent_radio = database.get_bss_parent_radio(bssid);
+-    son_actions::send_cmdu_to_agent(agent_mac, cmdu_tx, database, parent_radio);
+-    LOG(DEBUG) << "sending DISASSOCIATE request, client " << client_mac << " bssid " << bssid;
++    const bool sent = son_actions::send_cmdu_to_agent(
++        target.agent_mac, cmdu_tx, database, tlvf::mac_to_string(target.radio_mac));
++    LOG(DEBUG) << "sending DISASSOCIATE request, client " << client_mac
++               << " bssid " << target.bssid << " agent=" << target.agent_mac
++               << " sent=" << sent;
++    return sent;
+ }
+ 
+ void son_actions::send_cli_debug_message(db &database, ieee1905_1::CmduMessageTx &cmdu_tx,
+@@ -358,6 +365,10 @@ void son_actions::handle_dead_station(std::string mac, bool reported_by_parent,
+         return;
+     }
+ 
++    if (!reported_by_parent) {
++        return;
++    }
++
+     if (database.is_sta_wireless(mac)) {
+         // If there is running association handling task already, terminate it.
+         int prev_task_id = station->association_handling_task_id;
+@@ -465,7 +476,8 @@ bool son_actions::has_matching_operating_class(
+ }
+ 
+ bool son_actions::send_cmdu_to_agent(const sMacAddr &dest_mac, ieee1905_1::CmduMessageTx &cmdu_tx,
+-                                     db &database, const std::string &radio_mac)
++                                     db &database, const std::string &radio_mac,
++                                     std::function<void(uint16_t)> mid_handler)
+ {
+     // TASK-26: Block non-exception CMDUs to DPP-capable agents before TK is installed.
+     // Exception messages (AP-Autoconfig, DPP frames, EAPOL) are always allowed.
+@@ -512,7 +524,8 @@ bool son_actions::send_cmdu_to_agent(const sMacAddr &dest_mac, ieee1905_1::CmduM
+     }
+ 
+     bool sent =
+-        controller_ctx->send_cmdu_to_broker(cmdu_tx, dest_mac, database.get_local_bridge_mac());
++        controller_ctx->send_cmdu_to_broker(cmdu_tx, dest_mac, database.get_local_bridge_mac(),
++                                              {}, std::move(mid_handler));
+ 
+     if (sent) {
+         database.notify_cmdu_sent(dest_mac, static_cast<uint16_t>(cmdu_tx.getMessageType()));
+@@ -795,7 +808,8 @@ bool son_actions::send_reconfiguration_trigger_to_dpp_agents(ieee1905_1::CmduMes
+ }
+ 
+ bool son_actions::send_topology_query_msg(const sMacAddr &dest_mac,
+-                                          ieee1905_1::CmduMessageTx &cmdu_tx, db &database)
++                                          ieee1905_1::CmduMessageTx &cmdu_tx, db &database,
++                                          std::function<void(uint16_t)> mid_handler)
+ {
+     if (!cmdu_tx.create(0, ieee1905_1::eMessageType::TOPOLOGY_QUERY_MESSAGE)) {
+         LOG(ERROR) << "Failed building TOPOLOGY_QUERY_MESSAGE message!";
+@@ -810,7 +824,7 @@ bool son_actions::send_topology_query_msg(const sMacAddr &dest_mac,
+         tlvProfile2MultiApProfile->profile() =
+             wfa_map::tlvProfile2MultiApProfile::eMultiApProfile::MULTIAP_PROFILE_3;
+     }
+-    return send_cmdu_to_agent(dest_mac, cmdu_tx, database);
++    return send_cmdu_to_agent(dest_mac, cmdu_tx, database, {}, std::move(mid_handler));
+ }
+ 
+ bool son_actions::send_client_association_control(
+diff --git a/controller/src/beerocks/master/son_actions.h b/controller/src/beerocks/master/son_actions.h
+index 645f4ce1b..f44d08488 100644
+--- a/controller/src/beerocks/master/son_actions.h
++++ b/controller/src/beerocks/master/son_actions.h
+@@ -45,6 +45,10 @@ public:
+                                   const std::string &client_mac, const std::string &bssid,
+                                   eDisconnectType type, uint32_t reason,
+                                   eClientDisconnectSource src = eClient_Disconnect_Source_Ignore);
++    static bool disconnect_client(
++        db &database, ieee1905_1::CmduMessageTx &cmdu_tx, const std::string &client_mac,
++        const prplmesh::controller::db::AssociationOwner &target, eDisconnectType type,
++        uint32_t reason, eClientDisconnectSource src = eClient_Disconnect_Source_Ignore);
+     static bool set_radio_active(db &database, task_pool &tasks, std::string hostap_mac,
+                                  const bool active);
+     static void send_cli_debug_message(db &database, ieee1905_1::CmduMessageTx &cmdu_tx,
+@@ -60,7 +64,8 @@ public:
+     static bool has_matching_operating_class(wfa_map::tlvApRadioBasicCapabilities &radio_basic_caps,
+                                              const wireless_utils::sBssInfoConf &bss_info_conf);
+     static bool send_cmdu_to_agent(const sMacAddr &dest_mac, ieee1905_1::CmduMessageTx &cmdu_tx,
+-                                   db &database, const std::string &radio_mac = std::string());
++                                   db &database, const std::string &radio_mac = std::string(),
++                                   std::function<void(uint16_t)> mid_handler = {});
+     static bool send_ap_config_renew_msg(ieee1905_1::CmduMessageTx &cmdu_tx, db &database);
+     // CLI "trigger_ap_config_renew"-only variant: unicasts farthest-agent-first, nearest-last,
+     // then sends the multicast renew last as a backstop. See son_actions.cpp for rationale.
+@@ -91,7 +96,8 @@ public:
+                                                            db &database,
+                                                            bool skip_local_agent = false);
+     static bool send_topology_query_msg(const sMacAddr &dest_mac,
+-                                        ieee1905_1::CmduMessageTx &cmdu_tx, db &database);
++                                        ieee1905_1::CmduMessageTx &cmdu_tx, db &database,
++                                        std::function<void(uint16_t)> mid_handler = {});
+ 
+     static int start_btm_request_task(db &database, ieee1905_1::CmduMessageTx &cmdu_tx,
+                                       task_pool &tasks, const bool &disassoc_imminent,
+diff --git a/controller/src/beerocks/master/tasks/topology_task.cpp b/controller/src/beerocks/master/tasks/topology_task.cpp
+index b0a8556b7..f30f297fa 100644
+--- a/controller/src/beerocks/master/tasks/topology_task.cpp
++++ b/controller/src/beerocks/master/tasks/topology_task.cpp
+@@ -48,7 +48,212 @@ topology_task::topology_task(db &database_, ieee1905_1::CmduMessageTx &cmdu_tx_,
+ {
+ }
+ 
+-void topology_task::work() {}
++void topology_task::work()
++{
++    const auto now = std::chrono::steady_clock::now();
++    for (auto it = m_association_revalidation.begin(); it != m_association_revalidation.end();) {
++        if (now >= it->second.deadline) {
++            LOG(WARNING) << "Association revalidation expired: sta=" << it->first
++                         << " generation=" << it->second.generation;
++            // A timeout is never evidence of a different serving AP.
++            it = m_association_revalidation.erase(it);
++        } else {
++            ++it;
++        }
++    }
++}
++
++void topology_task::request_association_revalidation(
++    const sMacAddr &sta_mac, const prplmesh::controller::db::AssociationOwner &candidate)
++{
++    auto station = database.m_stations.get(sta_mac);
++    if (!station || !station->association.owner().valid() || !candidate.valid()) {
++        return;
++    }
++    const auto now = std::chrono::steady_clock::now();
++    auto pending = m_association_revalidation.find(sta_mac);
++    if (pending != m_association_revalidation.end() &&
++        pending->second.generation == station->association.generation() &&
++        now < pending->second.deadline) {
++        return;
++    }
++    sAssociationRevalidation query;
++    query.candidate     = candidate;
++    query.generation    = station->association.generation();
++    query.owner_absent  = !station->association.connected();
++    query.deadline      = now + std::chrono::seconds(10);
++    m_association_revalidation[sta_mac] = query;
++
++    auto &pending_query = m_association_revalidation.at(sta_mac);
++    if (!send_revalidation_query(station->association.owner().agent_mac,
++                                 pending_query.owner_mid)) {
++        m_association_revalidation.erase(sta_mac);
++        return;
++    }
++    if (!station->association.owner().same_ap(candidate) &&
++        !send_revalidation_query(candidate.agent_mac, pending_query.candidate_mid)) {
++        m_association_revalidation.erase(sta_mac);
++    }
++}
++
++bool topology_task::send_revalidation_query(const sMacAddr &agent,
++                                            std::shared_ptr<uint16_t> &mid)
++{
++    mid = std::make_shared<uint16_t>(0);
++    const std::weak_ptr<uint16_t> pending_mid = mid;
++    const bool sent = son_actions::send_topology_query_msg(
++        agent, cmdu_tx, database, [pending_mid](uint16_t assigned_mid) {
++            auto current = pending_mid.lock();
++            if (current) {
++                *current = assigned_mid;
++            }
++        });
++    if (!sent) {
++        LOG(WARNING) << "Association revalidation query send failed: agent=" << agent;
++        mid.reset();
++    }
++    return sent;
++}
++
++void topology_task::process_association_revalidation(ieee1905_1::CmduMessageRx &cmdu_rx,
++                                                     Agent &agent, const sMacAddr &src_mac)
++{
++    m_revalidated_stations.clear();
++    auto information = cmdu_rx.getClass<ieee1905_1::tlvDeviceInformation>();
++    if (cmdu_rx.getMessageType() != ieee1905_1::eMessageType::TOPOLOGY_RESPONSE_MESSAGE ||
++        src_mac != agent.al_mac || !information || information->mac() != src_mac) {
++        return;
++    }
++    auto associated = cmdu_rx.getClass<wfa_map::tlvAssociatedClients>();
++    // A complete response may omit Associated Clients when no clients remain.
++    // Without operational BSS information this is an incomplete observation.
++    if (!cmdu_rx.getClass<wfa_map::tlvApOperationalBSS>()) {
++        return;
++    }
++    const auto aliases = database.association_sta_mac_map();
++    auto resolve = [&](const sMacAddr &mac) {
++        auto alias = aliases.find(mac);
++        return alias == aliases.end() ? mac : alias->second;
++    };
++    std::unordered_map<sMacAddr, std::unordered_set<sMacAddr>> reported;
++    for (size_t i = 0; associated && i < associated->bss_list_length(); ++i) {
++        auto bss = associated->bss_list(i);
++        if (!std::get<0>(bss)) {
++            return;
++        }
++        for (size_t j = 0; j < std::get<1>(bss).clients_associated_list_length(); ++j) {
++            auto client = std::get<1>(bss).clients_associated_list(j);
++            if (!std::get<0>(client)) {
++                return;
++            }
++            reported[resolve(std::get<1>(client).mac())].insert(std::get<1>(bss).bssid());
++        }
++    }
++    for (const auto &mld : cmdu_rx.getClassList<wfa_map::tlvAssociatedStaMldConfigurationReport>()) {
++        if (mld->sta_mld_mac_addr() == network_utils::ZERO_MAC ||
++            mld->ap_mld_mac_addr() == network_utils::ZERO_MAC) {
++            return;
++        }
++        for (size_t i = 0; i < mld->num_affiliated_sta(); ++i) {
++            if (!std::get<0>(mld->affiliated_sta(i))) {
++                return;
++            }
++        }
++        reported[resolve(mld->sta_mld_mac_addr())].insert(mld->ap_mld_mac_addr());
++    }
++    const auto now = std::chrono::steady_clock::now();
++    for (auto it = m_association_revalidation.begin(); it != m_association_revalidation.end();) {
++        auto station = database.m_stations.get(it->first);
++        auto &query  = it->second;
++        if (!station || query.generation != station->association.generation() ||
++            now >= query.deadline) {
++            it = m_association_revalidation.erase(it);
++            continue;
++        }
++        auto has_station = [&](const prplmesh::controller::db::AssociationOwner &owner) {
++            auto entry = reported.find(station->mac);
++            return entry != reported.end() &&
++                   std::any_of(entry->second.begin(), entry->second.end(), [&](const auto &ap) {
++                       return owner.matches(agent.al_mac, ap);
++                   });
++        };
++        const auto owner = station->association.owner();
++        if (agent.al_mac == owner.agent_mac && query.owner_mid && *query.owner_mid != 0 &&
++            cmdu_rx.getMessageId() == *query.owner_mid) {
++            if (has_station(owner)) {
++                if (owner.same_ap(query.candidate)) {
++                    if (!station->association.connected()) {
++                        station->association.confirm(owner);
++                        m_revalidated_stations.insert(station->mac);
++                    }
++                    it = m_association_revalidation.erase(it);
++                    continue;
++                }
++                ++it;
++                continue;
++            }
++            query.owner_absent = true;
++            const bool was_connected = station->association.connected();
++            if (station->association.confirm_absence(owner, query.generation)) {
++                if (was_connected) {
++                    database.notify_sta_disconnection(tlvf::mac_to_string(station->mac),
++                    wfa_map::tlvProfile2ReasonCode::UNSPECIFIED_REASON,
++                    tlvf::mac_to_string(owner.ap_mld_mac != network_utils::ZERO_MAC
++                                            ? owner.ap_mld_mac : owner.bssid));
++                }
++                son_actions::handle_dead_station(tlvf::mac_to_string(station->mac), true,
++                                                 database, tasks);
++                database.dm_remove_sta(*station);
++                auto parent = station->get_bss();
++                if (parent) {
++                    for (auto connected = parent->connected_stations.begin();
++                         connected != parent->connected_stations.end();) {
++                        const auto key = connected->first;
++                        ++connected;
++                        if (resolve(key) == station->mac) {
++                            parent->connected_stations.erase(key);
++                        }
++                    }
++                }
++                LOG(INFO) << "Association departure confirmed by fresh topology reply: sta="
++                          << station->mac << " agent=" << owner.agent_mac
++                          << " generation=" << query.generation;
++            }
++            if (owner.same_ap(query.candidate)) {
++                it = m_association_revalidation.erase(it);
++                continue;
++            }
++            // Consume this owner reply once. A duplicate must not replace the
++            // fresh candidate MID while its response is still in flight.
++            query.owner_mid.reset();
++            // Query the candidate again after departure was established. Neither a cached
++            // capability frame nor an earlier unsolicited topology report proves ownership.
++            if (!send_revalidation_query(query.candidate.agent_mac, query.candidate_mid)) {
++                it = m_association_revalidation.erase(it);
++                continue;
++            }
++        } else if (agent.al_mac == query.candidate.agent_mac &&
++                   query.candidate_mid && *query.candidate_mid != 0 &&
++                   cmdu_rx.getMessageId() == *query.candidate_mid && query.owner_absent &&
++                   has_station(query.candidate)) {
++            auto candidate = database.get_association_owner(
++                query.candidate.agent_mac, query.candidate.bssid,
++                query.candidate.ap_mld_mac != network_utils::ZERO_MAC);
++            if (!candidate.valid()) {
++                it = m_association_revalidation.erase(it);
++                continue;
++            }
++            station->association.confirm(candidate);
++            m_revalidated_stations.insert(station->mac);
++            LOG(INFO) << "Association recovered from fresh topology replies: sta=" << station->mac
++                      << " old_agent=" << owner.agent_mac << " new_agent=" << candidate.agent_mac
++                      << " generation=" << station->association.generation();
++            it = m_association_revalidation.erase(it);
++            continue;
++        }
++        ++it;
++    }
++}
+ 
+ bool topology_task::handle_ieee1905_1_msg(const sMacAddr &src_mac,
+                                           ieee1905_1::CmduMessageRx &cmdu_rx)
+@@ -386,11 +591,22 @@ bool topology_task::handle_topology_response(const sMacAddr &src_mac,
+                 }
+             }
+             auto removed = radio->bsses.keep_new_remove_old();
++            std::unordered_map<sMacAddr, sMacAddr> aliases;
++            if (!removed.empty()) {
++                aliases = database.association_sta_mac_map();
++            }
+             for (const auto &bss : removed) {
+-                // Remove all clients from that vap
++                // The BSS is gone from the radio, so the Associated Clients omission
++                // handling cannot see its stations. Apply the same rule here: owned
++                // stations are revalidated, stations without an owner are removed.
++                // Copy first: removal erases from bss->connected_stations.
++                std::vector<sMacAddr> clients;
+                 for (const auto &client : bss->connected_stations) {
+-                    son_actions::handle_dead_station(tlvf::mac_to_string(client.first), true,
+-                                                     database, tasks);
++                    auto alias = aliases.find(client.first);
++                    clients.push_back(alias == aliases.end() ? client.first : alias->second);
++                }
++                for (const auto &client : clients) {
++                    handle_omitted_station(src_mac, client, bss->bssid);
+                 }
+ 
+                 // Remove the vap from DB
+@@ -767,6 +983,7 @@ bool topology_task::handle_topology_response(const sMacAddr &src_mac,
+      * that absence is exactly the case in which its leftover STAMLD instances have
+      * to be removed.  Gating this call on the TLV being present leaked a STAMLD
+      * object for every client that roamed off an agent. */
++    process_association_revalidation(cmdu_rx, *agent, src_mac);
+     handle_assoc_sta_mld_configuration_tlv(cmdu_rx, *agent);
+ 
+     // Parse MLD Structure TLVs (0xe3): log the MLD structure reported by the agent.
+@@ -817,6 +1034,10 @@ static bool sta_mld_left_agent(son::db &database, const sMacAddr &sta_mld_mac,
+     if (!station) {
+         return true;
+     }
++    if (station->association.owner().valid()) {
++        return !station->association.connected() ||
++               station->association.owner().agent_mac != agent_al_mac;
++    }
+ 
+     auto bss = station->get_bss();
+     if (!bss) {
+@@ -884,6 +1105,34 @@ void topology_task::handle_assoc_sta_mld_configuration_tlv(ieee1905_1::CmduMessa
+             affiliated_sta_vector.push_back(affiliated_sta);
+         }
+ 
++        auto station = database.m_stations.get(assoc_sta_mld_conf_tlv->sta_mld_mac_addr());
++        auto reported_owner = database.get_association_owner(
++            agent.al_mac, assoc_sta_mld_conf_tlv->ap_mld_mac_addr(), true);
++        // The STA report itself supplies explicit MLO affiliation when AP configuration
++        // arrived out of order. This also permits a same-AP legacy->MLO classification update.
++        reported_owner.ap_mld_mac = assoc_sta_mld_conf_tlv->ap_mld_mac_addr();
++        for (const auto &link : affiliated_sta_vector) {
++            reported_owner.affiliated_bssids.push_back(link.bssid);
++        }
++        if (station && !station->association.owner().valid()) {
++            auto parent = station->get_bss();
++            if (parent) {
++                station->association.bootstrap(database.get_association_owner(
++                    database.get_bss_parent_agent(parent->bssid), parent->bssid, true));
++            }
++        }
++        if (station && station->association.owner().valid() &&
++            !station->association.connected()) {
++            request_association_revalidation(station->mac, reported_owner);
++            continue;
++        }
++        if (station && !station->association.allows_report(reported_owner)) {
++            request_association_revalidation(station->mac, reported_owner);
++            continue;
++        }
++        if (station) {
++            station->association.refresh(reported_owner);
++        }
+         if (!database.update_assoc_sta_mld(agent, assoc_sta_mld_conf_tlv->sta_mld_mac_addr(),
+                                            assoc_sta_mld_conf_tlv->ap_mld_mac_addr(),
+                                            affiliated_sta_vector, mld_mode)) {
+@@ -898,15 +1147,17 @@ void topology_task::handle_assoc_sta_mld_configuration_tlv(ieee1905_1::CmduMessa
+      * agent; anything else (a report racing ahead of the agent's own MLD bookkeeping,
+      * or an agent that omits the TLV altogether) keeps its instance, so the DM does
+      * not churn STAMLD indices on every topology poll. */
+-    if (!reports_present) {
+-        for (auto &ap_mld : agent.ap_mlds) {
+-            for (const auto &sta_mld : ap_mld.second.sta_mlds) {
+-                if (!sta_mld.second) {
+-                    continue;
+-                }
+-                if (!sta_mld_left_agent(database, sta_mld.second->mac, agent.al_mac)) {
+-                    ap_mld.second.sta_mlds.keep_new(sta_mld.first);
+-                }
++    for (auto &ap_mld : agent.ap_mlds) {
++        for (const auto &sta_mld : ap_mld.second.sta_mlds) {
++            if (!sta_mld.second) {
++                continue;
++            }
++            auto station = database.m_stations.get(sta_mld.first);
++            const bool confirmed_here = station && station->association.connected() &&
++                station->association.owner().matches(agent.al_mac, ap_mld.first);
++            if (confirmed_here || (!reports_present &&
++                !sta_mld_left_agent(database, sta_mld.second->mac, agent.al_mac))) {
++                ap_mld.second.sta_mlds.keep_new(sta_mld.first);
+             }
+         }
+     }
+@@ -940,10 +1191,32 @@ bool topology_task::handle_associated_clients_tlv(ieee1905_1::CmduMessageRx &cmd
+ {
+     auto assoc_client_tlv = cmdu_rx.getClass<wfa_map::tlvAssociatedClients>();
+     if (!assoc_client_tlv) {
+-        LOG(DEBUG) << "tlvAssociatedClients not present";
+-        return true;
++        // An agent omits Associated Clients when no client remains. With operational
++        // BSS information the response is complete, so it is an empty snapshot: the
++        // omission handling below must still run, or a station whose LEAVE was lost
++        // stays connected forever. Without it the observation is incomplete.
++        if (!cmdu_rx.getClass<wfa_map::tlvApOperationalBSS>()) {
++            LOG(DEBUG) << "tlvAssociatedClients not present";
++            return true;
++        }
++        LOG(DEBUG) << "tlvAssociatedClients not present, treating as no clients: agent="
++                   << agent.al_mac;
+     }
+ 
++    const auto aliases = database.association_sta_mac_map();
++    auto resolve = [&](const sMacAddr &mac) {
++        auto alias = aliases.find(mac);
++        return alias == aliases.end() ? mac : alias->second;
++    };
++    auto snapshot_ap = [&](const sMacAddr &sta_mac, const sMacAddr &bssid) {
++        auto station = database.m_stations.get(sta_mac);
++        const bool mlo = station &&
++            (station->association.owner().ap_mld_mac != network_utils::ZERO_MAC ||
++             station->sta_mld_configuration.mld_config.sta_mld_mac != network_utils::ZERO_MAC);
++        const auto owner = database.get_association_owner(agent.al_mac, bssid, mlo);
++        return owner.ap_mld_mac != network_utils::ZERO_MAC ? owner.ap_mld_mac : bssid;
++    };
++
+     // map of stations mac -> bssid it is connected to
+     std::unordered_map<sMacAddr, sMacAddr> previous_connected;
+     for (auto &radio_pair : agent.radios) {
+@@ -951,146 +1224,181 @@ bool topology_task::handle_associated_clients_tlv(ieee1905_1::CmduMessageRx &cmd
+         for (auto &bss_pair : radio->bsses) {
+             std::shared_ptr<Agent::sRadio::sBss> &bss = bss_pair.second;
+             for (auto &connected_pair : bss->connected_stations) {
+-                previous_connected.insert({connected_pair.first, bss->bssid});
++                const auto mac = resolve(connected_pair.first);
++                previous_connected.insert({mac, snapshot_ap(mac, bss->bssid)});
+             }
+         }
+     }
+ 
+     // map of stations mac -> bssid it is connected to
+     std::unordered_map<sMacAddr, sMacAddr> current_connected;
+-    for (int i = 0; i < assoc_client_tlv->bss_list_length(); i++) {
+-        wfa_map::cBssInfo &bss = std::get<1>(assoc_client_tlv->bss_list(i));
++    for (int i = 0; assoc_client_tlv && i < assoc_client_tlv->bss_list_length(); i++) {
++        auto bss_tuple = assoc_client_tlv->bss_list(i);
++        if (!std::get<0>(bss_tuple)) {
++            return false;
++        }
++        wfa_map::cBssInfo &bss = std::get<1>(bss_tuple);
+         for (int j = 0; j < bss.clients_associated_list_length(); j++) {
+-            wfa_map::cClientInfo &client    = std::get<1>(bss.clients_associated_list(j));
+-            current_connected[client.mac()] = bss.bssid();
++            auto client_tuple = bss.clients_associated_list(j);
++            if (!std::get<0>(client_tuple)) {
++                return false;
++            }
++            wfa_map::cClientInfo &client = std::get<1>(client_tuple);
++            const auto mac = resolve(client.mac());
++            current_connected[mac] = snapshot_ap(mac, bss.bssid());
+         }
+     }
+ 
+-    // Add stations that where not present before
+-    for (std::pair<sMacAddr, sMacAddr> connected_pair : current_connected) {
+-        sMacAddr mac   = connected_pair.first;
+-        sMacAddr bssid = connected_pair.second;
+-        if (previous_connected.find(mac) != previous_connected.end()) {
++    // A snapshot is an observation, not a JOIN. It cannot replace a known owner or
++    // the old AP cleanup target. Unknown stations can still be discovered after restart.
++    for (const auto &connection : current_connected) {
++        auto station = database.m_stations.get(connection.first);
++        const bool mlo_client = station &&
++            (station->association.owner().ap_mld_mac != network_utils::ZERO_MAC ||
++             station->sta_mld_configuration.mld_config.sta_mld_mac != network_utils::ZERO_MAC);
++        auto reported = database.get_association_owner(agent.al_mac, connection.second, mlo_client);
++        if (!reported.valid()) {
++            LOG(WARNING) << "Unresolved snapshot association: sta=" << connection.first
++                         << " agent=" << agent.al_mac << " ap=" << connection.second;
+             continue;
+         }
+-
+-        // Guard against stale TOPOLOGY_RESPONSE from a PREVIOUS parent agent.
+-        //
+-        // previous_connected/current_connected above are scoped to THIS agent's own
+-        // radios/BSSes only (built from agent.radios).  If this bSTA had never been
+-        // associated to THIS agent's BSSes before, it looks like a brand-new station
+-        // from this agent's point of view -- even if the controller's global database
+-        // already has it correctly associated with a DIFFERENT agent (e.g. it moved
+-        // there via a TOPOLOGY_NOTIFICATION some time ago, but this agent's own
+-        // TOPOLOGY_RESPONSE association table is stale/out-of-date and still lists it).
+-        //
+-        // Without this guard, such a stale report is misclassified as "new station"
+-        // (rather than "moved BSS", which already has this guard) and unconditionally
+-        // overwrites the correct, already-established BSS/agent association with wrong
+-        // stale data - causing a wrong StationConnected NBAPI event and wrong
+-        // ServingBSSID in the backhaul DM.
+-        auto existing_sta_ptr = database.get_station(mac);
+-        if (existing_sta_ptr && existing_sta_ptr->is_bSta()) {
+-            auto existing_bss = existing_sta_ptr->get_bss();
+-            if (existing_bss) {
+-                auto existing_bss_agent = database.get_agent_by_bssid(existing_bss->bssid);
+-                if (existing_bss_agent && existing_bss_agent->al_mac != agent.al_mac) {
+-                    LOG(WARNING) << "Stale TOPOLOGY_RESPONSE 'new station' report suppressed:"
+-                                 << " sta_mac=" << mac
+-                                 << " DB already has it on agent=" << existing_bss_agent->al_mac
+-                                 << " bssid=" << existing_bss->bssid
+-                                 << " but stale TOPOLOGY_RESPONSE from agent=" << agent.al_mac
+-                                 << " claims bssid=" << bssid;
+-                    continue;
+-                }
++        if (station && !station->association.owner().valid()) {
++            auto parent = station->get_bss();
++            if (parent) {
++                station->association.bootstrap(database.get_association_owner(
++                    database.get_bss_parent_agent(parent->bssid), parent->bssid, mlo_client));
+             }
+         }
+-
+-        database.add_station(agent.al_mac, mac, bssid);
+-    }
+-
+-    // Remove previously connected stations that are not connected anymore
+-    for (std::pair<sMacAddr, sMacAddr> prev_connection : previous_connected) {
+-        sMacAddr sta_mac = prev_connection.first;
+-        if (current_connected.find(sta_mac) == current_connected.end()) {
+-            // Guard against a stale TOPOLOGY_RESPONSE from a PREVIOUS parent agent.
+-            //
+-            // previous_connected/current_connected above are scoped to THIS agent's own
+-            // radios/BSSes only. If the STA has already moved to a DIFFERENT agent (e.g.
+-            // via a TOPOLOGY_NOTIFICATION steer completed after this agent's stale
+-            // TOPOLOGY_RESPONSE was generated but before it was processed here), it is
+-            // correctly absent from this agent's fresh association list -- but that just
+-            // means it left THIS agent, not that it disconnected. Without this guard the
+-            // STA's DM entry is deleted out from under its new, correct agent/BSS.
+-            auto sta = database.get_station(sta_mac);
+-            if (sta) {
+-                auto bss       = sta->get_bss();
+-                auto bss_agent = bss ? database.get_agent_by_bssid(bss->bssid) : nullptr;
+-                if (bss_agent && bss_agent->al_mac != agent.al_mac) {
+-                    LOG(WARNING) << "Stale TOPOLOGY_RESPONSE 'station disconnected' report"
+-                                 << " suppressed: sta_mac=" << sta_mac
+-                                 << " DB already has it on agent=" << bss_agent->al_mac
+-                                 << " bssid=" << bss->bssid
+-                                 << " but stale TOPOLOGY_RESPONSE from agent=" << agent.al_mac
+-                                 << " no longer lists it";
+-                    continue;
++        if (station && station->association.owner().valid() &&
++            !station->association.connected()) {
++            request_association_revalidation(connection.first, reported);
++            continue;
++        }
++        if (station && !station->association.allows_report(reported)) {
++            LOG(WARNING) << "Conflicting topology association deferred: sta=" << connection.first
++                         << " reporting_agent=" << agent.al_mac << " bssid=" << connection.second
++                         << " owner=" << station->association.owner().agent_mac
++                         << " generation=" << station->association.generation();
++            request_association_revalidation(connection.first, reported);
++            continue;
++        }
++        auto previous = previous_connected.find(connection.first);
++        if (previous == previous_connected.end() || previous->second != connection.second ||
++            m_revalidated_stations.count(connection.first)) {
++            station = database.add_station(agent.al_mac, connection.first, reported.bssid);
++            if (station) {
++                station->association.bootstrap(reported);
++                if (m_revalidated_stations.count(connection.first)) {
++                    son_actions::handle_completed_connection(
++                        database, cmdu_tx, tasks, tlvf::mac_to_string(connection.first));
+                 }
+             }
+-
+-            son_actions::handle_dead_station(tlvf::mac_to_string(sta_mac), true, database, tasks);
+-            if (sta) {
+-                database.dm_remove_sta(*sta);
+-                database.remove_sta(sta_mac);
+-            }
+         }
+     }
+ 
+-    // Move stations that reconnected to another BSS
+-    for (std::pair<sMacAddr, sMacAddr> connected_pair : current_connected) {
+-        sMacAddr sta_mac       = connected_pair.first;
+-        sMacAddr current_bssid = connected_pair.second;
+-        auto prev_connected_it = previous_connected.find(sta_mac);
+-        if (prev_connected_it == previous_connected.end()) {
+-            continue;
++    // A BSS missing from a complete response was already dropped from the radio, so
++    // its stations are not in previous_connected. The first omission is handled when
++    // the BSS is removed; if that revalidation failed to send or expired, offer a
++    // confirmed owner on a vanished BSS again here. Retries back off exponentially
++    // per owner generation, so an owner that keeps being reported present cannot
++    // drive a query loop, and failed sends during an outage do not end recovery.
++    if (cmdu_rx.getClass<wfa_map::tlvApOperationalBSS>()) {
++        const auto now = std::chrono::steady_clock::now();
++        std::unordered_set<sMacAddr> live_bssids;
++        for (const auto &radio_pair : agent.radios) {
++            for (const auto &bss_pair : radio_pair.second->bsses) {
++                live_bssids.insert(bss_pair.second->bssid);
++            }
+         }
+-
+-        sMacAddr old_bssid = prev_connected_it->second;
+-        if (old_bssid == current_bssid) {
+-            continue;
++        for (auto it = m_vanished_owner_retries.begin(); it != m_vanished_owner_retries.end();) {
++            auto station = database.m_stations.get(it->first);
++            if (!station || !station->association.owner().valid() ||
++                station->association.generation() != it->second.generation) {
++                it = m_vanished_owner_retries.erase(it);
++            } else {
++                ++it;
++            }
+         }
+-
+-        // Guard against stale TOPOLOGY_RESPONSE: if this station is a backhaul STA
+-        // and its current BSS in the DB belongs to a different agent than the one
+-        // sending this TOPOLOGY_RESPONSE, the response is stale (the bSTA has already
+-        // moved to a new parent agent via a TOPOLOGY_NOTIFICATION).  Applying the
+-        // stale move would fire a wrong StationConnected NBAPI event and overwrite
+-        // the correct ServingBSSID in the backhaul DM.
+-        //
+-        // Root cause: in MLD setups the previous parent agent still has the bSTA in
+-        // its associated_clients list (DISASSOCIATE not yet processed) when it sends
+-        // its TOPOLOGY_RESPONSE, causing handle_associated_clients_tlv to detect a
+-        // spurious "BSS move" back to the old parent.
+-        auto sta_ptr = database.get_station(sta_mac);
+-        if (sta_ptr && sta_ptr->is_bSta()) {
+-            auto current_bss_agent = database.get_agent_by_bssid(old_bssid);
+-            if (current_bss_agent &&
+-                current_bss_agent->al_mac != agent.al_mac) {
+-                LOG(WARNING) << "Stale TOPOLOGY_RESPONSE bSTA move suppressed:"
+-                             << " sta_mac=" << sta_mac
+-                             << " DB has it on agent=" << current_bss_agent->al_mac
+-                             << " bssid=" << old_bssid
+-                             << " but TOPOLOGY_RESPONSE from agent=" << agent.al_mac
+-                             << " claims bssid=" << current_bssid;
++        for (const auto &entry : database.m_stations) {
++            if (!entry.second) {
++                continue;
++            }
++            const auto &owner = entry.second->association.owner();
++            if (!owner.valid() || owner.agent_mac != agent.al_mac ||
++                live_bssids.count(owner.bssid) || previous_connected.count(entry.first) ||
++                current_connected.count(entry.first) ||
++                m_association_revalidation.count(entry.first)) {
++                continue;
++            }
++            auto &retry = m_vanished_owner_retries[entry.first];
++            if (retry.attempts == 0 ||
++                retry.generation != entry.second->association.generation()) {
++                retry              = {};
++                retry.generation   = entry.second->association.generation();
++                retry.next_allowed = now;
++            }
++            if (now < retry.next_allowed) {
+                 continue;
+             }
++            uint32_t delay_sec = VANISHED_OWNER_RETRY_MAX_SEC;
++            if (retry.attempts < 5) {
++                delay_sec = VANISHED_OWNER_RETRY_BASE_SEC << retry.attempts;
++                if (delay_sec > VANISHED_OWNER_RETRY_MAX_SEC) {
++                    delay_sec = VANISHED_OWNER_RETRY_MAX_SEC;
++                }
++            }
++            retry.next_allowed = now + std::chrono::seconds(delay_sec);
++            ++retry.attempts;
++            LOG(DEBUG) << "Owner BSS vanished, retrying omission: sta=" << entry.first
++                       << " agent=" << agent.al_mac << " bssid=" << owner.bssid
++                       << " attempt=" << retry.attempts;
++            previous_connected.emplace(entry.first, owner.bssid);
+         }
++    }
+ 
+-        database.add_station(agent.al_mac, sta_mac, current_bssid);
++    for (const auto &previous : previous_connected) {
++        if (current_connected.count(previous.first)) {
++            continue;
++        }
++        handle_omitted_station(agent.al_mac, previous.first, previous.second);
+     }
+ 
+     return true;
+ }
+ 
++void topology_task::handle_omitted_station(const sMacAddr &agent_mac, const sMacAddr &sta_mac,
++                                           const sMacAddr &previous_ap)
++{
++    auto station = database.m_stations.get(sta_mac);
++    if (!station) {
++        return;
++    }
++    if (station->association.owner().valid() &&
++        !station->association.owner().matches(agent_mac, previous_ap)) {
++        return;
++    }
++    auto parent = station->get_bss();
++    // A parent that is the omitted BSS itself is on this agent, even when that BSS
++    // has already been dropped from the radio and can no longer be looked up.
++    if (parent && parent->bssid != previous_ap &&
++        database.get_bss_parent_agent(parent->bssid) != agent_mac) {
++        return;
++    }
++    // A response may have been built before a newer JOIN. Retain the confirmed
++    // owner and old-AP cleanup history until a generation-correlated query verifies
++    // this omission. Genuine parent LEAVE notifications still depart immediately.
++    if (station->association.owner().valid()) {
++        request_association_revalidation(sta_mac, station->association.owner());
++        return;
++    }
++    son_actions::handle_dead_station(tlvf::mac_to_string(sta_mac), true, database, tasks);
++    database.dm_remove_sta(*station);
++    if (parent) {
++        parent->connected_stations.erase(sta_mac);
++    }
++    database.remove_sta(sta_mac);
++}
++
+ void topology_task::handle_vbss_configuration_tlv(
+     const sMacAddr &src_mac, std::shared_ptr<wfa_map::VbssConfigurationReport> config_report_tlv)
+ {
+@@ -1297,10 +1605,10 @@ bool topology_task::handle_topology_notification(const sMacAddr &src_mac,
+         }
+     }
+ 
+-    auto &client_mac    = client_association_event_tlv->client_mac();
++    auto client_mac = database.resolve_association_sta_mac(client_association_event_tlv->client_mac());
+     auto client_mac_str = tlvf::mac_to_string(client_mac);
+ 
+-    auto &bssid    = client_association_event_tlv->bssid();
++    auto bssid    = client_association_event_tlv->bssid();
+     auto bssid_str = tlvf::mac_to_string(bssid);
+ 
+     auto association_event = client_association_event_tlv->association_event();
+@@ -1311,6 +1619,37 @@ bool topology_task::handle_topology_notification(const sMacAddr &src_mac,
+               << ", client_mac=" << client_mac_str << ", bssid=" << bssid_str;
+ 
+     if (client_connected) {
++        const auto reported_bssid = bssid;
++        const auto initial_owner = database.get_association_owner(src_mac, reported_bssid);
++        auto joining_bss = database.get_bss(initial_owner.bssid, src_mac);
++        if (!joining_bss || !initial_owner.valid() || client_mac == network_utils::ZERO_MAC) {
++            LOG(ERROR) << "Invalid association source: agent=" << src_mac << " bssid=" << bssid;
++            return false;
++        }
++        auto existing = database.m_stations.add(client_mac);
++        bool mlo_client = initial_owner.ap_mld_mac != network_utils::ZERO_MAC ||
++                          existing->association.owner().ap_mld_mac != network_utils::ZERO_MAC ||
++                          existing->sta_mld_configuration.mld_config.sta_mld_mac !=
++                              network_utils::ZERO_MAC;
++        auto joining_agent = database.m_agents.get(src_mac);
++        if (joining_agent) {
++            for (const auto &ap_mld : joining_agent->ap_mlds) {
++                mlo_client |= bool(ap_mld.second.sta_mlds.get(client_mac));
++            }
++        }
++        if (!existing->association.owner().valid()) {
++            auto old_bss = existing->get_bss();
++            if (old_bss) {
++                existing->association.bootstrap(database.get_association_owner(
++                    database.get_bss_parent_agent(old_bss->bssid), old_bss->bssid, mlo_client));
++            }
++        }
++        const auto joining_owner = database.get_association_owner(src_mac, reported_bssid, mlo_client);
++        existing->association.confirm(joining_owner);
++        bssid = joining_owner.bssid;
++        bssid_str = tlvf::mac_to_string(bssid);
++        m_association_revalidation.erase(client_mac);
++
+         //add or update node parent
+         bool dm_reused = false;
+         auto client = database.add_station(src_mac, client_mac, bssid, &dm_reused);
+@@ -1581,6 +1920,47 @@ bool topology_task::handle_topology_notification(const sMacAddr &src_mac,
+         son_actions::handle_completed_connection(database, cmdu_tx, tasks, client_mac_str);
+ 
+     } else {
++        auto client = database.get_station(tlvf::mac_from_string(client_mac_str));
++        if (!client) {
++            LOG(ERROR) << "Station " << client_mac_str << " not found";
++            return false;
++        }
++
++        /*
++            TODO: Reason code should come from Client Disassociation Stats message in
++                    reason Code TLV but since we do not have this data Reason Code
++                    set to 1 (UNSPECIFIED_REASON - IEEE802.11-16, Table 9.45).
++                    Should be fixed after PPM-864.
++            TODO: ReasonCode should be tested after PPM-1905 for nl80211 platforms.
++        */
++        uint16_t reason_code = (vs_tlv)
++                                   ? vs_tlv->disconnect_reason()
++                                   : (uint16_t)wfa_map::tlvProfile2ReasonCode::UNSPECIFIED_REASON;
++        auto owner = client->association.owner();
++        if (client_association_event_tlv->client_mac() != client_mac ||
++            (owner.ap_mld_mac != network_utils::ZERO_MAC && bssid != owner.ap_mld_mac &&
++             owner.matches(src_mac, bssid))) {
++            // A link-level LEAVE must not disconnect the remaining MLD links. Our agent
++            // reports the STA/AP MLD identities only after every local affiliate is gone.
++            if (owner.matches(src_mac, bssid)) {
++                request_association_revalidation(client_mac, owner);
++            }
++            LOG(INFO) << "Affiliated-link LEAVE deferred to membership revalidation: sta="
++                      << client_mac << " agent=" << src_mac << " bssid=" << bssid;
++            return true;
++        }
++        bool reported_by_parent = owner.valid()
++                                      ? client->association.leave(src_mac, bssid)
++                                      : (client->get_bss() &&
++                                         client->get_bss()->bssid == bssid &&
++                                         database.get_bss_parent_agent(bssid) == src_mac);
++        if (!reported_by_parent) {
++            LOG(INFO) << "Old-AP LEAVE acknowledged: sta=" << client_mac
++                      << " old_agent=" << src_mac << " old_bssid=" << bssid
++                      << " current_agent=" << owner.agent_mac
++                      << " generation=" << client->association.generation();
++            return true;
++        }
+         // client disconnected
+ #ifdef FEATURE_PRE_ASSOCIATION_STEERING
+         // Push event to pre_association_steering_task task
+@@ -1599,22 +1979,6 @@ bool topology_task::handle_topology_notification(const sMacAddr &src_mac,
+         }
+ #endif /* FEATURE_PRE_ASSOCIATION_STEERING */
+ 
+-        auto client = database.get_station(tlvf::mac_from_string(client_mac_str));
+-        if (!client) {
+-            LOG(ERROR) << "Station " << client_mac_str << " not found";
+-            return false;
+-        }
+-
+-        /*
+-            TODO: Reason code should come from Client Disassociation Stats message in
+-                    reason Code TLV but since we do not have this data Reason Code
+-                    set to 1 (UNSPECIFIED_REASON - IEEE802.11-16, Table 9.45).
+-                    Should be fixed after PPM-864.
+-            TODO: ReasonCode should be tested after PPM-1905 for nl80211 platforms.
+-        */
+-        uint16_t reason_code = (vs_tlv)
+-                                   ? vs_tlv->disconnect_reason()
+-                                   : (uint16_t)wfa_map::tlvProfile2ReasonCode::UNSPECIFIED_REASON;
+         if (!database.notify_sta_disconnection(client_mac_str, reason_code, bssid_str)) {
+             LOG(WARNING) << "Failed to notify disconnection event.";
+         }
+@@ -1642,7 +2006,6 @@ bool topology_task::handle_topology_notification(const sMacAddr &src_mac,
+             LOG(INFO) << "BSS of the Station is empty mac: " << client->mac;
+             return false;
+         }
+-        bool reported_by_parent = bssid == bss->bssid;
+ 
+         if (reported_by_parent && !database.dm_remove_sta(*client)) {
+             LOG(ERROR) << "Failed to remove STA from data model mac:" << client_mac_str;
+diff --git a/controller/src/beerocks/master/tasks/topology_task.h b/controller/src/beerocks/master/tasks/topology_task.h
+index a2ec07d81..df9e6aac6 100644
+--- a/controller/src/beerocks/master/tasks/topology_task.h
++++ b/controller/src/beerocks/master/tasks/topology_task.h
+@@ -99,6 +99,49 @@ private:
+      */
+     bool handle_associated_clients_tlv(ieee1905_1::CmduMessageRx &cmdu_rx, Agent &agent);
+ 
++    /**
++     * @brief Handles a station that a complete topology response no longer reports.
++     *
++     * An owned station is revalidated; a station without an owner is removed.
++     *
++     * @param[in] agent_mac AL MAC of the reporting agent.
++     * @param[in] sta_mac station MAC (MLD MAC for MLO stations).
++     * @param[in] previous_ap BSSID or AP MLD MAC the station was last seen on.
++     */
++    void handle_omitted_station(const sMacAddr &agent_mac, const sMacAddr &sta_mac,
++                                const sMacAddr &previous_ap);
++
++    void request_association_revalidation(
++        const sMacAddr &sta_mac, const prplmesh::controller::db::AssociationOwner &candidate);
++    void process_association_revalidation(ieee1905_1::CmduMessageRx &cmdu_rx, Agent &agent,
++                                           const sMacAddr &src_mac);
++    bool send_revalidation_query(const sMacAddr &agent, std::shared_ptr<uint16_t> &mid);
++
++    struct sAssociationRevalidation {
++        prplmesh::controller::db::AssociationOwner candidate;
++        uint64_t generation;
++        std::shared_ptr<uint16_t> owner_mid;
++        std::shared_ptr<uint16_t> candidate_mid;
++        bool owner_absent = false;
++        std::chrono::steady_clock::time_point deadline;
++    };
++    std::unordered_map<sMacAddr, sAssociationRevalidation> m_association_revalidation;
++    std::unordered_set<sMacAddr> m_revalidated_stations;
++
++    // Confirmed owners whose BSS left a complete topology response are no longer
++    // listed under any BSS, so a failed or expired revalidation could not be
++    // retried. Re-offer them on later complete responses with exponential backoff
++    // per ownership generation, so a transport outage of any length is recovered
++    // while an owner that keeps being reported present cannot drive a query loop.
++    static constexpr uint32_t VANISHED_OWNER_RETRY_BASE_SEC = 10;
++    static constexpr uint32_t VANISHED_OWNER_RETRY_MAX_SEC  = 300;
++    struct sVanishedOwnerRetry {
++        uint64_t generation = 0;
++        uint32_t attempts   = 0;
++        std::chrono::steady_clock::time_point next_allowed;
++    };
++    std::unordered_map<sMacAddr, sVanishedOwnerRetry> m_vanished_owner_retries;
++
+     db &database;
+     ieee1905_1::CmduMessageTx &cmdu_tx;
+     task_pool &tasks;
+diff --git a/framework/transport/ieee1905_transport/ieee1905_transport_local_bus.cpp b/framework/transport/ieee1905_transport/ieee1905_transport_local_bus.cpp
+index 5cd7b3617..3fc659c4d 100644
+--- a/framework/transport/ieee1905_transport/ieee1905_transport_local_bus.cpp
++++ b/framework/transport/ieee1905_transport/ieee1905_transport_local_bus.cpp
+@@ -90,6 +90,8 @@ void Ieee1905Transport::handle_broker_cmdu_tx_message(CmduTxMessage &msg)
+             confMsg.metadata()->ether_type = msg.metadata()->ether_type;
+             confMsg.metadata()->msg_type   = msg.metadata()->msg_type;
+             confMsg.metadata()->msg_id     = ntohs(ch->messageId);
++            confMsg.metadata()->src_mac    = packet.src;
++            confMsg.metadata()->dst_mac    = packet.dst;
+ 
+             MAPF_DBG("publishing CmduTxConfirmationMessage:" << std::endl << confMsg);
+             if (!m_broker->publish(confMsg)) {
+@@ -413,6 +415,7 @@ uint16_t Ieee1905Transport::get_next_message_id()
+     if (message_id_ == 0) {
+         MAPF_DBG("messageId wrap-around occurred.");
+         counters_[CounterId::MESSAGE_ID_WRAPAROUND]++;
++        message_id_ = 1; // MID 0 means "allocate" to the broker client.
+     }
+ 
+     return message_id_;
+diff --git a/framework/transport/ieee1905_transport/include/mapf/transport/ieee1905_transport_messages.h b/framework/transport/ieee1905_transport/include/mapf/transport/ieee1905_transport_messages.h
+index 19d80b30a..528e04313 100644
+--- a/framework/transport/ieee1905_transport/include/mapf/transport/ieee1905_transport_messages.h
++++ b/framework/transport/ieee1905_transport/include/mapf/transport/ieee1905_transport_messages.h
+@@ -401,6 +401,8 @@ public:
+             0; // The msg_type value copied from the CmduTxMessage that triggered this confirmation
+         uint16_t msg_id =
+             0; // The IEEE1905 messageId used by the IEEE1905 Transport to send the CmduTxMessage that triggered this confirmation
++        sMacAddr src_mac{};
++        sMacAddr dst_mac{};
+     };
+ 
+     explicit CmduTxConfirmationMessage(std::initializer_list<Frame> frames = {})
+-- 
+2.34.1
+

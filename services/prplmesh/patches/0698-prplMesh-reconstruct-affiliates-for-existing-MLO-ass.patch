@@ -1,0 +1,1754 @@
+From f48e7215527aac1f849eae809f09cee1928d83af Mon Sep 17 00:00:00 2001
+From: Gnanaprakash Elumalai <gelumala@qti.qualcomm.com>
+Date: Thu, 17 Dec 2026 10:45:06 +0530
+Subject: [PATCH] prplMesh: reconstruct affiliates for existing MLO
+ associations
+
+Problem:
+    Already-associated MLO clients can have an empty affiliate registry,
+    preventing verified serving RCPI updates. Successful MLO steers can
+    also be reported as wrong-target failures.
+
+Root cause (RCA):
+    Startup relies on hostapd peer fields without a recovery path.
+    Partial notifications overwrite affiliate state and generation,
+    while reconciliation cannot discover missing peers.
+
+    Steering completion compares the requested link BSSID against the
+    AP MLD identity or another affiliated BSSID recorded by the DB.
+
+Fix:
+    Reconstruct current peer/BSSID mappings using kernel membership,
+    hostapd and verified candidates from saved association frames.
+    Add bounded AP manager queries and retries, preserve generation
+    and WDS state, reject stale replies and retire old affiliates after
+    complete snapshots.
+
+    Publish changed mappings through topology notifications without
+    generating another client JOIN. Accept the target AP MLD identity
+    and its affiliated BSSIDs as successful MLO steering destinations.
+    Preserve exact-target matching for non-MLO steering.
+
+Validation:
+    Combined source tree is identical to commit 1a43210a7.
+    Reconstruction commit records successful QSDK object compilation,
+    TLVF generation and diff checks using the existing eVapType header.
+    Target package build and DUT verification were overridden by the
+    user's request.
+
+Change-Id: I68626c279b495c22dcaf8c1bbd85693110114572
+Signed-off-by: Gnanaprakash Elumalai <gelumala@qti.qualcomm.com>
+---
+ .../ap_manager/ap_manager.cpp                 |  81 ++++
+ .../fronthaul_manager/ap_manager/ap_manager.h |  11 +
+ agent/src/beerocks/slave/agent_db.cpp         |   2 +
+ agent/src/beerocks/slave/agent_db.h           |   3 +
+ agent/src/beerocks/slave/son_slave_thread.cpp | 263 +++++++++-
+ agent/src/beerocks/slave/son_slave_thread.h   |  13 +
+ .../beerocks/slave/tasks/topology_task.cpp    |   8 +-
+ common/beerocks/bwl/common/base_wlan_hal.cpp  |  64 +++
+ common/beerocks/bwl/include/bwl/ap_wlan_hal.h |  20 +
+ .../beerocks/bwl/include/bwl/assoc_frame_db.h |   3 +
+ .../beerocks/bwl/include/bwl/nl80211_client.h |  21 +
+ .../bwl/include/bwl/nl80211_client_impl.h     |   3 +
+ .../bwl/nl80211/ap_wlan_hal_nl80211.cpp       | 455 +++++++++++++++++-
+ .../bwl/nl80211/ap_wlan_hal_nl80211.h         |  38 +-
+ .../bwl/nl80211/base_wlan_hal_nl80211.h       |   6 +
+ .../beerocks/bwl/nl80211/wpa_ctrl_client.cpp  |  30 ++
+ common/beerocks/bwl/nl80211/wpa_ctrl_client.h |   5 +
+ .../bwl/shared/nl80211_client_impl.cpp        | 120 +++++
+ .../tlvf/beerocks_message_action.yaml         |   4 +-
+ .../tlvf/beerocks_message_apmanager.yaml      |  25 +
+ .../tlvf/beerocks_message_common.yaml         |   6 +
+ .../master/tasks/client_steering_task.cpp     |  16 +-
+ .../master/tasks/client_steering_task.h       |  12 +-
+ 23 files changed, 1167 insertions(+), 42 deletions(-)
+
+diff --git a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
+index 4f9a84f01..360171947 100644
+--- a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
++++ b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.cpp
+@@ -646,10 +646,50 @@ bool ApManager::start()
+     return true;
+ }
+ 
++void ApManager::send_mlo_recovery_response(const PendingMloRecovery &request,
++                                          const bwl::ap_wlan_hal::MloSnapshot &snapshot)
++{
++    auto response = message_com::create_vs_message<
++        beerocks_message::cACTION_APMANAGER_MLO_RECONSTRUCTION_RESPONSE>(cmdu_tx);
++    if (!response) return;
++    response->mac() = request.sta;
++    response->bssid() = request.ap_mld;
++    response->link_mac() = request.bssid;
++    response->cookie() = request.cookie;
++    response->status() = static_cast<uint8_t>(snapshot.status);
++    response->mlo_modes() = snapshot.modes;
++    for (const auto &peer : snapshot.affiliates) {
++        auto affiliate = response->create_affiliated_sta();
++        if (!affiliate) return;
++        affiliate->mac() = peer.mac;
++        affiliate->bssid() = peer.bssid;
++        affiliate->link_id() = peer.link_id;
++        if (!response->add_affiliated_sta(std::move(affiliate))) return;
++    }
++    send_cmdu(cmdu_tx);
++}
++
++void ApManager::poll_mlo_recovery()
++{
++    if (!m_mlo_recovery) return;
++    bwl::ap_wlan_hal::MloSnapshot snapshot;
++    if (is_operational() && ap_wlan_hal && !ap_wlan_hal->poll_mlo_reconstruction(snapshot)) return;
++    if (ap_wlan_hal) ap_wlan_hal->cancel_mlo_reconstruction();
++    m_timer_manager->remove_timer(m_mlo_recovery_timer);
++    auto pending = std::move(m_mlo_recovery);
++    send_mlo_recovery_response(*pending, snapshot);
++}
++
+ bool ApManager::stop()
+ {
+     bool ok = true;
+ 
++    if (m_mlo_recovery_timer != beerocks::net::FileDescriptor::invalid_descriptor) {
++        m_timer_manager->remove_timer(m_mlo_recovery_timer);
++    }
++    if (ap_wlan_hal) ap_wlan_hal->cancel_mlo_reconstruction();
++    m_mlo_recovery.reset();
++
+     m_state = eApManagerState::TERMINATED;
+ 
+     if (m_slave_client) {
+@@ -4013,6 +4053,34 @@ void ApManager::handle_cmdu(ieee1905_1::CmduMessageRx &cmdu_rx)
+         break;
+     }
+ #endif // USE_PRPLMESH_NLHAL
++    case beerocks_message::ACTION_APMANAGER_MLO_RECONSTRUCTION_REQUEST: {
++        auto request = beerocks_header->addClass<
++            beerocks_message::cACTION_APMANAGER_MLO_RECONSTRUCTION_REQUEST>();
++        if (!request) break;
++        PendingMloRecovery pending;
++        pending.sta = request->mac();
++        pending.ap_mld = request->bssid();
++        pending.bssid = request->link_mac();
++        pending.vap_id = request->vap_id();
++        pending.cookie = request->cookie();
++        if (m_mlo_recovery || !is_operational() || !ap_wlan_hal ||
++            !ap_wlan_hal->begin_mlo_reconstruction(pending.sta, pending.ap_mld,
++                                                 pending.bssid, pending.vap_id)) {
++            send_mlo_recovery_response(pending, {});
++            break;
++        }
++        m_mlo_recovery.reset(new PendingMloRecovery(pending));
++        const auto interval = std::chrono::milliseconds(20);
++        m_mlo_recovery_timer = m_timer_manager->add_timer(
++            "MLO affiliate reconstruction", interval, interval,
++            [&](int, beerocks::EventLoop &) { poll_mlo_recovery(); return true; });
++        if (m_mlo_recovery_timer == beerocks::net::FileDescriptor::invalid_descriptor) {
++            ap_wlan_hal->cancel_mlo_reconstruction();
++            m_mlo_recovery.reset();
++            send_mlo_recovery_response(pending, {});
++        }
++        break;
++    }
+     case beerocks_message::ACTION_APMANAGER_MLD_UPDATE_REQUEST: {
+         auto request =
+             beerocks_header->addClass<beerocks_message::cACTION_APMANAGER_MLD_UPDATE_REQUEST>();
+@@ -4448,6 +4516,10 @@ bool ApManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t event_ptr)
+         }
+ 
+         auto msg = static_cast<bwl::sACTION_APMANAGER_CLIENT_ASSOCIATED_NOTIFICATION *>(data);
++        if (m_mlo_recovery && ap_wlan_hal->mlo_reconstruction_for(msg->params.mac)) {
++            ap_wlan_hal->cancel_mlo_reconstruction();
++            poll_mlo_recovery();
++        }
+         std::string client_mac = tlvf::mac_to_string(msg->params.mac);
+ 
+         LOG(INFO) << "STA_Connected mac = " << client_mac << " BSSID = " << msg->params.bssid;
+@@ -4590,6 +4662,10 @@ bool ApManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t event_ptr)
+         }
+ 
+         auto msg = static_cast<bwl::sACTION_APMANAGER_CLIENT_DISCONNECTED_NOTIFICATION *>(data);
++        if (m_mlo_recovery && ap_wlan_hal->mlo_reconstruction_for(msg->params.mac)) {
++            ap_wlan_hal->cancel_mlo_reconstruction();
++            poll_mlo_recovery();
++        }
+         std::string mac = tlvf::mac_to_string(msg->params.mac);
+         LOG(INFO) << "STA_Disconnected client " << mac;
+ 
+@@ -4935,6 +5011,11 @@ bool ApManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t event_ptr)
+         }
+ 
+         auto msg = static_cast<bwl::sHOSTAP_DISABLED_NOTIFICATION *>(data);
++        if (m_mlo_recovery &&
++            (msg->vap_id == beerocks::IFACE_RADIO_ID || msg->vap_id == m_mlo_recovery->vap_id)) {
++            ap_wlan_hal->cancel_mlo_reconstruction();
++            poll_mlo_recovery();
++        }
+         LOG(INFO) << "AP_Disabled on vap_id = " << int(msg->vap_id);
+ 
+         if (msg->vap_id == beerocks::IFACE_RADIO_ID) {
+diff --git a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.h b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.h
+index 3bb906a66..e5317a076 100644
+--- a/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.h
++++ b/agent/src/beerocks/fronthaul_manager/ap_manager/ap_manager.h
+@@ -415,6 +415,17 @@ private:
+      */
+     int m_fsm_timer = beerocks::net::FileDescriptor::invalid_descriptor;
+ 
++    struct PendingMloRecovery {
++        sMacAddr sta{}, ap_mld{}, bssid{};
++        int8_t vap_id = -1;
++        uint64_t cookie = 0;
++    };
++    std::unique_ptr<PendingMloRecovery> m_mlo_recovery;
++    int m_mlo_recovery_timer = beerocks::net::FileDescriptor::invalid_descriptor;
++    void send_mlo_recovery_response(const PendingMloRecovery &request,
++                                   const bwl::ap_wlan_hal::MloSnapshot &snapshot);
++    void poll_mlo_recovery();
++
+     /**
+      * File descriptor of the timer to resume deauthenticating unknown stations.
+      */
+diff --git a/agent/src/beerocks/slave/agent_db.cpp b/agent/src/beerocks/slave/agent_db.cpp
+index c8a591c5f..76082d89b 100644
+--- a/agent/src/beerocks/slave/agent_db.cpp
++++ b/agent/src/beerocks/slave/agent_db.cpp
+@@ -522,6 +522,8 @@ bool AgentDB::remove_mlo_affiliate(const sMacAddr &sta_mld_mac,
+         return false;
+     }
+     links.erase(link);
++    mld->second.affiliate_mapping_verified = false;
++    mlo_metadata_changed = true;
+ 
+     for (auto &radio : m_radios) {
+         for (auto it = radio.associated_clients.begin(); it != radio.associated_clients.end();) {
+diff --git a/agent/src/beerocks/slave/agent_db.h b/agent/src/beerocks/slave/agent_db.h
+index c4664f3d2..1ff1585ad 100644
+--- a/agent/src/beerocks/slave/agent_db.h
++++ b/agent/src/beerocks/slave/agent_db.h
+@@ -1443,6 +1443,7 @@ public:
+         sMLDConfiguration mld_config;
+         std::vector<sAffiliatedSta> affiliated_stas;
+         std::chrono::steady_clock::time_point association_time = std::chrono::steady_clock::now();
++        bool affiliate_mapping_verified = false;
+ 
+         bool has_disconnect_event = false;
+         beerocks_message::sClientDisconnectionParams disconnect_event{};
+@@ -1493,6 +1494,8 @@ public:
+      * including their MLD configuration and all affiliated STA links.
+      */
+     std::unordered_map<sMacAddr, sAssociatedStaMld> associated_sta_mlds;
++    // Consumed by the backhaul manager's TopologyTask under the shared AgentDB lock.
++    bool mlo_metadata_changed = false;
+ 
+     /** Remove one confirmed absent affiliate, guarding against a newer local association. */
+     bool remove_mlo_affiliate(const sMacAddr &sta_mld_mac, const sMacAddr &affiliated_sta_mac,
+diff --git a/agent/src/beerocks/slave/son_slave_thread.cpp b/agent/src/beerocks/slave/son_slave_thread.cpp
+index 463b157e2..ddcf257ca 100644
+--- a/agent/src/beerocks/slave/son_slave_thread.cpp
++++ b/agent/src/beerocks/slave/son_slave_thread.cpp
+@@ -7,6 +7,8 @@
+  */
+ #include "son_slave_thread.h"
+ #include <bwl/nl80211_client_factory.h>
++#include <bwl/ap_wlan_hal.h>
++#include <set>
+ 
+ #include "agent_db.h"
+ #include "dpp_bootstrap_utils.h"
+@@ -1292,8 +1294,103 @@ void slave_thread::slave_wlan_hal_fsm()
+     }
+ }
+ 
++void slave_thread::defer_mlo_recovery(MloRecovery &entry)
++{
++    static const unsigned delays[] = {1, 2, 4, 8, 30};
++    entry.cookie = 0;
++    entry.next_attempt = std::chrono::steady_clock::now() +
++        std::chrono::seconds(delays[std::min(entry.attempts, 4U)]);
++    if (entry.attempts < 4) ++entry.attempts;
++}
++
++void slave_thread::process_mlo_recovery()
++{
++#ifdef USE_PRPLMESH_NLHAL
++    const auto now = std::chrono::steady_clock::now();
++    if (now - m_last_mlo_recovery < std::chrono::milliseconds(100)) return;
++    m_last_mlo_recovery = now;
++    auto db = AgentDB::get();
++    for (auto it = m_mlo_recovery.begin(); it != m_mlo_recovery.end();) {
++        auto mld = db->associated_sta_mlds.find(it->second.sta);
++        if (mld == db->associated_sta_mlds.end() || mld->second.affiliate_mapping_verified ||
++            mld->second.association_time != it->second.generation ||
++            mld->second.mld_config.ap_mld_mac != it->second.ap_mld) {
++            it = m_mlo_recovery.erase(it);
++        } else {
++            if (it->second.cookie && now >= it->second.reply_deadline) defer_mlo_recovery(it->second);
++            ++it;
++        }
++    }
++    for (const auto &mld : db->associated_sta_mlds) {
++        if (mld.second.affiliate_mapping_verified) continue;
++        const auto key = tlvf::mac_to_string(mld.first);
++        if (m_mlo_recovery.count(key)) continue;
++        MloRecovery entry;
++        entry.sta = mld.first;
++        entry.ap_mld = mld.second.mld_config.ap_mld_mac;
++        entry.generation = mld.second.association_time;
++        entry.next_attempt = now;
++        m_mlo_recovery.emplace(key, entry);
++    }
++    if (m_mlo_recovery.empty()) return;
++    auto next = m_mlo_recovery.upper_bound(m_mlo_recovery_cursor);
++    for (size_t checked = 0; checked < m_mlo_recovery.size(); ++checked) {
++        if (next == m_mlo_recovery.end()) next = m_mlo_recovery.begin();
++        auto current = next++;
++        auto &entry = current->second;
++        if (entry.cookie || now < entry.next_attempt) continue;
++        m_mlo_recovery_cursor = current->first;
++        AgentDB::sRadio *reporting_radio = nullptr;
++        int8_t vap_id = -1;
++        for (auto *radio : db->get_radios_list()) {
++            const auto client = radio->associated_clients.find(entry.sta);
++            if (client == radio->associated_clients.end() || !client->second.is_mlo) continue;
++            for (size_t id = 0; id < radio->front.bssids.size(); ++id) {
++                const auto &vap = radio->front.bssids[id];
++                if (vap.mac == client->second.bssid && vap.apmld_mac == entry.ap_mld && vap.enabled) {
++                    reporting_radio = radio;
++                    vap_id = static_cast<int8_t>(id);
++                    entry.bssid = vap.mac;
++                    entry.iface = radio->front.iface_name;
++                    break;
++                }
++            }
++            if (reporting_radio) break;
++        }
++        if (!reporting_radio) {
++            defer_mlo_recovery(entry);
++            continue;
++        }
++        const auto manager = m_radio_managers.get().find(entry.iface);
++        if (manager == m_radio_managers.get().end() ||
++            manager->second.ap_manager_fd == net::FileDescriptor::invalid_descriptor) {
++            defer_mlo_recovery(entry);
++            continue;
++        }
++        if (std::any_of(m_mlo_recovery.begin(), m_mlo_recovery.end(), [&](const auto &pending) {
++                return pending.second.cookie && pending.second.iface == entry.iface;
++            })) continue;
++        auto request = message_com::create_vs_message<
++            beerocks_message::cACTION_APMANAGER_MLO_RECONSTRUCTION_REQUEST>(cmdu_tx);
++        if (!request) { defer_mlo_recovery(entry); return; }
++        request->mac() = entry.sta;
++        request->bssid() = entry.ap_mld;
++        request->link_mac() = entry.bssid;
++        request->vap_id() = vap_id;
++        request->cookie() = ++m_next_mlo_recovery_cookie;
++        entry.cookie = request->cookie();
++        entry.reply_deadline = now + std::chrono::seconds(10);
++        LOG(DEBUG) << "MLO reconstruction request: sta=" << entry.sta << " ap_mld=" << entry.ap_mld
++                   << " bssid=" << entry.bssid << " cookie=" << entry.cookie;
++        send_cmdu(manager->second.ap_manager_fd, cmdu_tx);
++        return; // At most one request is launched per scheduler turn.
++    }
++#endif
++}
++
+ bool slave_thread::fsm_all()
+ {
++    process_mlo_recovery();
+     //Run slave_wlan_hal FSM
+     slave_wlan_hal_fsm();
+ 
+@@ -3587,20 +3684,55 @@ bool slave_thread::process_client_association(
+             return false;
+         }
+ 
+-        if (!mld_info.affiliated_stas.empty()) {
+-            LOG(INFO) << "Storing MLO client in associated_sta_mlds: STA MLD=" << client_mac
+-                      << ", AP MLD=" << bssid
+-                      << ", affiliated_stas count=" << mld_info.affiliated_stas.size();
+-            db->associated_sta_mlds[client_mac] = std::move(mld_info);
+-            LOG(INFO) << "MLO client stored successfully (total in map: "
+-                      << db->associated_sta_mlds.size() << ")";
+-        } else {
+-            LOG(WARNING) << "MLO client has no affiliated STAs, storing anyway STA MLD="
+-                         << client_mac << ", AP MLD=" << bssid;
+-            db->associated_sta_mlds[client_mac] = std::move(mld_info);
+-            LOG(INFO) << "MLO client stored successfully (total in map: "
+-                      << db->associated_sta_mlds.size() << ")";
+-        }
++        const auto previous_mld = db->associated_sta_mlds.find(client_mac);
++        const auto previous_radio_client = radio->associated_clients.find(client_mac);
++        const bool pending_retirement = std::any_of(
++            db->pending_mlo_disconnections.begin(), db->pending_mlo_disconnections.end(),
++            [&](const auto &departure) { return departure.sta_mld_mac == client_mac; });
++        bool same_association = previous_mld != db->associated_sta_mlds.end() &&
++            previous_mld->second.mld_config.ap_mld_mac == bssid && !pending_retirement &&
++            previous_radio_client != radio->associated_clients.end() &&
++            previous_radio_client->second.is_mlo && previous_radio_client->second.bssid == link_bssid;
++        if (same_association) {
++            const auto length = notification_in->association_frame_length();
++            const auto &old_frame = previous_radio_client->second;
++            // A different actual frame can identify a fresh association to the same AP.
++            if (length && old_frame.association_frame_length &&
++                (length != old_frame.association_frame_length ||
++                 length > old_frame.association_frame.size() ||
++                 !std::equal(old_frame.association_frame.begin(),
++                             old_frame.association_frame.begin() + length,
++                             notification_in->association_frame()))) {
++                same_association = false;
++            }
++        }
++        if (same_association) {
++            const auto &previous = previous_mld->second;
++            mld_info.association_time = previous.association_time;
++            const bool unchanged = !mld_info.affiliated_stas.empty() &&
++                mld_info.affiliated_stas.size() == previous.affiliated_stas.size() &&
++                std::all_of(previous.affiliated_stas.begin(), previous.affiliated_stas.end(),
++                            [&](const auto &old) {
++                    return std::any_of(mld_info.affiliated_stas.begin(), mld_info.affiliated_stas.end(),
++                                      [&](const auto &peer) {
++                        return peer.affiliated_sta_mac == old.affiliated_sta_mac && peer.bssid == old.bssid;
++                    });
++                });
++            mld_info.affiliate_mapping_verified = previous.affiliate_mapping_verified && unchanged;
++            // Incomplete notifications do not establish link removal or a new peer binding.
++            auto merged = previous.affiliated_stas;
++            for (const auto &peer : mld_info.affiliated_stas) {
++                if (std::none_of(merged.begin(), merged.end(), [&](const auto &old) {
++                        return old.affiliated_sta_mac == peer.affiliated_sta_mac || old.bssid == peer.bssid;
++                    }) && merged.size() < message::DEV_MAX_RADIOS) merged.push_back(peer);
++            }
++            mld_info.affiliated_stas = std::move(merged);
++        }
++        LOG(INFO) << "Storing MLO association: sta=" << client_mac << " ap_mld=" << bssid
++                  << " affiliates=" << mld_info.affiliated_stas.size()
++                  << " same_association=" << same_association
++                  << " verified=" << mld_info.affiliate_mapping_verified;
++        db->associated_sta_mlds[client_mac] = std::move(mld_info);
+ 
+         // ap_manager can deliver the same association event twice (duplicate
+         // nl80211/hostapd control-socket delivery). Skip the update on a true
+@@ -5245,6 +5377,109 @@ bool slave_thread::handle_cmdu_ap_manager_message(const std::string &fronthaul_i
+         send_cmdu_to_controller(fronthaul_iface, cmdu_tx);
+         break;
+     }
++    case beerocks_message::ACTION_APMANAGER_MLO_RECONSTRUCTION_RESPONSE: {
++        auto response = beerocks_header->addClass<
++            beerocks_message::cACTION_APMANAGER_MLO_RECONSTRUCTION_RESPONSE>();
++        if (!response) return false;
++        auto pending = m_mlo_recovery.find(tlvf::mac_to_string(response->mac()));
++        auto db = AgentDB::get();
++        auto mld = db->associated_sta_mlds.find(response->mac());
++        if (pending == m_mlo_recovery.end() || mld == db->associated_sta_mlds.end() ||
++            !pending->second.cookie || pending->second.cookie != response->cookie() ||
++            pending->second.generation != mld->second.association_time ||
++            pending->second.ap_mld != response->bssid() ||
++            mld->second.mld_config.ap_mld_mac != response->bssid() ||
++            pending->second.bssid != response->link_mac() || pending->second.iface != fronthaul_iface) {
++            LOG(DEBUG) << "Discarding stale MLO reconstruction response: sta=" << response->mac()
++                       << " cookie=" << response->cookie();
++            break;
++        }
++        using Status = bwl::ap_wlan_hal::MloSnapshotStatus;
++        const auto status = static_cast<Status>(response->status());
++        if (status != Status::COMPLETE && status != Status::PARTIAL) {
++            // ABSENT is scoped to the queried real netdev. Existing reconciliation
++            // validates all retained radio records before retiring the whole MLD.
++            defer_mlo_recovery(pending->second);
++            break;
++        }
++        std::vector<AgentDB::sAssociatedStaMld::sAffiliatedSta> peers;
++        std::set<uint8_t> ids;
++        bool valid = response->num_affiliated_sta() > 0 &&
++                     response->num_affiliated_sta() <= message::DEV_MAX_RADIOS;
++        for (size_t index = 0; valid && index < response->num_affiliated_sta(); ++index) {
++            auto tuple = response->affiliated_sta(index);
++            if (!std::get<0>(tuple)) { valid = false; break; }
++            auto &peer = std::get<1>(tuple);
++            auto *radio = db->get_radio_by_mac(peer.bssid(), AgentDB::eMacType::BSSID);
++            const bool owned = radio && std::any_of(radio->front.bssids.begin(), radio->front.bssids.end(),
++                [&](const auto &vap) {
++                    return vap.mac == peer.bssid() && vap.apmld_mac == response->bssid() && vap.enabled &&
++                           (vap.link_id < 0 || vap.link_id == peer.link_id());
++                });
++            if (!owned || peer.mac() == net::network_utils::ZERO_MAC || (peer.mac().oct[0] & 1) ||
++                peer.bssid() == net::network_utils::ZERO_MAC || peer.link_id() > 15 ||
++                !ids.insert(peer.link_id()).second ||
++                std::any_of(peers.begin(), peers.end(), [&](const auto &old) {
++                    return old.affiliated_sta_mac == peer.mac() || old.bssid == peer.bssid();
++                })) { valid = false; break; }
++            AgentDB::sAssociatedStaMld::sAffiliatedSta affiliate{};
++            affiliate.affiliated_sta_mac = peer.mac();
++            affiliate.bssid = peer.bssid();
++            peers.push_back(affiliate);
++        }
++        if (!valid) { defer_mlo_recovery(pending->second); break; }
++        const auto old = mld->second.affiliated_stas;
++        auto contains = [](const auto &list, const auto &peer) {
++            return std::any_of(list.begin(), list.end(), [&](const auto &candidate) {
++                return candidate.affiliated_sta_mac == peer.affiliated_sta_mac && candidate.bssid == peer.bssid;
++            });
++        };
++        bool changed = false;
++        if (status == Status::COMPLETE) {
++            // Install verified survivors before removing old members so cleanup cannot
++            // retire the MLD in the middle of a metadata-only replacement.
++            for (const auto &peer : peers) {
++                if (!contains(mld->second.affiliated_stas, peer)) {
++                    mld->second.affiliated_stas.push_back(peer);
++                    changed = true;
++                }
++            }
++            for (const auto &peer : old) {
++                if (!contains(peers, peer)) {
++                    changed |= db->remove_mlo_affiliate(response->mac(), peer.affiliated_sta_mac,
++                                                       peer.bssid, pending->second.generation);
++                }
++            }
++            mld = db->associated_sta_mlds.find(response->mac());
++            if (mld == db->associated_sta_mlds.end() ||
++                mld->second.association_time != pending->second.generation) break;
++            mld->second.affiliated_stas = std::move(peers);
++            mld->second.affiliate_mapping_verified = true;
++        } else {
++            for (const auto &peer : peers) {
++                if (mld->second.affiliated_stas.size() < message::DEV_MAX_RADIOS &&
++                    std::none_of(mld->second.affiliated_stas.begin(), mld->second.affiliated_stas.end(),
++                                 [&](const auto &existing) {
++                        return existing.affiliated_sta_mac == peer.affiliated_sta_mac || existing.bssid == peer.bssid;
++                    })) {
++                    mld->second.affiliated_stas.push_back(peer);
++                    changed = true;
++                }
++            }
++        }
++        if (response->mlo_modes() && response->mlo_modes() != mld->second.mld_config.mld_mode) {
++            mld->second.mld_config.mld_mode =
++                static_cast<AgentDB::sAssociatedStaMld::sMLDConfiguration::mode>(response->mlo_modes());
++            changed = true;
++        }
++        db->mlo_metadata_changed |= changed;
++        LOG(INFO) << "MLO affiliate metadata repaired: sta=" << response->mac()
++                  << " status=" << int(response->status()) << " affiliates="
++                  << mld->second.affiliated_stas.size() << " changed=" << changed;
++        if (status == Status::COMPLETE) m_mlo_recovery.erase(pending);
++        else defer_mlo_recovery(pending->second);
++        break;
++    }
+     case beerocks_message::ACTION_APMANAGER_CLIENT_ASSOCIATED_NOTIFICATION: {
+         auto notification_in =
+             beerocks_header
+diff --git a/agent/src/beerocks/slave/son_slave_thread.h b/agent/src/beerocks/slave/son_slave_thread.h
+index 9486aa9cd..d8762f432 100644
+--- a/agent/src/beerocks/slave/son_slave_thread.h
++++ b/agent/src/beerocks/slave/son_slave_thread.h
+@@ -234,6 +234,19 @@ private:
+                                                 ieee1905_1::CmduMessageRx &cmdu_rx);
+ 
+     bool fsm_all();
++    void process_mlo_recovery();
++    struct MloRecovery {
++        sMacAddr sta{}, ap_mld{}, bssid{};
++        std::string iface;
++        std::chrono::steady_clock::time_point generation, next_attempt, reply_deadline;
++        uint64_t cookie = 0;
++        unsigned attempts = 0;
++    };
++    std::map<std::string, MloRecovery> m_mlo_recovery;
++    std::string m_mlo_recovery_cursor;
++    std::chrono::steady_clock::time_point m_last_mlo_recovery;
++    uint64_t m_next_mlo_recovery_cookie = 0;
++    void defer_mlo_recovery(MloRecovery &entry);
+     bool agent_fsm();
+     void agent_reset();
+     void stop_slave_thread();
+diff --git a/agent/src/beerocks/slave/tasks/topology_task.cpp b/agent/src/beerocks/slave/tasks/topology_task.cpp
+index 614f42dfe..9fc37634f 100644
+--- a/agent/src/beerocks/slave/tasks/topology_task.cpp
++++ b/agent/src/beerocks/slave/tasks/topology_task.cpp
+@@ -136,7 +136,7 @@ void TopologyTask::work()
+         }
+     }
+ 
+-    if (m_pending_to_send_topology_notification) {
++    if (m_pending_to_send_topology_notification || db->mlo_metadata_changed) {
+         send_topology_notification();
+         return;
+     }
+@@ -806,8 +806,10 @@ void TopologyTask::send_topology_notification()
+     }
+     tlvAlMacAddress->mac() = db->bridge.mac;
+ 
+-    m_btl_ctx.send_cmdu_to_broker(m_cmdu_tx, network_utils::MULTICAST_1905_MAC_ADDR,
+-                                  db->bridge.mac);
++    if (m_btl_ctx.send_cmdu_to_broker(m_cmdu_tx, network_utils::MULTICAST_1905_MAC_ADDR,
++                                    db->bridge.mac)) {
++        db->mlo_metadata_changed = false;
++    }
+ }
+ 
+ bool TopologyTask::add_device_information_and_bridging_capability_tlv()
+diff --git a/common/beerocks/bwl/common/base_wlan_hal.cpp b/common/beerocks/bwl/common/base_wlan_hal.cpp
+index 1cbe2f062..a4d31fc64 100644
+--- a/common/beerocks/bwl/common/base_wlan_hal.cpp
++++ b/common/beerocks/bwl/common/base_wlan_hal.cpp
+@@ -669,4 +669,68 @@ std::vector<uint8_t> restore_assoc_frame_from_db_by_mld_mac(const std::string &m
+     return {};
+ }
+ 
++static std::vector<std::string> assoc_frame_partner_candidates(const std::vector<uint8_t> &frame,
++                                                              const std::string &mld_mac)
++{
++    std::vector<std::string> peers;
++    // Saved bodies use the same association/reassociation IE offsets as the MLD parser.
++    for (const size_t offset : {size_t(4), size_t(10)}) {
++        size_t position = offset;
++        while (position + 2 <= frame.size()) {
++            const size_t length = frame[position + 1];
++            if (position + 2 + length > frame.size()) break;
++            const auto *element = frame.data() + position + 2;
++            position += 2 + length;
++            if (frame[position - length - 2] != 255 || length < 10 || length == 255 ||
++                element[0] != 107 || (element[1] & 7) != 0 || element[3] < 7 ||
++                3U + element[3] > length) continue;
++            sMacAddr owner{};
++            tlvf::mac_from_array(element + 4, owner);
++            if (owner != tlvf::mac_from_string(mld_mac)) continue;
++            size_t profile = 3U + element[3];
++            while (profile + 2 <= length) {
++                const uint8_t id = element[profile];
++                const size_t profile_length = element[profile + 1];
++                if (profile + 2 + profile_length > length) break;
++                const auto *body = element + profile + 2;
++                profile += 2 + profile_length;
++                // Only read an explicitly present MAC from a complete Per-STA Profile.
++                // No link binding or association state is inferred from this cached IE.
++                if (id != 0 || profile_length < 9 || !(body[0] & (1U << 5)) ||
++                    body[2] < 6 || body[2] > profile_length - 2) continue;
++                sMacAddr peer{};
++                tlvf::mac_from_array(body + 3, peer);
++                const auto text = tlvf::mac_to_string(peer);
++                if (peer != sMacAddr{} && !(peer.oct[0] & 1) &&
++                    std::find(peers.begin(), peers.end(), text) == peers.end()) peers.push_back(text);
++            }
++        }
++    }
++    return peers;
++}
++
++std::vector<std::string> restore_assoc_peer_macs_from_db(const std::string &mld_mac)
++{
++    std::ifstream file(ASSOC_FRAMES_DB_PATH);
++    std::vector<std::string> peers;
++    std::string line;
++    while (std::getline(file, line)) {
++        std::istringstream row(line);
++        std::string peer, hex, embedded_mld;
++        std::vector<uint8_t> frame;
++        if (!(row >> peer >> hex) || !decode_assoc_frame_hex(hex, frame) ||
++            !extract_mld_mac_from_assoc_frame(frame, embedded_mld) ||
++            tlvf::mac_from_string(embedded_mld) != tlvf::mac_from_string(mld_mac)) {
++            continue;
++        }
++        if (std::find(peers.begin(), peers.end(), peer) == peers.end()) {
++            peers.push_back(peer);
++        }
++        for (const auto &partner : assoc_frame_partner_candidates(frame, mld_mac)) {
++            if (std::find(peers.begin(), peers.end(), partner) == peers.end()) peers.push_back(partner);
++        }
++    }
++    return peers;
++}
++
+ } // namespace bwl
+diff --git a/common/beerocks/bwl/include/bwl/ap_wlan_hal.h b/common/beerocks/bwl/include/bwl/ap_wlan_hal.h
+index 770147514..67561b63f 100644
+--- a/common/beerocks/bwl/include/bwl/ap_wlan_hal.h
++++ b/common/beerocks/bwl/include/bwl/ap_wlan_hal.h
+@@ -112,6 +112,26 @@ public:
+ public:
+     virtual ~ap_wlan_hal() = default;
+ 
++    enum class MloSnapshotStatus : uint8_t { COMPLETE, PARTIAL, UNKNOWN, ABSENT };
++    struct MloAffiliate {
++        uint8_t link_id = 0;
++        sMacAddr mac{};
++        sMacAddr bssid{};
++    };
++    struct MloSnapshot {
++        MloSnapshotStatus status = MloSnapshotStatus::UNKNOWN;
++        uint8_t modes = 0;
++        std::vector<MloAffiliate> affiliates;
++        std::string source;
++        std::string reason;
++    };
++    // A job uses its own hostapd socket; polling must never wait for a control reply.
++    virtual bool begin_mlo_reconstruction(const sMacAddr &sta, const sMacAddr &ap_mld,
++                                         const sMacAddr &bssid, int8_t vap_id) { return false; }
++    virtual bool poll_mlo_reconstruction(MloSnapshot &snapshot) { return true; }
++    virtual void cancel_mlo_reconstruction() {}
++    virtual bool mlo_reconstruction_for(const sMacAddr &) const { return false; }
++
+     /**
+      * @brief Enable the radio interface
+      *
+diff --git a/common/beerocks/bwl/include/bwl/assoc_frame_db.h b/common/beerocks/bwl/include/bwl/assoc_frame_db.h
+index b675755df..3c950af7e 100644
+--- a/common/beerocks/bwl/include/bwl/assoc_frame_db.h
++++ b/common/beerocks/bwl/include/bwl/assoc_frame_db.h
+@@ -52,6 +52,9 @@ bool remove_assoc_frame(const std::string &sta_mac);
+  * @return true if a Basic-variant MLE with a valid MLD MAC field was found,
+  *         false otherwise (frame too short, no MLE, or non-Basic variant).
+  */
++// Identity seeds only: callers must verify current membership and AP ownership.
++std::vector<std::string> restore_assoc_peer_macs_from_db(const std::string &mld_mac);
++
+ bool extract_mld_mac_from_assoc_frame(const std::vector<uint8_t> &frame,
+                                       std::string &mld_mac_out);
+ 
+diff --git a/common/beerocks/bwl/include/bwl/nl80211_client.h b/common/beerocks/bwl/include/bwl/nl80211_client.h
+index 04a2bf06c..cabb7446a 100644
+--- a/common/beerocks/bwl/include/bwl/nl80211_client.h
++++ b/common/beerocks/bwl/include/bwl/nl80211_client.h
+@@ -77,6 +77,27 @@ public:
+         NOT_ASSOCIATED,
+     };
+ 
++    // GET_STATION membership is independent of statistics and peer-address availability.
++    struct sta_mlo_link {
++        uint8_t link_id = 0;
++        sMacAddr peer_mac{};
++        bool peer_mac_valid = false;
++    };
++    struct sta_mlo_info {
++        bool station_present = false;
++        bool station_absent = false;
++        bool membership_verified = false;
++        std::vector<sta_mlo_link> links;
++    };
++
++    // Optional so dummy clients and other backends retain their existing contract.
++    virtual bool get_sta_mlo_links(const std::string &interface_name, const sMacAddr &sta_mac,
++                                  sta_mlo_info &info)
++    {
++        info = {};
++        return false;
++    }
++
+     /**
+      * @brief Interface information
+      *
+diff --git a/common/beerocks/bwl/include/bwl/nl80211_client_impl.h b/common/beerocks/bwl/include/bwl/nl80211_client_impl.h
+index 57370d400..db9374717 100644
+--- a/common/beerocks/bwl/include/bwl/nl80211_client_impl.h
++++ b/common/beerocks/bwl/include/bwl/nl80211_client_impl.h
+@@ -92,6 +92,9 @@ public:
+     virtual bool get_sta_info(const std::string &interface_name, const sMacAddr &sta_mac_address,
+                               sta_info &sta_info) override;
+ 
++    bool get_sta_mlo_links(const std::string &interface_name, const sMacAddr &sta_mac,
++                          sta_mlo_info &info) override;
++
+     /**
+      * @brief Gets survey information.
+      *
+diff --git a/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp b/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
+index 89105ee2f..7e13e9856 100644
+--- a/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
++++ b/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
+@@ -27,6 +27,7 @@
+ #include <cstdint>
+ #include <cmath>
+ #include <fcntl.h>
++#include <poll.h>
+ #include <cstring>
+ #include <unistd.h>
+ #include <cstdio>
+@@ -7951,16 +7952,378 @@ bool ap_wlan_hal_nl80211::update_hostapd_punct_bitmap(uint16_t punct_bitmap)
+     return true;
+ }
+ 
++namespace {
++parsed_line_t recovery_parse_reply(const std::string &raw)
++{
++    parsed_line_t fields;
++    std::istringstream input(raw);
++    std::string line;
++    while (std::getline(input, line)) {
++        if (!line.empty() && line.back() == '\r') line.pop_back();
++        const auto equal = line.find('=');
++        if (equal != std::string::npos) fields[line.substr(0, equal)] = line.substr(equal + 1);
++    }
++    return fields;
++}
++
++bool recovery_peer_mac(const std::string &text, sMacAddr &mac)
++{
++    if (text.size() != 17) {
++        return false;
++    }
++    for (size_t i = 0; i < text.size(); ++i) {
++        if (i % 3 == 2 ? text[i] != ':' : !std::isxdigit(static_cast<unsigned char>(text[i]))) {
++            return false;
++        }
++    }
++    mac = tlvf::mac_from_string(text);
++    return mac != sMacAddr{} && !(mac.oct[0] & 1);
++}
++
++std::vector<sMacAddr> recovery_hostapd_peers(const parsed_line_t &reply)
++{
++    std::vector<sMacAddr> peers;
++    for (unsigned id = 0; id < 16; ++id) {
++        auto value = reply.find("peer_addr[" + std::to_string(id) + "]");
++        sMacAddr mac{};
++        if (value != reply.end() && recovery_peer_mac(value->second, mac) &&
++            std::find(peers.begin(), peers.end(), mac) == peers.end()) {
++            peers.push_back(mac);
++        }
++    }
++    return peers;
++}
++
++uint8_t recovery_mlo_modes(const parsed_line_t &reply)
++{
++    uint8_t modes = 0;
++    auto enabled = [&](const std::string &key, const std::string &value) {
++        auto field = reply.find(key);
++        return field != reply.end() && field->second == value;
++    };
++    if (enabled("EMLSR_support", "yes")) modes |= beerocks::message::MLO_MODE_EMLSR;
++    if (enabled("EMLMR_support", "yes")) modes |= beerocks::message::MLO_MODE_EMLMR;
++    for (unsigned id = 0; id < 16; ++id) {
++        const auto key = "link_type[" + std::to_string(id) + "]";
++        if (enabled(key, "STR")) modes |= beerocks::message::MLO_MODE_STR;
++        if (enabled(key, "NSTR")) modes |= beerocks::message::MLO_MODE_NSTR;
++    }
++    return modes ? modes : static_cast<uint8_t>(beerocks::message::MLO_MODE_STR);
++}
++} // namespace
++
++bool ap_wlan_hal_nl80211::mlo_recovery_send(const std::string &iface,
++                                         const std::string &command)
++{
++    auto &job = *m_mlo_recovery;
++    job.socket.reset(new wpa_ctrl_socket_cmd(job.control_directory + iface));
++    if (!job.socket->connect() || !job.socket->send_async(command)) {
++        job.socket.reset();
++        return false;
++    }
++    job.command_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
++    return true;
++}
++
++bool ap_wlan_hal_nl80211::begin_mlo_reconstruction(const sMacAddr &sta,
++                                                  const sMacAddr &ap_mld,
++                                                  const sMacAddr &bssid, int8_t vap_id)
++{
++    if (m_mlo_recovery || !m_nl80211_client || sta == sMacAddr{} || ap_mld == sMacAddr{}) {
++        return false;
++    }
++    auto vap = m_radio_info.available_vaps.find(vap_id);
++    if (vap == m_radio_info.available_vaps.end() ||
++        tlvf::mac_from_string(vap->second.mac) != bssid ||
++        tlvf::mac_from_string(vap->second.ap_mld_mac) != ap_mld) {
++        return false;
++    }
++    const auto command_path = wpa_ctrl_command_path(vap->second.bss);
++    if (command_path.empty()) {
++        return false;
++    }
++    auto job = std::unique_ptr<MloRecoveryJob>(new MloRecoveryJob);
++    job->sta = sta;
++    job->ap_mld = ap_mld;
++    job->reporting_bssid = bssid;
++    job->vap_id = vap_id;
++    job->iface = vap->second.bss;
++    job->ssid = vap->second.ssid;
++    extractLinkBaseInterface(job->iface, job->base_iface);
++    const auto slash = command_path.find_last_of('/');
++    if (slash == std::string::npos) {
++        return false;
++    }
++    job->control_directory = command_path.substr(0, slash + 1);
++    job->job_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
++    m_mlo_recovery = std::move(job);
++    if (!mlo_recovery_send(m_mlo_recovery->iface, "STA " + tlvf::mac_to_string(sta))) {
++        cancel_mlo_reconstruction();
++        return false;
++    }
++    return true;
++}
++
++void ap_wlan_hal_nl80211::cancel_mlo_reconstruction() { m_mlo_recovery.reset(); }
++
++bool ap_wlan_hal_nl80211::mlo_reconstruction_for(const sMacAddr &mac) const
++{
++    return m_mlo_recovery && (m_mlo_recovery->sta == mac ||
++        std::find(m_mlo_recovery->candidates.begin(), m_mlo_recovery->candidates.end(), mac) !=
++            m_mlo_recovery->candidates.end() ||
++        std::any_of(m_mlo_recovery->membership.links.begin(), m_mlo_recovery->membership.links.end(),
++                    [&](const auto &link) { return link.peer_mac_valid && link.peer_mac == mac; }));
++}
++
++bool ap_wlan_hal_nl80211::poll_mlo_reconstruction(MloSnapshot &snapshot)
++{
++    snapshot = {};
++    if (!m_mlo_recovery) {
++        return true;
++    }
++    auto &job = *m_mlo_recovery;
++    auto finish = [&](MloSnapshotStatus status) {
++        job.snapshot.status = status;
++        if (job.snapshot.source.empty()) {
++            job.snapshot.source = job.membership.membership_verified ? "nl80211" : "hostapd";
++        }
++        if (status == MloSnapshotStatus::COMPLETE) job.snapshot.reason = "current membership verified";
++        else if (job.snapshot.reason.empty()) job.snapshot.reason = "incomplete peer mapping";
++        snapshot = std::move(job.snapshot);
++        LOG(DEBUG) << "MLO reconstruction result: sta=" << job.sta << " ap_mld=" << job.ap_mld
++                   << " status=" << int(status) << " affiliates=" << snapshot.affiliates.size()
++                   << " source=" << snapshot.source << " reason=" << snapshot.reason;
++        cancel_mlo_reconstruction();
++        return true;
++    };
++    auto vap = m_radio_info.available_vaps.find(job.vap_id);
++    if (vap == m_radio_info.available_vaps.end() || vap->second.bss != job.iface ||
++        vap->second.ssid != job.ssid || tlvf::mac_from_string(vap->second.mac) != job.reporting_bssid ||
++        tlvf::mac_from_string(vap->second.ap_mld_mac) != job.ap_mld) {
++        job.snapshot.affiliates.clear();
++        job.snapshot.reason = "AP or VAP context changed";
++        return finish(MloSnapshotStatus::UNKNOWN);
++    }
++    if (std::chrono::steady_clock::now() >= job.job_deadline &&
++        job.membership.membership_verified && job.phase != MloRecoveryJob::Phase::VERIFY) {
++        job.incomplete = true;
++        job.snapshot.reason = "job deadline exceeded";
++        job.socket.reset();
++        job.phase = MloRecoveryJob::Phase::VERIFY;
++    } else if (std::chrono::steady_clock::now() >= job.job_deadline &&
++               job.phase != MloRecoveryJob::Phase::VERIFY) {
++        return finish(job.snapshot.affiliates.empty() ? MloSnapshotStatus::UNKNOWN
++                                                     : MloSnapshotStatus::PARTIAL);
++    }
++    if (job.phase == MloRecoveryJob::Phase::MEMBERSHIP) {
++        m_nl80211_client->get_sta_mlo_links(job.iface, job.sta, job.membership);
++        if (job.membership.station_absent) {
++            job.snapshot.source = "nl80211";
++            job.snapshot.reason = job.hostapd_present ? "hostapd and kernel disagree" : "kernel station absent";
++            // A previously successful STA lookup conflicts with absence; retry rather than prune.
++            return finish(job.hostapd_present ? MloSnapshotStatus::UNKNOWN
++                                              : MloSnapshotStatus::ABSENT);
++        }
++        if (!job.hostapd_present && !job.membership.membership_verified) {
++            job.snapshot.reason = "hostapd identity and kernel membership unavailable";
++            return finish(MloSnapshotStatus::UNKNOWN);
++        }
++        if (job.candidates.empty()) {
++            for (const auto &seed : restore_assoc_peer_macs_from_db(tlvf::mac_to_string(job.sta))) {
++                sMacAddr mac{};
++                if (job.candidates.size() < 32 && recovery_peer_mac(seed, mac)) job.candidates.push_back(mac);
++            }
++        }
++        if (!job.membership.membership_verified) {
++            // Probe possible AP links independently; peer-array indices are only identity seeds.
++            job.incomplete = true;
++            for (uint8_t id = 0; id < 16; ++id) {
++                nl80211_client::sta_mlo_link link;
++                link.link_id = id;
++                job.membership.links.push_back(link);
++            }
++        }
++        if (job.membership.links.empty()) {
++            job.snapshot.reason = "no current MLO members returned";
++            return finish(MloSnapshotStatus::UNKNOWN);
++        }
++        job.phase = MloRecoveryJob::Phase::STATUS;
++        job.socket.reset();
++        return false;
++    }
++    if (job.phase == MloRecoveryJob::Phase::VERIFY) {
++        nl80211_client::sta_mlo_info current;
++        m_nl80211_client->get_sta_mlo_links(job.iface, job.sta, current);
++        if (!current.membership_verified || current.station_absent ||
++            current.links.size() != job.membership.links.size()) {
++            job.snapshot.reason = "membership changed or revalidation unavailable";
++            job.snapshot.affiliates.clear();
++            return finish(MloSnapshotStatus::UNKNOWN);
++        }
++        for (const auto &link : job.membership.links) {
++            if (std::none_of(current.links.begin(), current.links.end(), [&](const auto &now) {
++                    return now.link_id == link.link_id && now.peer_mac_valid == link.peer_mac_valid &&
++                           (!now.peer_mac_valid || now.peer_mac == link.peer_mac);
++                })) {
++                job.snapshot.affiliates.clear();
++                return finish(MloSnapshotStatus::UNKNOWN);
++            }
++        }
++        return finish(!job.incomplete &&
++                              job.snapshot.affiliates.size() == current.links.size()
++                          ? MloSnapshotStatus::COMPLETE : MloSnapshotStatus::PARTIAL);
++    }
++    if (job.phase != MloRecoveryJob::Phase::STA && job.link_index >= job.membership.links.size()) {
++        if (job.membership.membership_verified) {
++            job.phase = MloRecoveryJob::Phase::VERIFY;
++            return false;
++        }
++        return finish(job.snapshot.affiliates.empty() ? MloSnapshotStatus::UNKNOWN
++                                                     : MloSnapshotStatus::PARTIAL);
++    }
++    const auto link_iface = job.phase == MloRecoveryJob::Phase::STA ? job.iface :
++        get_interface_for_link(job.base_iface, job.membership.links[job.link_index].link_id);
++    if (!job.socket) {
++        const auto command = job.phase == MloRecoveryJob::Phase::STATUS ? "STATUS" :
++                             "STA " + tlvf::mac_to_string(job.candidates[job.candidate_index]);
++        if (!mlo_recovery_send(link_iface, command)) {
++            job.incomplete = true;
++            job.phase = MloRecoveryJob::Phase::STATUS;
++            ++job.link_index;
++        }
++        return false;
++    }
++    std::string raw;
++    const auto reply = job.socket->receive_async(raw);
++    if (reply == wpa_ctrl_socket_cmd::AsyncReply::PENDING &&
++        std::chrono::steady_clock::now() < job.command_deadline) {
++        return false;
++    }
++    job.socket.reset(); // Late responses cannot contaminate the next request.
++    const bool received = reply == wpa_ctrl_socket_cmd::AsyncReply::READY &&
++                          raw.compare(0, 4, "FAIL") != 0 && raw.compare(0, 7, "UNKNOWN") != 0;
++    parsed_line_t fields;
++    if (received) {
++        fields = recovery_parse_reply(raw);
++    }
++    if (job.phase == MloRecoveryJob::Phase::STA) {
++        sMacAddr identity{};
++        auto mlo = fields.find("MLO");
++        const bool reported_mlo = mlo != fields.end() && mlo->second == "yes";
++        job.hostapd_present = received && reported_mlo &&
++                              recovery_peer_mac(raw.substr(0, raw.find('\n')), identity) &&
++                              (identity == job.sta || tlvf::mac_from_string(fields["mld_addr"]) == job.sta ||
++                               tlvf::mac_from_string(fields["mld_mac"]) == job.sta);
++        if (job.hostapd_present) {
++            job.candidates = recovery_hostapd_peers(fields);
++            job.host_candidates = job.candidates;
++            for (const auto &seed : restore_assoc_peer_macs_from_db(tlvf::mac_to_string(job.sta))) {
++                sMacAddr mac{};
++                if (job.candidates.size() < 32 && recovery_peer_mac(seed, mac) &&
++                    std::find(job.candidates.begin(), job.candidates.end(), mac) == job.candidates.end()) {
++                    job.candidates.push_back(mac);
++                }
++            }
++            job.snapshot.modes = recovery_mlo_modes(fields);
++        }
++        job.phase = MloRecoveryJob::Phase::MEMBERSHIP;
++        return false;
++    }
++    auto add_affiliate = [&](const sMacAddr &mac) {
++        if (job.snapshot.affiliates.size() >= beerocks::message::DEV_MAX_RADIOS ||
++            std::any_of(job.snapshot.affiliates.begin(), job.snapshot.affiliates.end(), [&](const auto &old) {
++                return old.mac == mac || old.bssid == job.link_bssid;
++            })) {
++            job.incomplete = true;
++            return;
++        }
++        MloAffiliate affiliate;
++        affiliate.link_id = job.membership.links[job.link_index].link_id;
++        affiliate.mac = mac;
++        affiliate.bssid = job.link_bssid;
++        job.snapshot.affiliates.push_back(affiliate);
++    };
++    if (job.phase == MloRecoveryJob::Phase::STATUS) {
++        job.link_bssid = {};
++        for (unsigned id = 0; received && id < beerocks::eBeeRocksIfaceIds::IFACE_TOTAL_VAPS; ++id) {
++            const auto index = std::to_string(id);
++            sMacAddr bssid{};
++            if (fields["ssid[" + index + "]"] == job.ssid &&
++                recovery_peer_mac(fields["bssid[" + index + "]"], bssid)) {
++                if (job.link_bssid != sMacAddr{} && job.link_bssid != bssid) {
++                    job.link_bssid = {};
++                    break;
++                }
++                job.link_bssid = bssid;
++            }
++        }
++        const auto &link = job.membership.links[job.link_index];
++        if (job.link_bssid == sMacAddr{}) {
++            job.snapshot.reason = "AP link BSSID unresolved";
++            job.incomplete = true;
++            ++job.link_index;
++        } else if (link.peer_mac_valid) {
++            if (job.snapshot.source.empty()) job.snapshot.source = "nl80211";
++            else if (job.snapshot.source != "nl80211") job.snapshot.source = "mixed";
++            add_affiliate(link.peer_mac);
++            ++job.link_index;
++        } else if (!job.candidates.empty()) {
++            job.candidate_index = 0;
++            job.phase = MloRecoveryJob::Phase::PEER;
++        } else {
++            job.incomplete = true;
++            ++job.link_index;
++        }
++        return false;
++    }
++    sMacAddr peer{};
++    // An aggregate STA reply can be returned on every AP link, especially when
++    // the MLD MAC aliases a peer MAC. Require an explicit BSSID binding before
++    // using hostapd or a saved frame to fill a missing kernel peer address.
++    const bool bound_to_link = tlvf::mac_from_string(fields["bssid"]) == job.link_bssid ||
++                              tlvf::mac_from_string(fields["associated_bssid"]) == job.link_bssid;
++    const bool matched = received && recovery_peer_mac(raw.substr(0, raw.find('\n')), peer) &&
++                         peer == job.candidates[job.candidate_index] &&
++                         bound_to_link &&
++                         fields["flags"].find("[ASSOC]") != std::string::npos &&
++                         (tlvf::mac_from_string(fields["mld_addr"]) == job.sta ||
++                          tlvf::mac_from_string(fields["mld_mac"]) == job.sta ||
++                          std::find(job.host_candidates.begin(), job.host_candidates.end(), peer) !=
++                              job.host_candidates.end());
++    if (matched) {
++        const std::string source = std::find(job.host_candidates.begin(), job.host_candidates.end(), peer) !=
++                                          job.host_candidates.end() ? "hostapd" : "assoc-frame";
++        if (job.snapshot.source.empty()) job.snapshot.source = source;
++        else if (job.snapshot.source != source) job.snapshot.source = "mixed";
++        add_affiliate(peer);
++    }
++    if (matched || ++job.candidate_index >= job.candidates.size()) {
++        job.incomplete |= !matched;
++        ++job.link_index;
++        job.phase = MloRecoveryJob::Phase::STATUS;
++    }
++    return false;
++}
++
+ void ap_wlan_hal_nl80211::detect_mlo_client(
+     const std::string &sta_mac, const std::string &interface, int vap_id,
+-    sACTION_APMANAGER_CLIENT_ASSOCIATED_NOTIFICATION *msg)
++    sACTION_APMANAGER_CLIENT_ASSOCIATED_NOTIFICATION *msg, const parsed_line_t *cached_reply,
++    std::chrono::steady_clock::time_point deadline)
+ {
+     bool is_mlo = false;
+     std::vector<sAffiliatedStaInfo> affiliated_links;
+     uint8_t mlo_modes = 0;
+ 
+     parsed_obj_map_t sta_reply;
+-    if (wpa_ctrl_send_msg("STA " + sta_mac, sta_reply, interface)) {
++    std::string raw_reply;
++    bool sta_received = cached_reply != nullptr;
++    if (cached_reply) {
++        sta_reply = *cached_reply;
++    } else if (mlo_query_bounded("STA " + sta_mac, interface, raw_reply, deadline)) {
++        sta_reply = recovery_parse_reply(raw_reply);
++        sta_received = true;
++    }
++    if (sta_received) {
+         // Check MLO=yes field - present for MLO clients, MLO=no for legacy
+         auto mlo_it = sta_reply.find("MLO");
+         if (mlo_it != sta_reply.end() && mlo_it->second == "yes") {
+@@ -7983,7 +8346,8 @@ void ap_wlan_hal_nl80211::detect_mlo_client(
+             // Use continue (not break) so non-contiguous link IDs (e.g. 0, 2) are
+             // all visited and no affiliated link is silently dropped.
+             int8_t cur_mld_id = m_radio_info.available_vaps[vap_id].mld_id;
+-            for (int i = 0; i < static_cast<int>(beerocks::message::DEV_MAX_RADIOS); i++) {
++            const auto validated_peers = recovery_hostapd_peers(sta_reply);
++            for (int i = 0; i < 16; i++) {
+                 std::string peer_key = "peer_addr[" + std::to_string(i) + "]";
+                 auto peer_it         = sta_reply.find(peer_key);
+                 if (peer_it == sta_reply.end() || peer_it->second.empty()) {
+@@ -7992,6 +8356,10 @@ void ap_wlan_hal_nl80211::detect_mlo_client(
+ 
+                 sAffiliatedStaInfo aff_info{};
+                 aff_info.affiliated_sta_mac = tlvf::mac_from_string(peer_it->second);
++                if (std::find(validated_peers.begin(), validated_peers.end(),
++                              aff_info.affiliated_sta_mac) == validated_peers.end()) {
++                    continue;
++                }
+ 
+                 // Resolve the per-link AP BSSID for link ID i.
+                 //
+@@ -8028,7 +8396,9 @@ void ap_wlan_hal_nl80211::detect_mlo_client(
+                 const std::string &reporting_ssid =
+                     m_radio_info.available_vaps[vap_id].ssid;
+                 parsed_obj_map_t link_status;
+-                if (wpa_ctrl_send_msg("STATUS", link_status, link_ifname)) {
++                std::string status_reply;
++                if (mlo_query_bounded("STATUS", link_ifname, status_reply, deadline)) {
++                    link_status = recovery_parse_reply(status_reply);
+                     for (int b = 0; b < static_cast<int>(beerocks::eBeeRocksIfaceIds::IFACE_TOTAL_VAPS); b++) {
+                         const std::string idx = std::to_string(b);
+                         auto bssid_it         = link_status.find("bssid[" + idx + "]");
+@@ -8073,7 +8443,12 @@ void ap_wlan_hal_nl80211::detect_mlo_client(
+                 LOG(DEBUG) << "Affiliated link " << i << ": sta_mac="
+                            << aff_info.affiliated_sta_mac << " bssid=" << aff_info.bssid;
+ 
+-                affiliated_links.push_back(aff_info);
++                if (link_bssid_resolved && affiliated_links.size() < beerocks::message::DEV_MAX_RADIOS &&
++                    std::none_of(affiliated_links.begin(), affiliated_links.end(), [&](const auto &old) {
++                        return old.affiliated_sta_mac == aff_info.affiliated_sta_mac || old.bssid == aff_info.bssid;
++                    })) {
++                    affiliated_links.push_back(aff_info);
++                }
+             }
+ 
+             // Determine MLO mode from EMLSR/EMLMR support flags
+@@ -8086,7 +8461,7 @@ void ap_wlan_hal_nl80211::detect_mlo_client(
+                 mlo_modes |= beerocks::message::MLO_MODE_EMLMR;
+             }
+             // Check link_type[N] for STR/NSTR across all links
+-            for (int i = 0; i < static_cast<int>(beerocks::message::DEV_MAX_RADIOS); i++) {
++            for (int i = 0; i < 16; i++) {
+                 std::string lt_key = "link_type[" + std::to_string(i) + "]";
+                 auto lt_it         = sta_reply.find(lt_key);
+                 if (lt_it == sta_reply.end()) {
+@@ -8124,12 +8499,42 @@ void ap_wlan_hal_nl80211::detect_mlo_client(
+     }
+ }
+ 
++bool ap_wlan_hal_nl80211::mlo_query_bounded(const std::string &command,
++                                          const std::string &iface, std::string &reply,
++                                          std::chrono::steady_clock::time_point deadline)
++{
++    reply.clear();
++    deadline = std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(100));
++    if (std::chrono::steady_clock::now() >= deadline) return false;
++    const auto path = wpa_ctrl_command_path(iface);
++    if (path.empty()) return false;
++    wpa_ctrl_socket_cmd socket(path);
++    if (!socket.connect() || !socket.send_async(command)) return false;
++    while (std::chrono::steady_clock::now() < deadline) {
++        const auto result = socket.receive_async(reply);
++        if (result == wpa_ctrl_socket_cmd::AsyncReply::READY) return true;
++        if (result == wpa_ctrl_socket_cmd::AsyncReply::ERROR) return false;
++        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
++            deadline - std::chrono::steady_clock::now()).count();
++        if (remaining <= 0) return false;
++        pollfd descriptor{socket.fd(), POLLIN, 0};
++        if (poll(&descriptor, 1, static_cast<int>(remaining)) < 0 && errno != EINTR) return false;
++    }
++    return false;
++}
++
+ bool ap_wlan_hal_nl80211::generate_connected_clients_events(
+     bool &is_finished_all_clients, std::chrono::steady_clock::time_point max_iteration_timeout)
+ {
+     LOG(TRACE) << __func__;
+ 
+     for (const auto &vap : m_radio_info.available_vaps) {
++        if (vap.first < m_enumeration_vap) continue;
++        if (vap.first != m_enumeration_vap) {
++            m_enumeration_vap = vap.first;
++            m_enumeration_started = false;
++            m_enumeration_client.clear();
++        }
+         // A VAP can still be in available_vaps while its wpa_ctrl socket has already been
+         // torn down (e.g. mid wifi_disable) - add_interface() calls del_interface() as soon
+         // as the cmd socket fails to (re)connect. Sending "STA-FIRST" on such a VAP doesn't
+@@ -8142,12 +8547,17 @@ bool ap_wlan_hal_nl80211::generate_connected_clients_events(
+             continue;
+         }
+ 
+-        char *reply = nullptr;
+-        bool m_queried_first = false;
++        const char *reply = nullptr;
++        bool m_queried_first = m_enumeration_started;
++        std::string enumeration_reply;
+         std::string cmd = "";
+-        std::string client_mac = "";
++        std::string client_mac = m_enumeration_client;
+ 
+         do {
++            if (std::chrono::steady_clock::now() >= max_iteration_timeout) {
++                is_finished_all_clients = false;
++                return true;
++            }
+             if (m_queried_first) {
+                 cmd = "STA-NEXT " + client_mac;
+             } else {
+@@ -8155,13 +8565,13 @@ bool ap_wlan_hal_nl80211::generate_connected_clients_events(
+             }
+             reply = nullptr;
+ 
+-            if (!wpa_ctrl_send_msg(cmd,&reply,vap.second.bss)) {
+-                LOG(ERROR) << __func__ << ": cmd='" << cmd << "' failed!";
+-                // The VAP's control socket may have been closed concurrently (e.g. torn down
+-                // by wifi_disable) - skip it instead of failing the whole call, which would
+-                // otherwise crash and restart the fronthaul_manager process.
+-                break;
++            if (!mlo_query_bounded(cmd, vap.second.bss, enumeration_reply, max_iteration_timeout)) {
++                is_finished_all_clients = false;
++                return true; // Preserve the cursor; a timeout does not mean no more clients.
+             }
++            reply = enumeration_reply.c_str();
++            if (enumeration_reply.compare(0, 4, "FAIL") == 0 ||
++                enumeration_reply.compare(0, 7, "UNKNOWN") == 0) break;
+             m_queried_first = true;
+ 
+             if (!(*reply) || std::strlen(reply) == 0) {
+@@ -8355,7 +8765,9 @@ bool ap_wlan_hal_nl80211::generate_connected_clients_events(
+             }
+ 
+             // --- MLO Detection via hostapd STA command ---
+-            detect_mlo_client(client_mac, vap.second.bss, vap.first, msg);
++            auto enumerated_sta = recovery_parse_reply(enumeration_reply);
++            detect_mlo_client(client_mac, vap.second.bss, vap.first, msg, &enumerated_sta,
++                              max_iteration_timeout);
+ 
+             LOG(DEBUG) << "Pushing STA_Connected event for MAC: " << msg->params.mac
+                        << ", BSSID: " << msg->params.bssid
+@@ -8364,16 +8776,23 @@ bool ap_wlan_hal_nl80211::generate_connected_clients_events(
+ 
+             // Add the message to the queue
+             event_queue_push(Event::STA_Connected, msg_buff);
++            m_enumeration_started = true;
++            m_enumeration_client = client_mac;
+         } while (std::strlen(reply) > 0);
++        m_enumeration_vap = vap.first + 1;
++        m_enumeration_started = false;
++        m_enumeration_client.clear();
+     }
+     is_finished_all_clients = true;
++    m_enumeration_vap = -1;
+     return true;
+ }
+ 
+ bool ap_wlan_hal_nl80211::pre_generate_connected_clients_events()
+ {
+-
+-    LOG(TRACE) << __func__ << " - NOT IMPLEMENTED!";
++    m_enumeration_vap = -1;
++    m_enumeration_started = false;
++    m_enumeration_client.clear();
+     return true;
+ }
+ 
+diff --git a/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.h b/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.h
+index 61a4bf8fe..e840a6433 100644
+--- a/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.h
++++ b/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.h
+@@ -67,6 +67,12 @@ public:
+ 
+     virtual ~ap_wlan_hal_nl80211();
+ 
++    bool begin_mlo_reconstruction(const sMacAddr &sta, const sMacAddr &ap_mld,
++                                  const sMacAddr &bssid, int8_t vap_id) override;
++    bool poll_mlo_reconstruction(MloSnapshot &snapshot) override;
++    void cancel_mlo_reconstruction() override;
++    bool mlo_reconstruction_for(const sMacAddr &mac) const override;
++
+     virtual HALState attach(bool block = false) override;
+     bool refresh_radio_info() override;
+     bool validate_radio_mac() override;
+@@ -413,7 +419,37 @@ private:
+      * @param msg       Notification message whose MLO fields are filled in-place.
+      */
+     void detect_mlo_client(const std::string &sta_mac, const std::string &interface, int vap_id,
+-                           sACTION_APMANAGER_CLIENT_ASSOCIATED_NOTIFICATION *msg);
++                           sACTION_APMANAGER_CLIENT_ASSOCIATED_NOTIFICATION *msg,
++                           const parsed_obj_map_t *cached_reply = nullptr,
++                           std::chrono::steady_clock::time_point deadline =
++                               std::chrono::steady_clock::time_point::max());
++    bool mlo_query_bounded(const std::string &command, const std::string &iface,
++                          std::string &reply, std::chrono::steady_clock::time_point deadline);
++
++    struct MloRecoveryJob {
++        enum class Phase { STA, MEMBERSHIP, STATUS, PEER, VERIFY };
++        Phase phase = Phase::STA;
++        sMacAddr sta{}, ap_mld{}, reporting_bssid{};
++        int8_t vap_id = -1;
++        std::string iface, base_iface, control_directory, ssid;
++        std::unique_ptr<wpa_ctrl_socket_cmd> socket;
++        std::chrono::steady_clock::time_point command_deadline;
++        nl80211_client::sta_mlo_info membership;
++        std::vector<sMacAddr> candidates;
++        std::vector<sMacAddr> host_candidates;
++        size_t link_index = 0, candidate_index = 0;
++        sMacAddr link_bssid{};
++        MloSnapshot snapshot;
++        bool incomplete = false;
++        bool hostapd_present = false;
++        std::chrono::steady_clock::time_point job_deadline;
++    };
++    std::unique_ptr<MloRecoveryJob> m_mlo_recovery;
++    bool mlo_recovery_send(const std::string &iface, const std::string &command);
++
++    int m_enumeration_vap = -1;
++    bool m_enumeration_started = false;
++    std::string m_enumeration_client;
+ 
+     /**
+      * @brief Best-effort cleanup of any stale hostapd/kernel state still registered
+diff --git a/common/beerocks/bwl/nl80211/base_wlan_hal_nl80211.h b/common/beerocks/bwl/nl80211/base_wlan_hal_nl80211.h
+index 7173107a6..7a29749f9 100644
+--- a/common/beerocks/bwl/nl80211/base_wlan_hal_nl80211.h
++++ b/common/beerocks/bwl/nl80211/base_wlan_hal_nl80211.h
+@@ -323,6 +323,12 @@ protected:
+ 
+     std::unique_ptr<nl80211_client> m_nl80211_client;
+ 
++    std::string wpa_ctrl_command_path(const std::string &interface) const
++    {
++        auto socket = m_wpa_ctrl_client.get_socket_cmd(interface);
++        return socket ? socket->path() : std::string{};
++    }
++
+     // Wiphy identity survives MLO link/VAP teardown. Keep it separately from the
+     // transient interface name so radio-scoped vendor commands can still be sent
+     // after the link interface has disappeared.
+diff --git a/common/beerocks/bwl/nl80211/wpa_ctrl_client.cpp b/common/beerocks/bwl/nl80211/wpa_ctrl_client.cpp
+index e47eccb6f..e517ff819 100644
+--- a/common/beerocks/bwl/nl80211/wpa_ctrl_client.cpp
++++ b/common/beerocks/bwl/nl80211/wpa_ctrl_client.cpp
+@@ -9,6 +9,8 @@
+ #include "wpa_ctrl_client.h"
+ 
+ #include <easylogging++.h>
++#include <cerrno>
++#include <sys/socket.h>
+ 
+ extern "C" {
+ #include <wpa_ctrl.h>
+@@ -64,6 +66,34 @@ bool wpa_ctrl_socket_cmd::disconnect(bool force)
+     return true;
+ }
+ 
++bool wpa_ctrl_socket_cmd::send_async(const std::string &cmd)
++{
++    return m_ctx && send(fd(), cmd.data(), cmd.size(), MSG_DONTWAIT | MSG_NOSIGNAL) ==
++                        static_cast<ssize_t>(cmd.size());
++}
++
++wpa_ctrl_socket_cmd::AsyncReply wpa_ctrl_socket_cmd::receive_async(std::string &reply)
++{
++    reply.clear();
++    if (!m_ctx) {
++        return AsyncReply::ERROR;
++    }
++    const auto size = recv(fd(), nullptr, 0, MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC);
++    if (size < 0) {
++        return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR
++                   ? AsyncReply::PENDING : AsyncReply::ERROR;
++    }
++    if (size == 0 || size >= 65536) {
++        return AsyncReply::ERROR;
++    }
++    std::vector<char> buffer(static_cast<size_t>(size));
++    if (recv(fd(), buffer.data(), buffer.size(), MSG_DONTWAIT | MSG_TRUNC) != size) {
++        return AsyncReply::ERROR;
++    }
++    reply.assign(buffer.data(), static_cast<size_t>(size));
++    return AsyncReply::READY;
++}
++
+ bool wpa_ctrl_socket_cmd::request(const std::string &cmd, char *buffer, size_t buff_size,
+                                   int retry_max, bool *timed_out)
+ {
+diff --git a/common/beerocks/bwl/nl80211/wpa_ctrl_client.h b/common/beerocks/bwl/nl80211/wpa_ctrl_client.h
+index 819f9140f..0b47c0e42 100644
+--- a/common/beerocks/bwl/nl80211/wpa_ctrl_client.h
++++ b/common/beerocks/bwl/nl80211/wpa_ctrl_client.h
+@@ -176,6 +176,11 @@ public:
+      */
+     bool request(const std::string &cmd, char *buffer, size_t buff_size,
+                  int retry_max = WPA_CTRL_READ_RETRY_MAX, bool *timed_out = nullptr);
++
++    // These are for a dedicated, unattached command socket, never the shared command stream.
++    enum class AsyncReply { PENDING, READY, ERROR };
++    bool send_async(const std::string &cmd);
++    AsyncReply receive_async(std::string &reply);
+ };
+ 
+ /**
+diff --git a/common/beerocks/bwl/shared/nl80211_client_impl.cpp b/common/beerocks/bwl/shared/nl80211_client_impl.cpp
+index 79a26cf58..91eacfac5 100644
+--- a/common/beerocks/bwl/shared/nl80211_client_impl.cpp
++++ b/common/beerocks/bwl/shared/nl80211_client_impl.cpp
+@@ -44,6 +44,7 @@
+ #include <easylogging++.h>
+ 
+ #include <cerrno>
++#include <set>
+ 
+ #include <linux/if_ether.h>
+ #include <linux/nl80211.h>
+@@ -1366,6 +1367,125 @@ bool nl80211_client_impl::get_radio_info(const std::string &interface_name, radi
+         });
+ }
+ 
++bool nl80211_client_impl::get_sta_mlo_links(const std::string &interface_name,
++                                          const sMacAddr &sta_mac, sta_mlo_info &info)
++{
++    info = {};
++    if (!m_socket) {
++        return false;
++    }
++    std::string iface;
++    base_wlan_hal::extractLinkBaseInterface(interface_name, iface);
++    const auto ifindex = if_nametoindex(iface.c_str());
++    if (!ifindex) {
++        return false;
++    }
++    sta_mlo_info parsed;
++    bool malformed = false;
++    const auto result = m_socket->send_receive_msg_result(
++        NL80211_CMD_GET_STATION, 0,
++        [&](nl_msg *msg) {
++            return nla_put_u32(msg, NL80211_ATTR_IFINDEX, ifindex) == 0 &&
++                   nla_put(msg, NL80211_ATTR_MAC, ETH_ALEN, sta_mac.oct) == 0;
++        },
++        [&](nl_msg *msg) {
++            nlattr *tb[NL80211_ATTR_MAX + 1]{};
++            auto *header = static_cast<genlmsghdr *>(nlmsg_data(nlmsg_hdr(msg)));
++            if (nla_parse(tb, NL80211_ATTR_MAX, genlmsg_attrdata(header, 0),
++                          genlmsg_attrlen(header, 0), nullptr) ||
++                !tb[NL80211_ATTR_MAC] || nla_len(tb[NL80211_ATTR_MAC]) != ETH_ALEN) {
++                malformed = true;
++                return;
++            }
++            sMacAddr returned{};
++            tlvf::mac_from_array(static_cast<const uint8_t *>(nla_data(tb[NL80211_ATTR_MAC])),
++                                 returned);
++            if (returned != sta_mac) {
++                if (!tb[NL80211_ATTR_MLD_ADDR] || nla_len(tb[NL80211_ATTR_MLD_ADDR]) != ETH_ALEN) {
++                    malformed = true;
++                    return;
++                }
++                sMacAddr returned_mld{};
++                tlvf::mac_from_array(static_cast<const uint8_t *>(nla_data(tb[NL80211_ATTR_MLD_ADDR])),
++                                     returned_mld);
++                if (returned_mld != sta_mac) {
++                    malformed = true;
++                    return;
++                }
++            }
++            parsed.station_present = true;
++            if (!tb[NL80211_ATTR_MLO_LINKS]) {
++                return; // A flat response is not an authoritative MLO membership list.
++            }
++            nlattr *entry;
++            int remaining = 0;
++            std::set<uint8_t> ids;
++            nla_for_each_nested(entry, tb[NL80211_ATTR_MLO_LINKS], remaining) {
++                nlattr *link[NL80211_ATTR_MAX + 1]{};
++                if (nla_parse_nested(link, NL80211_ATTR_MAX, entry, nullptr) ||
++                    !link[NL80211_ATTR_MLO_LINK_ID] ||
++                    nla_len(link[NL80211_ATTR_MLO_LINK_ID]) != sizeof(uint8_t)) {
++                    malformed = true;
++                    return;
++                }
++                sta_mlo_link member;
++                member.link_id = nla_get_u8(link[NL80211_ATTR_MLO_LINK_ID]);
++                if (member.link_id > 15 || !ids.insert(member.link_id).second) {
++                    malformed = true;
++                    return;
++                }
++                if (link[NL80211_ATTR_STA_INFO]) {
++                    nlattr *stats[NL80211_STA_INFO_MAX + 1]{};
++                    if (nla_parse_nested(stats, NL80211_STA_INFO_MAX,
++                                         link[NL80211_ATTR_STA_INFO], nullptr)) {
++                        malformed = true;
++                        return;
++                    }
++                    if (stats[NL80211_STA_INFO_STA_FLAGS]) {
++                        if (nla_len(stats[NL80211_STA_INFO_STA_FLAGS]) !=
++                            sizeof(nl80211_sta_flag_update)) {
++                            malformed = true;
++                            return;
++                        }
++                        nl80211_sta_flag_update flags{};
++                        std::memcpy(&flags, nla_data(stats[NL80211_STA_INFO_STA_FLAGS]), sizeof(flags));
++                        const uint32_t associated = 1U << NL80211_STA_FLAG_ASSOCIATED;
++                        if ((flags.mask & associated) && !(flags.set & associated)) continue;
++                    }
++                }
++                if (link[NL80211_ATTR_MAC]) {
++                    if (nla_len(link[NL80211_ATTR_MAC]) != ETH_ALEN) {
++                        malformed = true;
++                        return;
++                    }
++                    tlvf::mac_from_array(
++                        static_cast<const uint8_t *>(nla_data(link[NL80211_ATTR_MAC])),
++                        member.peer_mac);
++                    member.peer_mac_valid = member.peer_mac != sMacAddr{} &&
++                                            !(member.peer_mac.oct[0] & 1);
++                }
++                parsed.links.push_back(member);
++            }
++            parsed.membership_verified = remaining == 0;
++            malformed |= remaining != 0;
++        }, 20);
++    if (ifindex != if_nametoindex(iface.c_str())) {
++        return false;
++    }
++    if (!result.success()) {
++        // Only an explicit kernel errno can confirm whole-station absence.
++        info.station_absent = !parsed.station_present && !malformed &&
++                              result.status == netlink_socket::Result::Status::KERNEL_ERROR &&
++                              result.error == -ENOENT;
++        return false;
++    }
++    if (malformed || !parsed.station_present) {
++        return false;
++    }
++    info = std::move(parsed);
++    return true;
++}
++
+ bool nl80211_client_impl::get_sta_info(const std::string &interface_name,
+                                        const sMacAddr &sta_mac_address, sta_info &sta_info)
+ {
+diff --git a/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_action.yaml b/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_action.yaml
+index dc348b243..8da209f5b 100755
+--- a/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_action.yaml
++++ b/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_action.yaml
+@@ -328,7 +328,9 @@ eActionOp_APMANAGER:
+ 
+   ACTION_APMANAGER_SP_RULE_CONFIG_REQUEST: 104
+ 
+-  ACTION_APMANAGER_ENUM_END: 105
++  ACTION_APMANAGER_MLO_RECONSTRUCTION_REQUEST: 105
++  ACTION_APMANAGER_MLO_RECONSTRUCTION_RESPONSE: 106
++  ACTION_APMANAGER_ENUM_END: 107
+ 
+ ####################################################
+ ####################################################
+diff --git a/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_apmanager.yaml b/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_apmanager.yaml
+index 72733c3e9..2e88378eb 100755
+--- a/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_apmanager.yaml
++++ b/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_apmanager.yaml
+@@ -244,6 +244,31 @@ cACTION_APMANAGER_CLIENT_ASSOCIATED_NOTIFICATION:
+     _type: uint8_t
+     _length: []
+ 
++cACTION_APMANAGER_MLO_RECONSTRUCTION_REQUEST:
++  _type: class
++  mac: sMacAddr
++  bssid: sMacAddr
++  link_mac: sMacAddr
++  vap_id: int8_t
++  cookie: uint64_t
++
++cACTION_APMANAGER_MLO_RECONSTRUCTION_RESPONSE:
++  _type: class
++  mac: sMacAddr
++  bssid: sMacAddr
++  link_mac: sMacAddr
++  cookie: uint64_t
++  status:
++    _type: uint8_t
++    _comment: 0 complete, 1 partial, 2 unknown, 3 absent (bwl::ap_wlan_hal::MloSnapshotStatus).
++  mlo_modes: uint8_t
++  num_affiliated_sta:
++    _type: uint8_t
++    _length_var: True
++  affiliated_sta:
++    _type: cMloReconstructedAffiliate
++    _length: [num_affiliated_sta]
++
+ cACTION_APMANAGER_WDS_IFACE_NOTIFICATION:
+   _type: class
+   mac: sMacAddr
+diff --git a/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_common.yaml b/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_common.yaml
+index e171dc1c6..57f95ff6a 100755
+--- a/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_common.yaml
++++ b/common/beerocks/tlvf/yaml/beerocks/tlvf/beerocks_message_common.yaml
+@@ -1247,6 +1247,12 @@ sApChannelReport:
+     _type: uint8_t
+     _length: [channel_list_length]
+ 
++cMloReconstructedAffiliate:
++  _type: class
++  mac: sMacAddr
++  bssid: sMacAddr
++  link_id: uint8_t
++
+ cAffiliatedSta:
+   _type: class
+   bssid:
+diff --git a/controller/src/beerocks/master/tasks/client_steering_task.cpp b/controller/src/beerocks/master/tasks/client_steering_task.cpp
+index f984f2121..1efdfc956 100644
+--- a/controller/src/beerocks/master/tasks/client_steering_task.cpp
++++ b/controller/src/beerocks/master/tasks/client_steering_task.cpp
+@@ -36,7 +36,8 @@ client_steering_task::client_steering_task(db &database, ieee1905_1::CmduMessage
+                                            const std::string &task_name)
+     : task(task_name), m_database(database), m_cmdu_tx(cmdu_tx), m_tasks(tasks), m_sta_mac(sta_mac),
+       m_target_bssid(target_bssid), //Chosen VAP BSSID to steer the client to
+-      m_triggered_by(triggered_by), m_steering_type(steering_type),
++      m_accepted_parent_bssids{target_bssid}, m_triggered_by(triggered_by),
++      m_steering_type(steering_type),
+       m_disassoc_imminent(disassoc_imminent), m_disassoc_timer_ms(disassoc_timer_ms),
+       m_steer_restricted(steer_restricted), m_acl_allowed(acl_allowed),
+       m_is_btm_supported(is_btm_supported), m_abridged(abridged),
+@@ -544,6 +545,12 @@ bool client_steering_task::steer_sta()
+                     for (const auto &affl_ap : ap_mld_pair.second.affiliated_aps) {
+                         if (affl_ap.second.bssid == tlvf::mac_from_string(m_target_bssid)) {
+                             effective_target_bssid = ap_mld_pair.first;
++                            m_accepted_parent_bssids.insert(
++                                tlvf::mac_to_string(ap_mld_pair.first));
++                            for (const auto &link : ap_mld_pair.second.affiliated_aps) {
++                                m_accepted_parent_bssids.insert(
++                                    tlvf::mac_to_string(link.second.bssid));
++                            }
+                             LOG(INFO) << "MLO steer: resolved target BSSID " << m_target_bssid
+                                       << " → AP MLD MAC " << effective_target_bssid;
+                             found = true;
+@@ -620,13 +627,14 @@ void client_steering_task::handle_event(int event_type, void *obj)
+ {
+     if (event_type == STA_CONNECTED) {
+         auto connected_bssid = m_database.get_sta_parent(m_sta_mac);
+-        if (m_target_bssid == connected_bssid) {
++        if (m_accepted_parent_bssids.count(connected_bssid)) {
+             TASK_LOG(DEBUG) << "steering successful for sta " << m_sta_mac << " to bssid "
+-                            << connected_bssid;
++                            << connected_bssid << " (target link " << m_target_bssid << ")";
+             m_steering_success = true;
+         } else {
+             TASK_LOG(ERROR) << "sta " << m_sta_mac << " steered to bssid " << connected_bssid
+-                            << " ,target bssid was " << m_target_bssid;
++                            << " ,target bssid was " << m_target_bssid
++                            << " (not a link of the target AP MLD)";
+             m_sta_connected_wrong_bssid = true;
+             auto source_agent =
+                 m_database.get_agent_by_bssid(tlvf::mac_from_string(m_original_bssid));
+diff --git a/controller/src/beerocks/master/tasks/client_steering_task.h b/controller/src/beerocks/master/tasks/client_steering_task.h
+index 2873a7994..4c30446fd 100644
+--- a/controller/src/beerocks/master/tasks/client_steering_task.h
++++ b/controller/src/beerocks/master/tasks/client_steering_task.h
+@@ -13,6 +13,8 @@
+ #include "task.h"
+ #include "task_pool.h"
+ 
++#include <unordered_set>
++
+ namespace son {
+ class client_steering_task : public task {
+ public:
+@@ -94,6 +96,14 @@ private:
+     task_pool &m_tasks;
+     const std::string m_sta_mac;
+     const std::string m_target_bssid;
++    /**
++     * @brief Parent BSSIDs that count as a successful steer when the STA reconnects.
++     * Always holds m_target_bssid. For an MLO STA whose target link belongs to an AP MLD it
++     * also holds that AP MLD MAC and all of its affiliated link BSSIDs: the controller DB
++     * records an MLO STA's parent as the AP MLD MAC, and a STA that rejoins any link of the
++     * target AP MLD has reached the target.
++     */
++    std::unordered_set<std::string> m_accepted_parent_bssids;
+     const std::string m_triggered_by;
+     std::string m_steering_type;
+     std::string m_ssid_name;
+@@ -142,7 +152,7 @@ private:
+ 
+     /**
+      * @brief Set in handle_event() when a STA_CONNECTED event arrives but the STA ended up on
+-     * a BSSID other than m_target_bssid.
++     * a BSSID not in m_accepted_parent_bssids.
+      */
+     bool m_sta_connected_wrong_bssid = false;
+ 
+-- 
+2.34.1
+

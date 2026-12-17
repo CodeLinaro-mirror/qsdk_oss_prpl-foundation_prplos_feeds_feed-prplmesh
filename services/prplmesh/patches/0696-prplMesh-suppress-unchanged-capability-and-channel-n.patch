@@ -1,0 +1,466 @@
+From d4219d325f72b023519f4b5b0b1464ce9ed72d26 Mon Sep 17 00:00:00 2001
+From: Gnanaprakash Elumalai <gelumala@qti.qualcomm.com>
+Date: Tue, 15 Dec 2026 20:45:20 +0530
+Subject: [PATCH]   prplMesh: suppress unchanged capability and channel
+ notifications
+
+  Problem:
+      Repeated capability and channel notifications trigger unnecessary
+      steering topology refreshes. This event traffic can delay station
+      metric processing and supervision timers in CR4756947.
+
+  Root cause (RCA):
+      Operating Channel Reports trigger a notification for every operating
+      class, including unchanged reports. AP Capability Reports trigger
+      both basic-radio and consolidated notifications on every report.
+
+  Fix:
+      Compare complete operating-class, channel, power and EHT snapshots.
+      Emit at most one notification per radio after complete DM updates.
+
+      Compare capability snapshots while ignoring CMDU message IDs and
+      top-level TLV ordering. Normalize basic capability operating-class
+      and channel ordering.
+
+      Suppress basic-radio notifications within AP Capability Reports.
+      Emit the consolidated event after vendor capability updates.
+
+      Invalidate notification snapshots on agent or radio removal.
+      Preserve first-report notifications and retries after failures.
+
+  Change-Id: I0c01348e5c7fe5d9f82793bdd93daf42d3a2c7d7
+
+Signed-off-by: Gnanaprakash Elumalai <gelumala@qti.qualcomm.com>
+---
+ controller/src/beerocks/master/controller.cpp | 209 ++++++++++++++++--
+ controller/src/beerocks/master/controller.h   |   2 +-
+ controller/src/beerocks/master/db/agent.h     |  22 ++
+ controller/src/beerocks/master/db/db.cpp      |  16 +-
+ 4 files changed, 223 insertions(+), 26 deletions(-)
+
+diff --git a/controller/src/beerocks/master/controller.cpp b/controller/src/beerocks/master/controller.cpp
+index 8ae33aebd..fcb3f1808 100755
+--- a/controller/src/beerocks/master/controller.cpp
++++ b/controller/src/beerocks/master/controller.cpp
+@@ -59,6 +59,7 @@ extern "C" void set_qca_wifi_compat_entries(const char **ssids, const uint8_t *m
+ 
+ #include <easylogging++.h>
+ 
++#include <algorithm>
+ #include <set>
+ #include <tuple>
+ 
+@@ -4136,6 +4137,11 @@ bool Controller::handle_cmdu_1905_operating_channel_report(const sMacAddr &src_m
+         std::vector<std::pair<uint8_t, uint8_t>> op_classes; // (operating_class, channel_number)
+         //only relevant in certification mode - see use at OCCN broadcast gating.
+         bool channel_changed = false;
++        bool radio_saved = false;
++        bool notification_changed = false;
++        bool eht_present = false;
++        std::vector<std::vector<uint8_t>> reported_eht_profile;
++        std::set<std::tuple<uint8_t, uint8_t, int8_t>> reported_profile;
+     };
+     std::vector<sOcrEntry> ocr_entries;
+ 
+@@ -4172,7 +4178,8 @@ bool Controller::handle_cmdu_1905_operating_channel_report(const sMacAddr &src_m
+             set the operating classes db in handle_current_op_class and then
+             dm_clear_empty_current_op_classes.
+          */
+-        database.reset_current_op_classes_db(ruid);
++        bool radio_saved = database.reset_current_op_classes_db(ruid);
++        std::set<std::tuple<uint8_t, uint8_t, int8_t>> reported_profile;
+ 
+         LOG(INFO) << "operating channel report, ruid=" << ruid << ", tx_power=" << std::dec
+                   << int(tx_power);
+@@ -4205,7 +4212,10 @@ bool Controller::handle_cmdu_1905_operating_channel_report(const sMacAddr &src_m
+                 beacon_channel = channel;
+             }
+ 
+-            database.handle_current_op_class(ruid, operating_class, channel, tx_power);
++            reported_profile.emplace(operating_class, channel, static_cast<int8_t>(tx_power));
++            if (!database.handle_current_op_class(ruid, operating_class, channel, tx_power)) {
++                radio_saved = false;
++            }
+         }
+ 
+         if (operating_classes_list_length != 0) {
+@@ -4222,6 +4232,7 @@ bool Controller::handle_cmdu_1905_operating_channel_report(const sMacAddr &src_m
+                 debug_string << "operating_channel_report mid[" << std::hex << mid << "]";
+                 if (!database.set_radio_wifi_channel(ruid, final_wifi_channel,
+                                                      debug_string.str())) {
++                    radio_saved = false;
+                     LOG(ERROR) << "Set node wifi channel failed, mac=" << ruid;
+                 }
+             } else {
+@@ -4230,7 +4241,7 @@ bool Controller::handle_cmdu_1905_operating_channel_report(const sMacAddr &src_m
+             }
+         }
+ 
+-        database.dm_clear_empty_current_op_classes(ruid);
++        if (!database.dm_clear_empty_current_op_classes(ruid)) { radio_saved = false; }
+ 
+         // decide whether anything actually changed for this radio - the primary
+         // channel/bandwidth/freq-type (via the wifi channel we just (maybe) set above), or the
+@@ -4271,6 +4282,32 @@ bool Controller::handle_cmdu_1905_operating_channel_report(const sMacAddr &src_m
+                    << " new_channel=" << int(new_wifi_channel.get_channel())
+                    << " channel_changed=" << entry.channel_changed;
+ 
++        if (auto eht = cmdu_rx.getClass<wfa_map::tlvEHTOperations>()) {
++            for (size_t r = 0; r < eht->num_radio(); r++) {
++                auto tuple = eht->radio_entries(r);
++                if (!std::get<0>(tuple)) { radio_saved = false; continue; }
++                auto &eht_radio = std::get<1>(tuple);
++                if (eht_radio.ruid() != ruid) { continue; }
++                entry.eht_present = true;
++                for (size_t b = 0; b < eht_radio.num_bss(); b++) {
++                    auto bss_tuple = eht_radio.bss_entries(b);
++                    if (!std::get<0>(bss_tuple)) { radio_saved = false; continue; }
++                    auto &bss = std::get<1>(bss_tuple);
++                    entry.reported_eht_profile.emplace_back(
++                        bss.getStartBuffPtr(), bss.getStartBuffPtr() + bss.getLen());
++                }
++            }
++            std::sort(entry.reported_eht_profile.begin(), entry.reported_eht_profile.end());
++        }
++        entry.radio_saved = radio_saved;
++        entry.reported_profile = std::move(reported_profile);
++        if (radio_for_snapshot) {
++            auto &radio = *radio_for_snapshot;
++            entry.notification_changed = !radio.channel_notification_valid || wifi_channel_changed ||
++                radio.notified_channel_path != radio.dm_path ||
++                radio.notified_channel_profile != entry.reported_profile;
++            if (!radio_saved || entry.notification_changed) { radio.channel_notification_valid = false; }
++        }
+         ocr_entries.push_back(std::move(entry));
+     }
+ 
+@@ -4282,14 +4319,43 @@ bool Controller::handle_cmdu_1905_operating_channel_report(const sMacAddr &src_m
+         }
+     }
+ 
+-    if (!handle_tlv_eht_operations(cmdu_rx, src_mac)) {
++    bool eht_saved = handle_tlv_eht_operations(cmdu_rx, src_mac);
++    if (!eht_saved) {
+         LOG(ERROR) << "Failed to process EHT Operations TLV in Operating Channel Report";
+     }
+ 
+-    // Process EHT Operations TLV if present (carries DisabledSubchannelBitmap for puncturing).
+-    // src_mac is the agent AL MAC for 1905.1 messages.
+-    if (!handle_tlv_eht_operations(cmdu_rx, src_mac)) {
+-        LOG(ERROR) << "Failed processing EHT Operations TLV from OCR, src_mac=" << src_mac;
++    // Capability/channel consumers must observe the complete radio state,
++    // including EHT operations, rather than an intermediate per-class write.
++    for (size_t i = 0; i < ocr_entries.size(); i++) {
++        auto &entry = ocr_entries[i];
++        // Duplicate radio TLVs still produce only one notification, for the
++        // final snapshot stored by the handler.
++        if (std::any_of(ocr_entries.begin() + i + 1, ocr_entries.end(),
++                        [&entry](const sOcrEntry &other) { return other.radio_uid == entry.radio_uid; })) {
++            continue;
++        }
++        auto radio = database.get_radio(src_mac, entry.radio_uid);
++        if (!radio) { continue; }
++        if (!entry.radio_saved || !eht_saved) {
++            radio->channel_notification_valid = false;
++            continue;
++        }
++        bool eht_changed = entry.eht_present &&
++            entry.reported_eht_profile != radio->notified_channel_eht_profile;
++        if (entry.notification_changed || eht_changed) {
++            radio->channel_notification_valid = false;
++            if (database.dm_trigger_operating_channel_report_event(
++                    entry.radio_uid, radio->dm_path, src_mac)) {
++                radio->notified_channel_profile = std::move(entry.reported_profile);
++                if (entry.eht_present) {
++                    radio->notified_channel_eht_profile = std::move(entry.reported_eht_profile);
++                }
++                radio->notified_channel_path = radio->dm_path;
++                radio->channel_notification_valid = true;
++            }
++        } else {
++            LOG(DEBUG) << "Operating channel notification suppressed: unchanged ruid=" << entry.radio_uid;
++        }
+     }
+ 
+     // send ACK_MESSAGE back to the Agent
+@@ -5235,8 +5301,72 @@ bool Controller::handle_intel_slave_join(
+  * @return true on success
+  * @return false on failure
+  */
++namespace {
++using CapabilitySnapshot = std::vector<std::vector<uint8_t>>;
++
++CapabilitySnapshot basic_capability_snapshot(
++    const std::shared_ptr<wfa_map::tlvApRadioBasicCapabilities> &caps)
++{
++    CapabilitySnapshot result;
++    const auto &ruid = caps->radio_uid();
++    const auto *mac = reinterpret_cast<const uint8_t *>(&ruid);
++    result.emplace_back(mac, mac + sizeof(ruid));
++    result.push_back({caps->maximum_number_of_bsss_supported()});
++    CapabilitySnapshot classes;
++    for (size_t i = 0; i < caps->operating_classes_info_list_length(); ++i) {
++        auto entry = caps->operating_classes_info_list(i);
++        if (!std::get<0>(entry)) { return {}; }
++        auto &oc = std::get<1>(entry);
++        std::vector<uint8_t> channels;
++        for (size_t j = 0; j < oc.statically_non_operable_channels_list_length(); ++j) {
++            auto channel = oc.statically_non_operable_channels_list(j);
++            if (!channel) { return {}; }
++            channels.push_back(*channel);
++        }
++        std::sort(channels.begin(), channels.end());
++        std::vector<uint8_t> value{oc.operating_class(),
++                                   static_cast<uint8_t>(oc.maximum_transmit_power_dbm())};
++        value.insert(value.end(), channels.begin(), channels.end());
++        classes.push_back(std::move(value));
++    }
++    std::sort(classes.begin(), classes.end());
++    result.insert(result.end(), classes.begin(), classes.end());
++    return result;
++}
++
++CapabilitySnapshot capability_report_snapshot(ieee1905_1::CmduMessageRx &cmdu)
++{
++    CapabilitySnapshot result;
++    // Parsed TLVF storage has deterministic byte order and no struct padding.
++    // Copy only TLVs, excluding the CMDU header/MID and EndOfMessage. Never
++    // swap the live CMDU while another parsed class refers to its storage.
++    for (auto &tlv : cmdu.getClassList<BaseClass>()) {
++        if (std::dynamic_pointer_cast<ieee1905_1::cCmduHeader>(tlv) ||
++            std::dynamic_pointer_cast<ieee1905_1::tlvEndOfMessage>(tlv)) { continue; }
++        if (auto basic = std::dynamic_pointer_cast<wfa_map::tlvApRadioBasicCapabilities>(tlv)) {
++            auto snapshot = basic_capability_snapshot(basic);
++            std::vector<uint8_t> value{static_cast<uint8_t>(basic->type())};
++            // Length-delimit each component to avoid ambiguous concatenation.
++            for (const auto &part : snapshot) {
++                value.push_back(static_cast<uint8_t>(part.size() >> 8));
++                value.push_back(static_cast<uint8_t>(part.size()));
++                value.insert(value.end(), part.begin(), part.end());
++            }
++            result.push_back(std::move(value));
++        } else {
++            result.emplace_back(tlv->getStartBuffPtr(),
++                                tlv->getStartBuffPtr() + tlv->getLen());
++        }
++    }
++    // A different top-level TLV order does not represent a capability change.
++    std::sort(result.begin(), result.end());
++    return result;
++}
++} // namespace
++
+ bool Controller::autoconfig_wsc_parse_radio_caps(
+-    const sMacAddr &radio_mac, std::shared_ptr<wfa_map::tlvApRadioBasicCapabilities> radio_caps)
++    const sMacAddr &radio_mac, std::shared_ptr<wfa_map::tlvApRadioBasicCapabilities> radio_caps,
++    bool notify)
+ {
+     // read all operating class list
+     auto operating_classes_list_length = radio_caps->operating_classes_info_list_length();
+@@ -5299,9 +5429,20 @@ bool Controller::autoconfig_wsc_parse_radio_caps(
+     if (radio) {
+         radio->ap_basic_caps_operating_classes = op_class_set;
+         auto agent = database.get_agent_by_radio_uid(radio_mac);
+-        if (agent) {
+-            database.dm_trigger_ap_radio_basic_capabilities_event(radio_mac, radio->dm_path,
+-                                                                  agent->al_mac);
++        if (agent && notify) {
++            auto snapshot = basic_capability_snapshot(radio_caps);
++            if (!snapshot.empty() &&
++                (!radio->basic_caps_notification_valid ||
++                 radio->notified_basic_caps_path != radio->dm_path ||
++                 radio->notified_basic_caps != snapshot)) {
++                radio->basic_caps_notification_valid = false;
++                if (database.dm_trigger_ap_radio_basic_capabilities_event(
++                        radio_mac, radio->dm_path, agent->al_mac)) {
++                    radio->notified_basic_caps = std::move(snapshot);
++                    radio->notified_basic_caps_path = radio->dm_path;
++                    radio->basic_caps_notification_valid = true;
++                }
++            }
+         }
+     }
+ 
+@@ -8893,6 +9034,14 @@ bool Controller::handle_ap_capability_report(const sMacAddr &src_mac,
+         LOG(INFO) << "AP_CAPABILITY_REPORT: set agent " << src_mac << " STATE_CONNECTED";
+     }
+ 
++    auto snapshot = capability_report_snapshot(cmdu_rx);
++    auto &notification = agent->capability_notification[early ? 1 : 0];
++    const bool previously_valid = notification.valid;
++    agent->capability_notification[early ? 0 : 1].valid = false;
++    // Every failure must leave notification pending, even when the next
++    // report returns to the previous contents after a partial DM update.
++    notification.valid = false;
++    bool all_radio_capabilities_saved_successfully = true;
+     agent->radios.keep_new_prepare();
+ 
+     for (auto radio_tlv : cmdu_rx.getClassList<wfa_map::tlvApRadioBasicCapabilities>()) {
+@@ -8919,7 +9068,9 @@ bool Controller::handle_ap_capability_report(const sMacAddr &src_mac,
+         database.clear_ap_capabilities(radio_tlv->radio_uid());
+ 
+         // Same information is also send in Autoconfig WSC
+-        autoconfig_wsc_parse_radio_caps(radio_tlv->radio_uid(), radio_tlv);
++        if (!autoconfig_wsc_parse_radio_caps(radio_tlv->radio_uid(), radio_tlv, false)) {
++            all_radio_capabilities_saved_successfully = false;
++        }
+     }
+ 
+     auto removed = agent->radios.keep_new_remove_old();
+@@ -8932,7 +9083,6 @@ bool Controller::handle_ap_capability_report(const sMacAddr &src_mac,
+         son_actions::handle_dead_radio(removed_radio->radio_uid, true, database, m_task_pool);
+     }
+ 
+-    bool all_radio_capabilities_saved_successfully = true;
+     if (!early &&
+         agent->profile > wfa_map::tlvProfile2MultiApProfile::eMultiApProfile::MULTIAP_PROFILE_1 &&
+         !handle_tlv_profile2_channel_scan_capabilities(agent, cmdu_rx)) {
+@@ -9040,15 +9190,6 @@ bool Controller::handle_ap_capability_report(const sMacAddr &src_mac,
+                   << src_mac;
+     }
+ 
+-    /* Fire a single consolidated event after ALL AP Capability Report TLVs
+-     * have been processed and written to the ODL DM. This replaces the burst
+-     * of per-TLV notifications and allows qmesh-lib / steering app to refresh
+-     * topology cache exactly once per AP_CAPABILITY_REPORT message. */
+-    if (!database.dm_trigger_ap_capability_report_event(src_mac, agent->dm_path)) {
+-        LOG(ERROR) << "Failed to trigger consolidated ApCapabilityReport event for Agent "
+-                   << agent->al_mac;
+-    }
+-
+     /* Parse QCA WiFi-8 Capabilities TLV (vendor-specific, QCA OUI, ID 0x0005).
+      * Per-radio UHR mode indicator derived from UCI htmode on the agent.
+      * Write X_QCA_UhrMode per radio to DM and Wifi8Capable per agent.
+@@ -9083,6 +9224,28 @@ bool Controller::handle_ap_capability_report(const sMacAddr &src_mac,
+         }
+     }
+ 
++    // Include lifecycle identity. Radio order is immaterial; each path is
++    // tied to its UID. Trigger only after vendor capability writes above.
++    snapshot.emplace_back(agent->dm_path.begin(), agent->dm_path.end());
++    CapabilitySnapshot radio_paths;
++    for (const auto &radio : agent->radios) {
++        auto identity = tlvf::mac_to_string(radio.first) + ":" + radio.second->dm_path;
++        radio_paths.emplace_back(identity.begin(), identity.end());
++    }
++    std::sort(radio_paths.begin(), radio_paths.end());
++    snapshot.insert(snapshot.end(), radio_paths.begin(), radio_paths.end());
++    if (all_radio_capabilities_saved_successfully) {
++        if (previously_valid && notification.snapshot == snapshot) {
++            notification.valid = true;
++            LOG(DEBUG) << "AP capability notification suppressed: unchanged agent=" << src_mac;
++        } else if (database.dm_trigger_ap_capability_report_event(src_mac, agent->dm_path)) {
++            notification.snapshot = std::move(snapshot);
++            notification.valid = true;
++        } else {
++            LOG(ERROR) << "Failed to trigger consolidated ApCapabilityReport event for Agent "
++                       << agent->al_mac;
++        }
++    }
+     return all_radio_capabilities_saved_successfully;
+ }
+ 
+diff --git a/controller/src/beerocks/master/controller.h b/controller/src/beerocks/master/controller.h
+index ebf97bfb2..e03b0b330 100644
+--- a/controller/src/beerocks/master/controller.h
++++ b/controller/src/beerocks/master/controller.h
+@@ -645,7 +645,7 @@ private:
+ 
+     bool autoconfig_wsc_parse_radio_caps(
+         const sMacAddr &radio_mac,
+-        std::shared_ptr<wfa_map::tlvApRadioBasicCapabilities> radio_caps);
++        std::shared_ptr<wfa_map::tlvApRadioBasicCapabilities> radio_caps, bool notify = true);
+ 
+     /**
+      * @brief Get info from 'AP HT Capabilities' TLV,
+diff --git a/controller/src/beerocks/master/db/agent.h b/controller/src/beerocks/master/db/agent.h
+index efefa3e3f..fa54abbb7 100644
+--- a/controller/src/beerocks/master/db/agent.h
++++ b/controller/src/beerocks/master/db/agent.h
+@@ -9,6 +9,9 @@
+ #ifndef AGENT_H
+ #define AGENT_H
+ 
++#include <tuple>
++#include <set>
++#include <vector>
+ #include <array>
+ #include <memory>
+ #include <string>
+@@ -55,6 +58,15 @@ public:
+ 
+     std::string dm_path; /**< data model path */
+ 
++    // Last successfully notified capability reports, separate for early/full
++    // reports. Lifetime follows the Agent; DM path and radio paths are part
++    // of the snapshot so recreated objects receive their first notification.
++    struct sCapabilityNotification {
++        bool valid = false;
++        std::vector<std::vector<uint8_t>> snapshot;
++    };
++    sCapabilityNotification capability_notification[2];
++
+     /**
+      * @brief Agents supported profile information.
+      *
+@@ -532,6 +544,16 @@ public:
+             uint8_t rcpi_steering_threshold;
+         } steering_policies;
+ 
++        // Notification snapshots retain ALL entries, independently of the
++        // bandwidth-indexed DM profiles which can collapse operating classes.
++        std::string notified_channel_path;
++        std::set<std::tuple<uint8_t, uint8_t, int8_t>> notified_channel_profile;
++        bool channel_notification_valid = false;
++        std::vector<std::vector<uint8_t>> notified_channel_eht_profile;
++        std::string notified_basic_caps_path;
++        std::vector<std::vector<uint8_t>> notified_basic_caps;
++        bool basic_caps_notification_valid = false;
++
+         struct sOperatingClassProfile {
+             std::string dm_path;
+             uint8_t op_class = 0;
+diff --git a/controller/src/beerocks/master/db/db.cpp b/controller/src/beerocks/master/db/db.cpp
+index 0b5fb8112..a6d1e99a7 100644
+--- a/controller/src/beerocks/master/db/db.cpp
++++ b/controller/src/beerocks/master/db/db.cpp
+@@ -7827,6 +7827,13 @@ std::string db::dm_add_device_element(const sMacAddr &mac)
+ 
+ bool db::dm_remove_device_element(const sMacAddr &mac)
+ {
++    if (auto agent = m_agents.get(mac)) {
++        for (auto &state : agent->capability_notification) { state.valid = false; }
++        for (auto &radio : agent->radios) {
++            radio.second->channel_notification_valid = false;
++            radio.second->basic_caps_notification_valid = false;
++        }
++    }
+     auto index = m_ambiorix_datamodel->get_instance_index(
+         DATAELEMENTS_ROOT_DM ".Network.Device.[ID == '%s'].", tlvf::mac_to_string(mac));
+     if (!index) {
+@@ -7950,8 +7957,8 @@ bool db::handle_current_op_class(const sMacAddr &radio_mac, uint8_t op_class, ui
+         return false;
+     }
+ 
+-    // Trigger vendor-specific event for Operating Channel Report after DM updates
+-    dm_trigger_operating_channel_report_event(radio_mac, radio_path, agent->al_mac);
++    // The report handler notifies once, after the complete radio snapshot
++    // has been stored. Per-entry notifications expose intermediate state.
+ 
+     return true;
+ }
+@@ -10278,6 +10285,11 @@ bool db::dm_set_profile3_device_info(const Agent &agent)
+ 
+ bool db::dm_remove_radio(Agent::sRadio &radio)
+ {
++    radio.channel_notification_valid = false;
++    radio.basic_caps_notification_valid = false;
++    if (auto agent = get_agent_by_radio_uid(radio.radio_uid)) {
++        for (auto &state : agent->capability_notification) { state.valid = false; }
++    }
+     if (radio.dm_path.empty()) {
+         return true;
+     }
+-- 
+2.34.1
+
