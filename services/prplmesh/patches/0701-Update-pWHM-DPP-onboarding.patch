@@ -1,0 +1,1759 @@
+From aca7e08475de5a9efb59d32f1b24f22e4892e4b9 Mon Sep 17 00:00:00 2001
+From: Parimalarengan Gururajan <gururaja@qti.qualcomm.com>
+Date: Wed, 16 Dec 2026 19:18:12 +0530
+Subject: [PATCH] Update pWHM DPP onboarding
+
+- bSTA HAL: DPP credentialsReceived copied to all bSTA MLD links (per-link
+  security); unchanged writes skipped; onboarding type cached.
+- Wired->wireless: no WSC-style connect or bSTA credential save over the DPP
+  profile; BSSID pin on the Primary MLD link only, never rewritten unchanged;
+  other links' disconnects keep the reconnect wait.
+- Agent/BPL: keep live WHM MLDUnits, AKM24, DPP AKM only with DPP, chirp retry
+  re-registers the bootstrap key.
+- AP HAL: Mixed DPP written in place on first install.
+- Controller: full SAE/PSK AKM list; clear stale 1905 security on WSC M1 or
+  chirp-less Search.
+
+Signed-off-by: Parimalarengan Gururajan <gururaja@qti.qualcomm.com>
+---
+ .../backhaul_manager/backhaul_manager.cpp     |  41 +-
+ .../slave/backhaul_manager/backhaul_manager.h |   3 +
+ .../slave/tasks/ap_autoconfiguration_task.cpp | 181 +++-
+ .../slave/tasks/ap_autoconfiguration_task.h   |   8 +-
+ common/beerocks/bwl/whm/ap_wlan_hal_whm.cpp   |  13 +-
+ common/beerocks/bwl/whm/sta_wlan_hal_whm.cpp  | 814 +++++++++++-------
+ common/beerocks/bwl/whm/sta_wlan_hal_whm.h    |  51 ++
+ controller/src/beerocks/master/controller.cpp |  21 +-
+ .../master/tasks/dpp_configurator_task.cpp    |  27 +-
+ .../platform/bpl/cfg/dm/bpl_cfg_wifi.cpp      |   6 +-
+ .../platform/bpl/cfg/uci/bpl_cfg_wifi.cpp     |  10 +-
+ .../platform/wbapi/include/ambiorix_event.h   |   2 +
+ 12 files changed, 830 insertions(+), 347 deletions(-)
+
+diff --git a/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.cpp b/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.cpp
+index 449a29b92..e3418e5ce 100644
+--- a/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.cpp
++++ b/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.cpp
+@@ -3145,6 +3145,15 @@ bool BackhaulManager::handle_slave_backhaul_message(int fd, ieee1905_1::CmduMess
+  * agent process ends up in restart thereby loosing  all received BSTA credentials during onboarding.
+  */
+ #if defined(USE_PRPLMESH_NLHAL) || defined(USE_PRPLMESH_WHM)
++#if defined(USE_PRPLMESH_WHM)
++                        // DPP: the prplMesh profile is the DPP backhaul; do not overwrite it.
++                        if (db->dpp_extender_config.onboarding_type ==
++                            AgentDB::OnboardingType::DPP) {
++                            LOG(DEBUG) << "DPP onboarding: bSTA credentials of "
++                                       << radio_info->sta_iface
++                                       << " not written to the DPP backhaul profile";
++                        } else
++#endif
+                         // Write credentials to /etc/config/wireless for persistency
+                         if (!beerocks::bpl::bpl_cfg_set_sta_vap_bh_credentials(radio_info->sta_iface, radio_info->bSta_conf, get_radio_band(radio_info->radio_mac))) {
+ 
+@@ -4163,6 +4172,15 @@ bool BackhaulManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t even
+ #endif
+         if (is_selected_backhaul_sta_iface) {
+ 
++            // bSTA MLD: the other links report the same loss; keep waiting.
++            if (FSM_IS_IN_STATE(WIRELESS_WAIT_FOR_RECONNECT) && !m_reconnect_wait_iface.empty() &&
++                iface != m_reconnect_wait_iface) {
++                LOG(INFO) << "bSTA " << iface << " disconnect while waiting for "
++                          << m_reconnect_wait_iface
++                          << " to reconnect (same backhaul connection) - keep waiting";
++                break;
++            }
++
+             // The normal WAIT_WPS path owns chirp startup after a RESTART. A chirp for a bSTA
+             // that was already provisioned is only armed below, once the wired switch has been
+             // ruled out, and always via a delayed timer (never sent from this event) because
+@@ -4287,6 +4305,7 @@ bool BackhaulManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t even
+                             }
+                         }
+ 
++                        m_reconnect_wait_iface = iface;
+                         FSM_MOVE_STATE(WIRELESS_WAIT_FOR_RECONNECT);
+                     }
+                 } else {
+@@ -4310,6 +4329,7 @@ bool BackhaulManager::hal_event_handler(bwl::base_wlan_hal::hal_event_ptr_t even
+                     state_time_stamp_timeout =
+                         std::chrono::steady_clock::now() +
+                         std::chrono::seconds(WIRELESS_WAIT_FOR_RECONNECT_TIMEOUT);
++                    m_reconnect_wait_iface = iface;
+                     FSM_MOVE_STATE(WIRELESS_WAIT_FOR_RECONNECT);
+                 }
+             } else if (FSM_IS_IN_STATE(WIRELESS_ASSOCIATE_4ADDR_WAIT)) {
+@@ -8742,8 +8762,8 @@ void BackhaulManager::maybe_start_dpp_chirp()
+         }
+         // Before the bootstrap/chirp checks below: selecting the saved network does not need
+         // the bootstrap key, and must not wait for it.
+-        // Saved DPP credentials (earlier DPP exchange, persisted in EndPoint.DPP and written by
+-        // pWHM into the bSTA's wpa_supplicant network): make wpa_supplicant scan, run Network
++        // Saved DPP credentials (earlier DPP exchange, stored in the backhaul EndPoint Profile
++        // and written by pWHM into the bSTA's wpa_supplicant network): make wpa_supplicant scan, run Network
+         // Introduction and associate with them first. While that window runs no bSTA chirps:
+         // a chirp's scan guard disables networks and aborts scans, and on a single-wiphy
+         // device the chirp of a band-separated bSTA without credentials also keeps the radios
+@@ -9020,10 +9040,21 @@ void BackhaulManager::handle_dpp_chirp_timeout(const std::shared_ptr<sRadioInfo>
+         m_dpp_reconfig_pending              = false;
+     }
+ 
+-    if (!radio_info->sta_wlan_hal->dpp_chirp(radio_info->dpp_bootstrap_id, "mapAgent", 3)) {
+-        LOG(WARNING) << "DPP: DPP_CHIRP failed on " << radio_info->sta_iface;
+-    } else {
++    if (radio_info->sta_wlan_hal->dpp_chirp(radio_info->dpp_bootstrap_id, "mapAgent", 3)) {
+         LOG(DEBUG) << "DPP: DPP_CHIRP sent on " << radio_info->sta_iface;
++    } else {
++        // wpa_supplicant restarted: bootstrap id lost, register it again.
++        LOG(WARNING) << "DPP: DPP_CHIRP failed on " << radio_info->sta_iface
++                     << " (bootstrap id " << radio_info->dpp_bootstrap_id
++                     << ") - registering the bootstrap key again";
++        radio_info->dpp_bootstrap_injected = inject_dpp_bootstrap_key_and_conf_req(radio_info);
++        if (radio_info->dpp_bootstrap_injected &&
++            radio_info->sta_wlan_hal->dpp_chirp(radio_info->dpp_bootstrap_id, "mapAgent", 3)) {
++            LOG(INFO) << "DPP: DPP_CHIRP sent on " << radio_info->sta_iface
++                      << " with re-registered bootstrap id " << radio_info->dpp_bootstrap_id;
++        } else {
++            LOG(WARNING) << "DPP: DPP_CHIRP failed on " << radio_info->sta_iface;
++        }
+     }
+ 
+     arm_dpp_chirp_timer(radio_info, std::chrono::seconds(db->dpp_bootstrap.chirp_retry_interval_sec));
+diff --git a/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.h b/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.h
+index ab9f75593..5bc5c1c63 100644
+--- a/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.h
++++ b/agent/src/beerocks/slave/backhaul_manager/backhaul_manager.h
+@@ -1022,6 +1022,9 @@ private:
+      */
+     sMacAddr m_backhaul_steering_bssid = beerocks::net::network_utils::ZERO_MAC;
+ 
++    // bSTA whose disconnect started WIRELESS_WAIT_FOR_RECONNECT.
++    std::string m_reconnect_wait_iface;
++
+     /**
+      * The channel of the target BSS in an ongoing backhaul steering operation.
+      * Zero if no steering operation is in progress.
+diff --git a/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp b/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp
+index 2f4b87a3a..40b42e7d2 100644
+--- a/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp
++++ b/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp
+@@ -3198,15 +3198,19 @@ void ApAutoConfigurationTask::handle_bss_configuration_response(
+                         if (!has_sae && !has_psk) {
+                             has_akm24 = true;
+                         }
+-                    } else if (tok == "000FAC08" || tok == "000FAC24" ||
+-                               upper == "SAE" || upper == "SAE-EXT") {
++                    } else if (tok == "000FAC24" || upper == "SAE-EXT" ||
++                               upper == "SAE-EXT-KEY") {
++                        // SAE-EXT-KEY (AKM 24): its own bit, as in the WSC M2 path.
++                        has_akm24 = true;
++                    } else if (tok == "000FAC08" || upper == "SAE") {
+                         has_sae = true;
+                     } else {
+                         LOG(WARNING) << "DPP: unrecognised AKM token '" << tok << "'";
+                     }
+                 }
+                 LOG(DEBUG) << "DPP: AKM='" << dpp_cfg.akm << "' → dpp=" << has_dpp
+-                           << " psk=" << has_psk << " sae=" << has_sae << " eppk=" << has_eppk;
++                           << " psk=" << has_psk << " sae=" << has_sae << " akm24=" << has_akm24
++                           << " eppk=" << has_eppk;
+ 
+                 // Testing hook: the controller may trim the DPP AKM token out of the akm
+                 // string (wpa_supplicant parsing workaround) while still including
+@@ -3228,12 +3232,21 @@ void ApAutoConfigurationTask::handle_bss_configuration_response(
+                     base_auth_type                = WSC::eWscAuth::WSC_AUTH_DPP;
+                     info.payload_config.encr_type = WSC::eWscEncr::WSC_ENCR_AES;
+                 } else if (has_sae && has_psk) {
+-                    // WPA3/WPA2 mixed mode (SAE + PSK)
+-                    base_auth_type = static_cast<WSC::eWscAuth>(WSC::eWscAuth::WSC_AUTH_WPA2PSK |
+-                                                                 WSC::eWscAuth::WSC_AUTH_SAE);
++                    // WPA3/WPA2 mixed mode (SAE + PSK), plus SAE-EXT-KEY if listed
++                    base_auth_type = static_cast<WSC::eWscAuth>(
++                        WSC::eWscAuth::WSC_AUTH_WPA2PSK | WSC::eWscAuth::WSC_AUTH_SAE |
++                        (has_akm24 ? static_cast<uint16_t>(WSC::eWscAuth::WSC_AUTH_SAE_AKM24)
++                                   : uint16_t(0)));
+                     info.payload_config.encr_type = WSC::eWscEncr::WSC_ENCR_AES;
+                 } else if (has_sae) {
+-                    base_auth_type                = WSC::eWscAuth::WSC_AUTH_SAE;
++                    base_auth_type = static_cast<WSC::eWscAuth>(
++                        WSC::eWscAuth::WSC_AUTH_SAE |
++                        (has_akm24 ? static_cast<uint16_t>(WSC::eWscAuth::WSC_AUTH_SAE_AKM24)
++                                   : uint16_t(0)));
++                    info.payload_config.encr_type = WSC::eWscEncr::WSC_ENCR_AES;
++                } else if (has_akm24 && has_psk) {
++                    base_auth_type = static_cast<WSC::eWscAuth>(
++                        WSC::eWscAuth::WSC_AUTH_WPA2PSK | WSC::eWscAuth::WSC_AUTH_SAE_AKM24);
+                     info.payload_config.encr_type = WSC::eWscEncr::WSC_ENCR_AES;
+                 } else if (has_akm24) {
+                     // Standalone EPPKE bracket (no preceding SAE/PSK token): the
+@@ -5691,7 +5704,7 @@ bool ApAutoConfigurationTask::handle_agent_ap_mld_configuration_tlv(
+             m_ap_mld_requests_infos[rad_iface][current_ap_mld_conf.mld_config.mld_ssid] = {
+                 current_ap_mld_conf.mld_config.mld_unit,
+                 allocate_whm_mld_unit(current_ap_mld_conf.mld_config.mld_ssid,
+-                                      current_ap_mld_conf.mld_config.mld_unit),
++                                      current_ap_mld_conf.mld_config.mld_unit, rad_iface),
+                 current_ap_mld_conf.mld_config.mld_mode, smd_mac,
+                 (ap_mld.num_affiliated_ap() > 1)};
+         }
+@@ -7837,12 +7850,31 @@ bool ApAutoConfigurationTask::send_ap_bss_configuration_message(
+     // directly (see EM_AP_CONTROLLER handling below).
+     request->em_ap_controller_found() = db->em_ap_controller_found;
+ 
++    // DPP AKM only with OnboardingType DPP; with WSC it is dropped, other AKMs kept.
++    const bool dpp_akm_allowed = (beerocks::bpl::cfg_get_onboarding_type() == "DPP");
++
+     std::stringstream ss;
+     for (const auto &info : infos) {
+         // Reapply after any BSS-index or advanced-configuration overrides.
+         const auto hidden_ssid = effective_hidden_ssid(db->device_conf.backhaul_ap_hidden,
+                                                      info.payload_config.bss_type,
+                                                      info.m2_config.hidden_ssid);
++        auto auth_type = info.payload_config.auth_type;
++        bool teardown =
++            (info.payload_config.bss_type & WSC::eWscVendorExtSubelementBssType::TEARDOWN) != 0;
++        bool dpp_akm_dropped = false;
++        if (!teardown && !dpp_akm_allowed && (auth_type & WSC::eWscAuth::WSC_AUTH_DPP)) {
++            auth_type = static_cast<WSC::eWscAuth>(auth_type & ~WSC::eWscAuth::WSC_AUTH_DPP);
++            dpp_akm_dropped = true;
++            if (static_cast<uint16_t>(auth_type) == 0) {
++                // DPP-only BSS: no other AKM to keep - it must not come up open.
++                LOG(WARNING) << "DPP-only BSS " << info.payload_config.bssid << " ("
++                             << info.payload_config.ssid
++                             << ") torn down: OnboardingType is not DPP";
++                teardown = true;
++            }
++        }
++
+         auto c = request->create_wifi_credentials();
+         if (!c) {
+             LOG(ERROR) << "Failed building message!";
+@@ -7851,11 +7883,16 @@ bool ApAutoConfigurationTask::send_ap_bss_configuration_message(
+ 
+         ss << "VAP: " << info.payload_config.bssid << std::endl
+            << "- BSS type: " << std::hex << int(info.payload_config.bss_type) << std::endl;
++        if (dpp_akm_dropped) {
++            ss << "- DPP AKM dropped: OnboardingType is not DPP" << std::endl;
++        }
+ 
+         c->bssid_attr().data = info.payload_config.bssid;
+-        c->bss_type()        = info.payload_config.bss_type;
++        c->bss_type()        = teardown ? static_cast<uint8_t>(
++                                           WSC::eWscVendorExtSubelementBssType::TEARDOWN)
++                                     : static_cast<uint8_t>(info.payload_config.bss_type);
+ 
+-        if ((info.payload_config.bss_type & WSC::eWscVendorExtSubelementBssType::TEARDOWN) != 0) {
++        if (teardown) {
+             ss << "- - BSS flagged for teardown." << std::endl;
+             // BSS needs teardown, can skip setting the rest of the values.
+             c->set_ssid("");
+@@ -7875,7 +7912,7 @@ bool ApAutoConfigurationTask::send_ap_bss_configuration_message(
+ 
+         c->set_ssid(info.payload_config.ssid);
+         c->set_network_key(info.payload_config.network_key);
+-        c->authentication_type_attr().data = info.payload_config.auth_type;
++        c->authentication_type_attr().data = auth_type;
+         c->encryption_type_attr().data     = info.payload_config.encr_type;
+         c->mld_id()                        = info.mld_id;
+         c->mld_name_id()                   = info.mld_name_id;
+@@ -7988,7 +8025,8 @@ bool ApAutoConfigurationTask::send_ap_bss_configuration_message(
+             continue;
+         }
+ 
+-        if (info.dpp_connector.empty() && info.dpp_csign_der.empty()) {
++        // No DPP AKM with OnboardingType WSC: no BSS DPP credentials either.
++        if (!dpp_akm_allowed || (info.dpp_connector.empty() && info.dpp_csign_der.empty())) {
+             continue;
+         }
+ 
+@@ -8035,7 +8073,7 @@ bool ApAutoConfigurationTask::send_ap_bss_configuration_message(
+     // order permanently locks out every allocator that should come before it, causing
+     // create_wifi_credentials()/create_dpp_bss_credentials()/alloc_smd_policy_list() above
+     // to fail and abort this function before the CMDU is ever sent.
+-    if (!db->dpp_1905_credentials.nak_private_der.empty()) {
++    if (dpp_akm_allowed && !db->dpp_1905_credentials.nak_private_der.empty()) {
+         if (!request->alloc_dpp_netaccesskey(db->dpp_1905_credentials.nak_private_der.size())) {
+             LOG(ERROR) << "Failed to allocate dpp_netaccesskey";
+             return false;
+@@ -8404,7 +8442,7 @@ bool ApAutoConfigurationTask::populate_mld_id_in_bss_infos(const std::string &ra
+             // from the lookup/registry during BSS configuration processing.
+             auto &mld_request = m_ap_mld_requests_infos[radio_iface][ssid];
+             mld_request.mld_unit     = mld_unit;
+-            bss_info.whm_mld_unit    = allocate_whm_mld_unit(ssid, mld_unit);
++            bss_info.whm_mld_unit    = allocate_whm_mld_unit(ssid, mld_unit, radio_iface);
+             mld_request.whm_mld_unit = bss_info.whm_mld_unit;
+ 
+             LOG(DEBUG) << "Populated BSS config for SSID " << ssid
+@@ -8924,11 +8962,98 @@ void ApAutoConfigurationTask::release_mld_unit(const std::string &ssid)
+     }
+ }
+ 
+-int8_t ApAutoConfigurationTask::allocate_whm_mld_unit(const std::string &ssid, int8_t mld_id)
++namespace {
++// Live pWHM MLDUnits of the VAPs; own_unit: unit of ssid on radio_iface (if all agree).
++struct sLiveWhmMldUnits {
++    int8_t own_unit = DISABLED_MLDUNIT;
++    std::set<int8_t> other_ssid_units;
++    std::set<int8_t> all_units;
++};
++
++sLiveWhmMldUnits get_live_whm_mld_units(const std::vector<AgentDB::sRadio *> &radios,
++                                        const std::string &radio_iface, const std::string &ssid)
++{
++    sLiveWhmMldUnits live;
++    bool own_conflict = false;
++    for (const auto radio : radios) {
++        if (!radio) {
++            continue;
++        }
++        const bool this_radio = radio_iface.empty() || radio->front.iface_name == radio_iface;
++        for (const auto &bss : radio->front.bssids) {
++            if (bss.ssid.empty() || bss.mld_id <= 0) {
++                continue;
++            }
++            live.all_units.insert(bss.mld_id);
++            if (bss.ssid != ssid) {
++                live.other_ssid_units.insert(bss.mld_id);
++            } else if (this_radio) {
++                if (live.own_unit == DISABLED_MLDUNIT) {
++                    live.own_unit = bss.mld_id;
++                } else if (live.own_unit != bss.mld_id) {
++                    own_conflict = true;
++                }
++            }
++        }
++    }
++    if (own_conflict) {
++        live.own_unit = DISABLED_MLDUNIT;
++    }
++    return live;
++}
++} // namespace
++
++int8_t ApAutoConfigurationTask::allocate_whm_mld_unit(const std::string &ssid, int8_t mld_id,
++                                                      const std::string &radio_iface)
+ {
+     auto db = AgentDB::get();
+     const std::string provisional_key = ssid + "\x1f" + std::to_string(DISABLED_MLDUNIT);
+ 
++    // Keep the live pWHM unit, else an unused one: a changed unit makes pWHM migrate the MLD.
++    const auto live = get_live_whm_mld_units(db->get_radios_list(), radio_iface, ssid);
++    const auto registry_holds = [&](int8_t unit) {
++        return std::any_of(db->whm_mld_unit_registry.begin(), db->whm_mld_unit_registry.end(),
++                           [unit](const std::pair<const std::string, int8_t> &entry) {
++                               return entry.second == unit;
++                           });
++    };
++    const auto keep_live_unit = [&](const std::string &registry_key) {
++        if (live.own_unit <= 0 || live.own_unit > MLD_UNIT_MAX ||
++            live.other_ssid_units.count(live.own_unit) || registry_holds(live.own_unit)) {
++            return false;
++        }
++        db->whm_mld_unit_registry[registry_key] = live.own_unit;
++        LOG(INFO) << "allocate_whm_mld_unit: ssid=" << ssid << " mld_id=" << int(mld_id)
++                  << " keeps its current WHM MLDUnit " << int(live.own_unit) << " ("
++                  << (radio_iface.empty() ? std::string("any radio") : radio_iface) << ")";
++        return true;
++    };
++    const auto pick_free_unit = [&](const std::string &registry_key) -> int8_t {
++        std::set<int8_t> used_units;
++        for (const auto &entry : db->whm_mld_unit_registry) {
++            used_units.insert(entry.second);
++        }
++        std::set<int8_t> used_with_live = used_units;
++        used_with_live.insert(live.all_units.begin(), live.all_units.end());
++        for (const auto *used : {&used_with_live, &used_units}) {
++            for (int8_t candidate = 1; candidate <= MLD_UNIT_MAX; ++candidate) {
++                if (used->find(candidate) == used->end()) {
++                    if (used == &used_units) {
++                        LOG(WARNING) << "allocate_whm_mld_unit: every free WHM MLDUnit is held by "
++                                     << "a VAP - ssid=" << ssid << " gets " << int(candidate)
++                                     << " that a VAP still uses";
++                    }
++                    db->whm_mld_unit_registry[registry_key] = candidate;
++                    LOG(INFO) << "allocate_whm_mld_unit: ssid=" << ssid
++                              << " mld_id=" << int(mld_id) << " -> new WHM MLDUnit "
++                              << int(candidate);
++                    return candidate;
++                }
++            }
++        }
++        return DISABLED_MLDUNIT;
++    };
++
+     // A resolved MLD id is the BSS role (lookup table: vap type x radio type, e.g. backhaul),
+     // which does not change when the Controller renames the SSID. Key the unit on that role,
+     // not on the SSID: a new unit on every rename makes pWHM migrate the runtime MLD, and that
+@@ -8950,15 +9075,12 @@ int8_t ApAutoConfigurationTask::allocate_whm_mld_unit(const std::string &ssid, i
+             db->whm_mld_unit_registry[role_key] = whm_mld_unit;
+             return whm_mld_unit;
+         }
+-        std::set<int8_t> used_units;
+-        for (const auto &entry : db->whm_mld_unit_registry) {
+-            used_units.insert(entry.second);
++        if (keep_live_unit(role_key)) {
++            return live.own_unit;
+         }
+-        for (int8_t candidate = 1; candidate <= MLD_UNIT_MAX; ++candidate) {
+-            if (used_units.find(candidate) == used_units.end()) {
+-                db->whm_mld_unit_registry[role_key] = candidate;
+-                return candidate;
+-            }
++        const int8_t new_unit = pick_free_unit(role_key);
++        if (new_unit != DISABLED_MLDUNIT) {
++            return new_unit;
+         }
+         LOG(WARNING) << "allocate_whm_mld_unit: no free WHM MLDUnit for ssid=" << ssid
+                      << ", mld_id=" << static_cast<int>(mld_id);
+@@ -8999,15 +9121,12 @@ int8_t ApAutoConfigurationTask::allocate_whm_mld_unit(const std::string &ssid, i
+         }
+     }
+ 
+-    std::set<int8_t> used_units;
+-    for (const auto &entry : db->whm_mld_unit_registry) {
+-        used_units.insert(entry.second);
++    if (keep_live_unit(key)) {
++        return live.own_unit;
+     }
+-    for (int8_t candidate = 1; candidate <= MLD_UNIT_MAX; ++candidate) {
+-        if (used_units.find(candidate) == used_units.end()) {
+-            db->whm_mld_unit_registry[key] = candidate;
+-            return candidate;
+-        }
++    const int8_t new_unit = pick_free_unit(key);
++    if (new_unit != DISABLED_MLDUNIT) {
++        return new_unit;
+     }
+ 
+     LOG(WARNING) << "allocate_whm_mld_unit: no free WHM MLDUnit for ssid=" << ssid
+diff --git a/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.h b/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.h
+index 23ac77dfa..951c9b2f2 100644
+--- a/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.h
++++ b/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.h
+@@ -894,8 +894,12 @@ private:
+      */
+     int8_t allocate_mld_unit(const std::string &ssid);
+ 
+-    /** Allocate a WHM-only serial identity for one controller MLD group. */
+-    int8_t allocate_whm_mld_unit(const std::string &ssid, int8_t mld_id);
++    /**
++     * @brief Allocate a WHM MLD identity, keeping the live pWHM MLDUnit if no other SSID uses it.
++     * @param radio_iface radio the BSS is configured on (empty: any radio).
++     */
++    int8_t allocate_whm_mld_unit(const std::string &ssid, int8_t mld_id,
++                                 const std::string &radio_iface = std::string());
+ 
+     /**
+      * @brief Release a previously allocated MLDUnit grouping key for an SSID that is no
+diff --git a/common/beerocks/bwl/whm/ap_wlan_hal_whm.cpp b/common/beerocks/bwl/whm/ap_wlan_hal_whm.cpp
+index 7582e0905..ec359162e 100644
+--- a/common/beerocks/bwl/whm/ap_wlan_hal_whm.cpp
++++ b/common/beerocks/bwl/whm/ap_wlan_hal_whm.cpp
+@@ -1345,17 +1345,22 @@ bool ap_wlan_hal_whm::update_vap_credentials(
+         // inconsistent intermediate state: write it in place, like WSC credential updates, and
+         // do not hold the BSS closed. Disabling it would make pWHM remove and re-add it (its MLD
+         // link, or the MBSSID transmitter of the 6 GHz band), or restart the hostapd group.
+-        // Transitions into/out of DPPOnly or from a non-DPP BSS keep the fail-closed sequence.
++        // Same for the first DPP install (no DPP security yet); DPPOnly changes stay fail-closed.
++        const bool dpp_mixed_renewal = current_dpp_mode == "Mixed" &&
++                                       !current_connector.empty() && !current_csign.empty() &&
++                                       !current_netaccesskey.empty();
++        const bool dpp_mixed_first_install = !had_dpp_security;
+         const bool dpp_mixed_in_place =
+             dpp_security_change && dpp_akm && !dpp_only && !bss_info_conf.teardown &&
+-            has_akm_mode && current_dpp_mode == "Mixed" && !current_connector.empty() &&
+-            !current_csign.empty() && !current_netaccesskey.empty();
++            has_akm_mode && security_mode != "None" &&
++            (dpp_mixed_renewal || dpp_mixed_first_install);
+         const bool dpp_hold_closed = dpp_security_change && !dpp_mixed_in_place;
+         if (dpp_creds_unchanged) {
+             LOG(DEBUG) << "DPP credentials of " << ifname << " unchanged";
+         }
+         if (dpp_mixed_in_place) {
+-            LOG(DEBUG) << "DPP credentials of " << ifname << " renewed in place (Mixed AKM)";
++            LOG(DEBUG) << "DPP credentials of " << ifname << " written in place (Mixed AKM, "
++                       << (dpp_mixed_renewal ? "renewal" : "first install") << ")";
+         }
+         if (!bss_info_conf.teardown && dpp_akm && !has_akm_mode) {
+             LOG(ERROR) << "pWHM lacks explicit DPP AKM support at " << dpp_path;
+diff --git a/common/beerocks/bwl/whm/sta_wlan_hal_whm.cpp b/common/beerocks/bwl/whm/sta_wlan_hal_whm.cpp
+index e1f9c03b9..cc55d14ff 100644
+--- a/common/beerocks/bwl/whm/sta_wlan_hal_whm.cpp
++++ b/common/beerocks/bwl/whm/sta_wlan_hal_whm.cpp
+@@ -91,80 +91,6 @@ static bool parse_dpp_bootstrap_info(const std::string &reply, int &bootstrap_id
+     return (bootstrap_id > 0 && !uri.empty());
+ }
+ 
+-// LIST_NETWORKS reports escaped SSIDs. An unrecognized representation is a
+-// mismatch: recovery must never fall back to another saved network.
+-//
+-// The network marked [CURRENT] is taken when there is one. When the bSTA is not associated
+-// (e.g. reading the persisted credentials at WPA_ATTACH after a reboot or a Wired -> Wireless
+-// switch, which is when they are needed) no network is [CURRENT]: then the network of the
+-// EndPoint profile's SSID is taken, but only if exactly one network has that SSID.
+-static bool select_current_dpp_network(const std::string &networks, const std::string &ssid,
+-                                       uint32_t &network_id)
+-{
+-    auto parse_id = [](const std::string &line, size_t id_end, uint32_t &id) {
+-        if (id_end == 0) {
+-            return false;
+-        }
+-        id = 0;
+-        for (size_t i = 0; i < id_end; ++i) {
+-            if (line[i] < '0' || line[i] > '9' ||
+-                id > (uint32_t(std::numeric_limits<int>::max()) - (line[i] - '0')) / 10) {
+-                return false;
+-            }
+-            id = id * 10 + (line[i] - '0');
+-        }
+-        return true;
+-    };
+-
+-    bool current_found  = false;
+-    bool current_bad    = false;
+-    uint32_t current_id = 0;
+-    unsigned ssid_matches = 0;
+-    uint32_t ssid_id      = 0;
+-
+-    std::istringstream stream(networks);
+-    std::string line;
+-    std::getline(stream, line); // header
+-    while (std::getline(stream, line)) {
+-        auto id_end    = line.find('\t');
+-        auto ssid_end  = line.find('\t', id_end == std::string::npos ? 0 : id_end + 1);
+-        auto bssid_end = line.find('\t', ssid_end == std::string::npos ? 0 : ssid_end + 1);
+-        if (id_end == std::string::npos || ssid_end == std::string::npos ||
+-            bssid_end == std::string::npos) {
+-            continue;
+-        }
+-        const bool same_ssid = line.substr(id_end + 1, ssid_end - id_end - 1) == ssid;
+-        const bool current   = line.find("[CURRENT]", bssid_end + 1) != std::string::npos;
+-        uint32_t id          = 0;
+-        const bool id_ok     = parse_id(line, id_end, id);
+-        if (current) {
+-            // A [CURRENT] network that is not the profile's: never fall back to another.
+-            if (current_found || !same_ssid || !id_ok) {
+-                current_bad = true;
+-            } else {
+-                current_found = true;
+-                current_id    = id;
+-            }
+-        }
+-        if (same_ssid && id_ok) {
+-            ++ssid_matches;
+-            ssid_id = id;
+-        }
+-    }
+-    if (current_bad) {
+-        return false;
+-    }
+-    if (current_found) {
+-        network_id = current_id;
+-        return true;
+-    }
+-    if (ssid_matches == 1) {
+-        network_id = ssid_id;
+-        return true;
+-    }
+-    return false;
+-}
+-
+ static bool normalize_dpp_network_value(std::string &value, bool hex)
+ {
+     auto end = value.find_last_not_of("\r\n");
+@@ -199,6 +125,11 @@ sta_wlan_hal_whm::sta_wlan_hal_whm(const std::string &iface_name, hal_event_cb_t
+ 
+     m_fds_ext_events = {amx_fd, amxp_fd};
+ 
++    // Outside any pWHM event callback: safe to read the agent data model here.
++    m_dpp_onboarding = (beerocks::bpl::cfg_get_onboarding_type() == "DPP");
++    LOG(INFO) << "sta_wlan_hal_whm " << iface_name
++              << ": OnboardingType=" << (m_dpp_onboarding ? "DPP" : "WSC");
++
+     m_ambiorix_cl.resolve_path(wbapi_utils::search_path_ep_by_iface(iface_name), m_ep_path);
+ 
+     // get radio path from m_ep_path
+@@ -230,6 +161,7 @@ sta_wlan_hal_whm::sta_wlan_hal_whm(const std::string &iface_name, hal_event_cb_t
+     subscribe_to_ep_events();
+     subscribe_to_ep_wpaCtrl_events();
+     subscribe_to_ep_wps_events();
++    subscribe_to_ep_dpp_events();
+     subscribe_to_scan_complete_events();
+ }
+ 
+@@ -685,6 +617,27 @@ int sta_wlan_hal_whm::get_scan_results(const std::string &ssid, std::vector<sSca
+     return list.size();
+ }
+ 
++void sta_wlan_hal_whm::subscribe_to_ep_dpp_events()
++{
++    if (m_ep_path.empty()) {
++        return;
++    }
++    std::string wifi_dpp_path = m_ep_path + "DPP.";
++    auto event_handler        = std::make_shared<sAmbiorixEventHandler>();
++    event_handler->event_type = AMX_CL_DPP_CREDENTIALS_RECEIVED;
++
++    event_handler->callback_fn = [this](AmbiorixVariant &event_data) -> void {
++        if (!event_data) {
++            return;
++        }
++
++        process_ep_dpp_creds_event(get_iface_name(), &event_data);
++    };
++
++    std::string filter = "path matches '" + wifi_dpp_path + "'";
++    m_ambiorix_cl.subscribe_to_object_event(wifi_dpp_path, event_handler, filter);
++}
++
+ bool sta_wlan_hal_whm::connect(const std::string &ssid, const std::string &pass, WiFiSec sec,
+                                bool mem_only_psk, const std::string &bssid, ChannelFreqPair channel,
+                                bool hidden_ssid)
+@@ -715,16 +668,16 @@ bool sta_wlan_hal_whm::connect(const std::string &ssid, const std::string &pass,
+     return true;
+ }
+ 
+-bool sta_wlan_hal_whm::set_profile(Profile &profile)
++bool sta_wlan_hal_whm::set_profile_on_endpoint(const std::string &ep_path, Profile &profile)
+ {
+     // Find profile
+-    int profile_id = find_profile_by_alias(profile.alias);
++    int profile_id = find_profile_by_alias(profile.alias, ep_path);
+     if (profile_id <= 0) {
+         // Add a new profile
+-        profile_id = add_profile(profile.alias);
++        profile_id = add_profile(profile.alias, ep_path);
+         if (profile_id <= 0) {
+-            LOG(ERROR) << "Failed (" << profile_id
+-                       << ") adding new profile to interface: " << get_iface_name();
++            LOG(ERROR) << "Failed (" << profile_id << ") adding new profile to " << ep_path
++                       << " (interface " << get_iface_name() << ")";
+             return false;
+         }
+     }
+@@ -732,18 +685,27 @@ bool sta_wlan_hal_whm::set_profile(Profile &profile)
+     profile.id = profile_id;
+ 
+     // Update profile parameters
+-    if (!set_profile_params(profile)) {
+-        LOG(ERROR) << "Failed setting profile id = " << profile_id
+-                   << " on interface: " << get_iface_name();
++    if (!set_profile_params(profile, ep_path)) {
++        LOG(ERROR) << "Failed setting profile id = " << profile_id << " on " << ep_path
++                   << " (interface " << get_iface_name() << ")";
+         return false;
+     }
+ 
+     // Enable the profile
+-    if (!enable_profile(profile_id)) {
+-        LOG(ERROR) << "Failed enabling profile id = " << profile_id
+-                   << " on interface: " << get_iface_name();
++    if (!enable_profile(profile_id, ep_path)) {
++        LOG(ERROR) << "Failed enabling profile id = " << profile_id << " on " << ep_path
++                   << " (interface " << get_iface_name() << ")";
++        return false;
++    }
++    return true;
++}
++
++bool sta_wlan_hal_whm::set_profile(Profile &profile)
++{
++    if (!set_profile_on_endpoint(m_ep_path, profile)) {
+         return false;
+     }
++    const int profile_id = profile.id;
+ 
+     m_active_profile_id = profile_id;
+ 
+@@ -1120,6 +1082,21 @@ bool sta_wlan_hal_whm::add_new_network(son::wireless_utils::sBssInfoConf bSta_co
+         hidden_ssid = static_cast<bool>(bSta_conf.hidden_ssid);
+     }
+ 
++    // DPP: keep the DPP backhaul profile; cached bSTA credentials are a placeholder.
++    if (bSta_conf.dpp_connector.empty() && has_saved_dpp_credentials()) {
++        LOG(INFO) << "add_new_network(): " << get_iface_name()
++                  << " keeps its DPP backhaul profile (cached bSTA ssid " << bSta_conf.ssid
++                  << " has no DPP credentials)";
++        dpp_enable_saved_profile();
++        return true;
++    }
++    // DPP without a DPP profile yet: left to the chirp; write nothing, the caller retries.
++    if (m_dpp_onboarding && bSta_conf.dpp_connector.empty()) {
++        LOG(DEBUG) << "add_new_network(): " << get_iface_name()
++                   << " has no DPP backhaul profile yet - left to the DPP chirp";
++        return false;
++    }
++
+     return connect(
+         bSta_conf.ssid,
+         bSta_conf.network_key,
+@@ -1197,6 +1174,56 @@ bool sta_wlan_hal_whm::dpp_set_extra_conf_req_bsta_list(const std::string &json_
+     return parsed && ok;
+ }
+ 
++bool sta_wlan_hal_whm::get_referenced_profile_path(std::string &profile_path)
++{
++    profile_path.clear();
++    if (m_ep_path.empty()) {
++        return false;
++    }
++    auto ep = m_ambiorix_cl.get_object(m_ep_path);
++    std::string reference;
++    if (!ep || !ep->read_child(reference, "ProfileReference") || reference.empty()) {
++        return false;
++    }
++    if (reference.back() != '.') {
++        reference += '.';
++    }
++    std::string resolved;
++    if (!m_ambiorix_cl.resolve_path(reference, resolved) || resolved.empty()) {
++        return false;
++    }
++    auto without_device = [](std::string path) {
++        if (path.compare(0, 7, "Device.") == 0) {
++            path.erase(0, 7);
++        }
++        return path;
++    };
++    // Only a Profile of this EndPoint.
++    const auto profiles_path = without_device(m_ep_path) + "Profile.";
++    if (without_device(resolved).compare(0, profiles_path.size(), profiles_path) != 0) {
++        return false;
++    }
++    profile_path = resolved;
++    return true;
++}
++
++bool sta_wlan_hal_whm::read_profile_dpp_credentials(const std::string &profile_path,
++                                                    std::string &connector, std::string &csign,
++                                                    std::string &nak)
++{
++    connector.clear();
++    csign.clear();
++    nak.clear();
++    auto security = m_ambiorix_cl.get_object(profile_path + "Security.");
++    if (!security) {
++        return false;
++    }
++    security->read_child(connector, "DPPConnector");
++    security->read_child(csign, "DPPCSign");
++    security->read_child(nak, "DPPNetAccessKey");
++    return !connector.empty() && !csign.empty() && !nak.empty();
++}
++
+ bool sta_wlan_hal_whm::get_persisted_dpp_credentials(sPersistedDppCredentials &creds)
+ {
+     creds = sPersistedDppCredentials{};
+@@ -1223,93 +1250,18 @@ bool sta_wlan_hal_whm::get_persisted_dpp_credentials(sPersistedDppCredentials &c
+         }
+     }
+ 
+-    auto read_wlan = [&]() -> bool {
+-        auto read_owner = [&](std::string &profile_path, std::string &ssid) {
+-            auto ep = m_ambiorix_cl.get_object(m_ep_path);
+-            std::string reference;
+-            if (!ep || !ep->read_child(reference, "ProfileReference") || reference.empty()) {
+-                return false;
+-            }
+-            if (reference.back() != '.') {
+-                reference += '.';
+-            }
+-            if (!m_ambiorix_cl.resolve_path(reference, profile_path)) {
+-                return false;
+-            }
+-            auto without_device = [](std::string path) {
+-                if (path.compare(0, 7, "Device.") == 0) {
+-                    path.erase(0, 7);
+-                }
+-                return path;
+-            };
+-            const auto profiles_path = without_device(m_ep_path) + "Profile.";
+-            if (without_device(profile_path).compare(0, profiles_path.size(), profiles_path) != 0) {
+-                return false;
+-            }
+-            auto profile = m_ambiorix_cl.get_object(profile_path);
+-            bool enabled = false;
+-            return profile && profile->read_child(enabled, "Enable") && enabled &&
+-                   profile->read_child(ssid, "SSID") && !ssid.empty();
+-        };
+-        auto read_current = [&](const std::string &ssid, uint32_t &id) {
+-            AmbiorixVariant args(AMXC_VAR_ID_HTABLE), result;
+-            std::string networks;
+-            return m_ambiorix_cl.call(dpp_path, "listDppNetworks", args, result) &&
+-                   read_call_string_result(result, networks) &&
+-                   select_current_dpp_network(networks, ssid, id);
+-        };
+-        std::string profile_path, ssid;
+-        uint32_t network_id;
+-        if (!read_owner(profile_path, ssid) || !read_current(ssid, network_id)) {
+-            return false;
+-        }
+-        auto read_value = [&](const char *field, std::string &value, bool hex) {
+-            AmbiorixVariant args(AMXC_VAR_ID_HTABLE), result;
+-            args.add_child("id", network_id);
+-            args.add_child("field", std::string(field));
+-            return m_ambiorix_cl.call(dpp_path, "getDppNetworkValue", args, result) &&
+-                   read_call_string_result(result, value) && normalize_dpp_network_value(value, hex);
+-        };
+-        std::string connector, nak, csign;
+-        if (!read_value("dpp_connector", connector, false) ||
+-            !read_value("dpp_netaccesskey", nak, true) || !read_value("dpp_csign", csign, true)) {
+-            return false;
+-        }
+-        // Calls are separate RPCs. Reject a changed profile/network or triplet
+-        // instead of publishing a mixture if reconfiguration happens during reads.
+-        const std::pair<const char *, std::string> values[] = {
+-            {"dpp_connector", connector}, {"dpp_netaccesskey", nak}, {"dpp_csign", csign}};
+-        for (size_t i = 0; i < 3; ++i) {
+-            std::string check;
+-            if (!read_value(values[i].first, check, i != 0) || check != values[i].second) {
+-                return false;
+-            }
+-        }
+-        std::string check_profile, check_ssid;
+-        uint32_t check_id;
+-        if (!read_owner(check_profile, check_ssid) || check_profile != profile_path ||
+-            check_ssid != ssid || !read_current(ssid, check_id) || check_id != network_id) {
+-            return false;
+-        }
++    // WLAN credentials: backhaul profile Security.DPP*.
++    std::string profile_path, connector, csign, nak;
++    if (get_referenced_profile_path(profile_path) &&
++        read_profile_dpp_credentials(profile_path, connector, csign, nak) &&
++        normalize_dpp_network_value(connector, false) && normalize_dpp_network_value(nak, true) &&
++        normalize_dpp_network_value(csign, true)) {
+         creds.wlan_connector     = connector;
+-        creds.nak_private_der    = beerocks::string_utils::hex_to_bytes<std::vector<uint8_t>>(nak);
+-        creds.c_sign_key_der     = beerocks::string_utils::hex_to_bytes<std::vector<uint8_t>>(csign);
++        creds.nak_private_der    = string_utils::hex_to_bytes<std::vector<uint8_t>>(nak);
++        creds.c_sign_key_der     = string_utils::hex_to_bytes<std::vector<uint8_t>>(csign);
+         creds.has_wlan_connector = true;
+-        // The 1905 connector is not taken from the supplicant global dpp_1905_connector
+-        // (no network/session ownership): it comes with its own key set from
+-        // EndPoint.{i}.DPP.Connector1905 / NetAccessKey1905 / CSign1905 above.
+-        return true;
+-    
+-    };
+-    const bool wlan_ok = read_wlan();
+-    if (!wlan_ok) {
+-        // Keep the 1905 set alone (read_wlan() may have filled part of the WLAN fields).
+-        creds.has_wlan_connector = false;
+-        creds.wlan_connector.clear();
+-        creds.nak_private_der.clear();
+-        creds.c_sign_key_der.clear();
+     }
+-    return wlan_ok || creds.has_1905_connector;
++    return creds.has_wlan_connector || creds.has_1905_connector;
+ }
+ 
+ bool sta_wlan_hal_whm::clear_persisted_dpp_credentials()
+@@ -1322,11 +1274,8 @@ bool sta_wlan_hal_whm::clear_persisted_dpp_credentials()
+     if (!dpp_obj) {
+         return false;
+     }
+-    // EndPoint.{i}.DPP parameters filled by pWHM from the DPP-* supplicant events.
+-    static const char *const params[] = {"Connector",     "CSign",     "NetAccessKey",
+-                                         "PPKey",         "SSID",      "AKM",
+-                                         "Password",      "Connector1905",
+-                                         "NetAccessKey1905", "CSign1905"};
++    // EndPoint.{i}.DPP 1905-layer credentials filled by pWHM from the DPP-1905-* events.
++    static const char *const params[] = {"Connector1905", "NetAccessKey1905", "CSign1905"};
+     bool any_set = false;
+     AmbiorixVariant clear_obj(AMXC_VAR_ID_HTABLE);
+     for (const auto *param : params) {
+@@ -1336,13 +1285,35 @@ bool sta_wlan_hal_whm::clear_persisted_dpp_credentials()
+             any_set = any_set || !value.empty();
+         }
+     }
++    // DPP credentials in the backhaul EndPoint Profile (WPS-like DPP).
++    bool profile_cleared = false;
++    {
++        std::string profile_path, connector, csign, nak;
++        if (get_referenced_profile_path(profile_path)) {
++            read_profile_dpp_credentials(profile_path, connector, csign, nak);
++            if (!connector.empty() || !csign.empty() || !nak.empty()) {
++                AmbiorixVariant clear_sec(AMXC_VAR_ID_HTABLE);
++                for (const char *param :
++                     {"DPPConnector", "DPPCSign", "DPPNetAccessKey", "DPPPPKey"}) {
++                    clear_sec.add_child(param, std::string());
++                }
++                if (m_ambiorix_cl.update_object(profile_path + "Security.", clear_sec)) {
++                    LOG(INFO) << "DPP: cleared DPP credentials of " << profile_path
++                              << " (WSC onboarding)";
++                    profile_cleared = true;
++                } else {
++                    LOG(ERROR) << "DPP: failed to clear DPP credentials of " << profile_path;
++                }
++            }
++        }
++    }
+     // Nothing stored: do not write (each change reconfigures the EndPoint).
+     if (!any_set) {
+-        return false;
++        return profile_cleared;
+     }
+     if (!m_ambiorix_cl.update_object(dpp_path, clear_obj)) {
+         LOG(ERROR) << "DPP: failed to clear stored DPP credentials at " << dpp_path;
+-        return false;
++        return profile_cleared;
+     }
+     LOG(INFO) << "DPP: cleared stored DPP credentials at " << dpp_path << " (WSC onboarding)";
+     return true;
+@@ -1388,114 +1359,58 @@ bool sta_wlan_hal_whm::dpp_chirp(int bootstrap_id, const std::string &net_role,
+ 
+ bool sta_wlan_hal_whm::has_saved_dpp_credentials()
+ {
+-    if (m_ep_path.empty()) {
+-        return false;
+-    }
+-    // pWHM keeps the WLAN DPP credentials of the last DPP exchange in EndPoint.{i}.DPP and
+-    // writes them into the bSTA's wpa_supplicant network whenever the EndPoint is enabled.
+-    auto dpp_obj = m_ambiorix_cl.get_object(m_ep_path + "DPP.");
+-    if (!dpp_obj) {
++    // DPP credentials stored in the backhaul profile; never with OnboardingType WSC.
++    if (!m_dpp_onboarding) {
+         return false;
+     }
+-    std::string connector, csign, nak, ssid;
+-    dpp_obj->read_child(connector, "Connector");
+-    dpp_obj->read_child(csign, "CSign");
+-    dpp_obj->read_child(nak, "NetAccessKey");
+-    dpp_obj->read_child(ssid, "SSID");
+-    return !connector.empty() && !csign.empty() && !nak.empty() && !ssid.empty();
++    std::string profile_path, connector, csign, nak;
++    return get_referenced_profile_path(profile_path) &&
++           read_profile_dpp_credentials(profile_path, connector, csign, nak);
+ }
+ 
+ bool sta_wlan_hal_whm::dpp_enable_saved_profile()
+ {
+-    if (m_ep_path.empty()) {
+-        return false;
+-    }
+-    // disconnect_backhaul_sta() (switch to Wired) disables the profile the DPP credentials were
+-    // applied to; pWHM only writes the DPP network into wpa_supplicant while that profile is
+-    // enabled. Without this, only the empty placeholder network exists and nothing can be
+-    // selected for Network Introduction until a new chirp provisions it again.
+-    auto ep = m_ambiorix_cl.get_object(m_ep_path);
+-    std::string reference;
+-    if (!ep || !ep->read_child(reference, "ProfileReference") || reference.empty()) {
+-        return false;
+-    }
+-    if (reference.back() != '.') {
+-        reference += '.';
+-    }
+-    std::string profile_path;
+-    if (!m_ambiorix_cl.resolve_path(reference, profile_path)) {
++    // The switch to Wired disabled the profile; enabling it restores the DPP network.
++    std::string profile_path, connector, csign, nak;
++    if (!get_referenced_profile_path(profile_path) ||
++        !read_profile_dpp_credentials(profile_path, connector, csign, nak)) {
+         return false;
+     }
+     auto profile = m_ambiorix_cl.get_object(profile_path);
+-    if (!profile) {
+-        return false;
+-    }
+     bool enabled = false;
+-    std::string profile_ssid, dpp_ssid;
+-    profile->read_child(enabled, "Enable");
+-    profile->read_child(profile_ssid, "SSID");
+-    if (enabled) {
++    if (profile && profile->read_child(enabled, "Enable") && enabled) {
+         return true;
+     }
+-    auto dpp_obj = m_ambiorix_cl.get_object(m_ep_path + "DPP.");
+-    if (dpp_obj) {
+-        dpp_obj->read_child(dpp_ssid, "SSID");
+-    }
+-    // Only the profile the saved credentials were provisioned for.
+-    if (profile_ssid.empty() || profile_ssid != dpp_ssid) {
+-        return false;
+-    }
+     AmbiorixVariant params(AMXC_VAR_ID_HTABLE);
+     params.add_child<bool>("Enable", true);
+     if (!m_ambiorix_cl.update_object(profile_path, params)) {
+-        LOG(WARNING) << "DPP: failed to enable saved profile " << profile_path << " on "
++        LOG(WARNING) << "DPP: failed to enable DPP profile " << profile_path << " on "
+                      << get_iface_name();
+         return false;
+     }
+-    LOG(INFO) << "DPP: enabled saved DPP profile " << profile_path << " (ssid=" << profile_ssid
+-              << ") on " << get_iface_name();
++    LOG(INFO) << "DPP: enabled DPP profile " << profile_path << " on " << get_iface_name();
+     return true;
+ }
+ 
+ bool sta_wlan_hal_whm::dpp_enable_saved_network(int network_id)
+ {
+-    if (network_id < 0 || m_ep_path.empty()) {
++    if (network_id < 0 || !has_saved_dpp_credentials()) {
+         return false;
+     }
+-    const auto dpp_path = m_ep_path + "DPP.";
+     // No chirp/listen may hold the radio (and no scan guard may keep networks disabled) while
+     // wpa_supplicant looks for the saved network.
++    const auto dpp_path = m_ep_path + "DPP.";
+     for (const char *method : {"stopChirp", "stopListen"}) {
+         AmbiorixVariant args(AMXC_VAR_ID_HTABLE), result;
+         m_ambiorix_cl.call(dpp_path, method, args, result);
+     }
+     dpp_forget_paused_networks("saved DPP network in use");
+ 
+-    // dppSelectNetwork is SELECT_NETWORK: it enables the network (an earlier scan guard may
+-    // have left it disabled), clears a previous DISCONNECT (e.g. from the wired switch) and
+-    // starts scan + DPP Network Introduction + association. ENABLE_NETWORK alone leaves a
+-    // DISCONNECTED wpa_supplicant idle. Older pWHM without it: fall back to dppResumeNetworks.
+-    bool ok = false;
+-    {
+-        AmbiorixVariant args(AMXC_VAR_ID_HTABLE), result;
+-        args.add_child("id", uint32_t(network_id));
+-        ok = m_ambiorix_cl.call(dpp_path, "dppSelectNetwork", args, result) &&
+-             read_call_bool_result(result, ok) && ok;
+-    }
+-    if (!ok) {
+-        AmbiorixVariant args(AMXC_VAR_ID_HTABLE), result;
+-        args.add_child("ids", std::to_string(network_id));
+-        if (!m_ambiorix_cl.call(dpp_path, "dppResumeNetworks", args, result) ||
+-            !read_call_bool_result(result, ok) || !ok) {
+-            LOG(WARNING) << "DPP: could not enable saved DPP network " << network_id << " on "
+-                         << get_iface_name();
+-            return false;
+-        }
+-        LOG(WARNING) << "DPP: dppSelectNetwork unavailable on " << get_iface_name()
+-                     << " - saved network only enabled (ENABLE_NETWORK)";
+-    }
+-    LOG(INFO) << "DPP: saved DPP network " << network_id << " enabled on " << get_iface_name();
+-    return true;
++    // Enabling the profile is the network selection.
++    const bool ok = dpp_enable_saved_profile();
++    LOG(INFO) << "DPP: saved DPP network " << network_id << (ok ? " enabled" : " - enable failed")
++              << " on " << get_iface_name();
++    return ok;
+ }
+ 
+ bool sta_wlan_hal_whm::dpp_stop_chirp()
+@@ -1568,27 +1483,28 @@ bool sta_wlan_hal_whm::get_dpp_akm_network(int &network_id)
+     };
+ 
+     for (const auto id : candidates) {
++        // pWHM may not serve key_mgmt: then the DPP fields below decide.
+         std::string akm_list;
+-        if (!get_value(id, "key_mgmt", akm_list)) {
+-            continue;
+-        }
+-        std::istringstream akm_stream(akm_list);
+-        std::string akm;
+-        bool is_dpp_akm = false;
+-        while (akm_stream >> akm) {
+-            if (akm == "DPP") {
+-                is_dpp_akm = true;
+-                break;
++        if (get_value(id, "key_mgmt", akm_list) && !akm_list.empty()) {
++            std::istringstream akm_stream(akm_list);
++            std::string akm;
++            bool is_dpp_akm = false;
++            while (akm_stream >> akm) {
++                if (akm == "DPP") {
++                    is_dpp_akm = true;
++                    break;
++                }
++            }
++            if (!is_dpp_akm) {
++                continue;
+             }
+-        }
+-        if (!is_dpp_akm) {
+-            continue;
+         }
+ 
+         // DPP Reconfiguration needs all three; without them wpa_supplicant rejects DPP_RECONFIG.
+-        std::string value;
+-        if (!get_value(id, "dpp_connector", value) || !get_value(id, "dpp_csign", value) ||
+-            !get_value(id, "dpp_netaccesskey", value)) {
++        std::string connector, csign, netaccesskey;
++        if (!get_value(id, "dpp_connector", connector) || connector.empty() ||
++            !get_value(id, "dpp_csign", csign) || csign.empty() ||
++            !get_value(id, "dpp_netaccesskey", netaccesskey) || netaccesskey.empty()) {
+             LOG(DEBUG) << "DPP: network " << id << " on " << get_iface_name()
+                        << " uses DPP AKM but lacks connector/csign/netaccesskey";
+             continue;
+@@ -1725,8 +1641,7 @@ void sta_wlan_hal_whm::dpp_scan_guard_on_event(const std::string &raw_event)
+     if (starts("DPP-AUTH-SUCCESS")) {
+         m_dpp_guard_auth_seen = true; // Configuration (GAS) still to come - keep listening
+     } else if (starts("DPP-CONF-RECEIVED")) {
+-        // Success: wpa_supplicant adds/selects the new DPP network itself. The networks we
+-        // disabled (placeholder / old profile) stay disabled so they don't compete with it.
++        // Success: credentialsReceived replaces the profile; nothing to re-enable.
+         dpp_forget_paused_networks("DPP-CONF-RECEIVED");
+     } else if (starts("DPP-FAIL Already in DPP authentication exchange")) {
+         // A duplicate Auth Request while one exchange runs - the exchange itself goes on.
+@@ -1778,6 +1693,21 @@ bool sta_wlan_hal_whm::pin_bssid(const sMacAddr &bssid)
+     }
+ 
+     std::string profile_path = m_ep_path + "Profile." + std::to_string(m_active_profile_id) + ".";
++
++    // Each ForceBSSID write drops a connected bSTA MLD: write only on change.
++    std::string cur_bssid;
++    if (m_ambiorix_cl.get_param(cur_bssid, profile_path, "ForceBSSID") && !cur_bssid.empty() &&
++        tlvf::mac_from_string(cur_bssid) == bssid) {
++        return true;
++    }
++
++    // DPP bSTA MLD: pin only the Primary link.
++    if (m_dpp_onboarding && is_auxiliary_mld_link()) {
++        LOG(DEBUG) << "pin_bssid(): " << get_iface_name()
++                   << " is an Auxiliary bSTA MLD link - pin kept on the Primary link only";
++        return true;
++    }
++
+     AmbiorixVariant params(AMXC_VAR_ID_HTABLE);
+     params.add_child("ForceBSSID", tlvf::mac_to_string(bssid));
+ 
+@@ -1789,6 +1719,15 @@ bool sta_wlan_hal_whm::pin_bssid(const sMacAddr &bssid)
+     return true;
+ }
+ 
++bool sta_wlan_hal_whm::is_auxiliary_mld_link()
++{
++    std::string ssid_ref, ssid_path, mld_role;
++    return !m_ep_path.empty() && m_ambiorix_cl.get_param(ssid_ref, m_ep_path, "SSIDReference") &&
++           !ssid_ref.empty() && m_ambiorix_cl.resolve_path(ssid_ref + ".", ssid_path) &&
++           !ssid_path.empty() && m_ambiorix_cl.get_param(mld_role, ssid_path, "MLDRole") &&
++           mld_role == "Auxiliary";
++}
++
+ bool sta_wlan_hal_whm::unpin_bssid()
+ {
+     if (!update_status()) {
+@@ -1802,6 +1741,13 @@ bool sta_wlan_hal_whm::unpin_bssid()
+     }
+ 
+     std::string profile_path = m_ep_path + "Profile." + std::to_string(m_active_profile_id) + ".";
++
++    // Nothing pinned: skip the write.
++    std::string cur_bssid;
++    if (m_ambiorix_cl.get_param(cur_bssid, profile_path, "ForceBSSID") && cur_bssid.empty()) {
++        return true;
++    }
++
+     AmbiorixVariant params(AMXC_VAR_ID_HTABLE);
+     params.add_child("ForceBSSID", std::string());
+ 
+@@ -1880,9 +1826,14 @@ bool sta_wlan_hal_whm::update_status()
+ }
+ 
+ int sta_wlan_hal_whm::add_profile(const std::string &alias)
++{
++    return add_profile(alias, m_ep_path);
++}
++
++int sta_wlan_hal_whm::add_profile(const std::string &alias, const std::string &ep_path)
+ {
+     // Path example: WiFi.EndPoint.[IntfName == 'wlan0'].Profile+
+-    std::string profiles_path = m_ep_path + "Profile.";
++    std::string profiles_path = ep_path + "Profile.";
+     int profile_id            = -1;
+     AmbiorixVariant obj_data(AMXC_VAR_ID_HTABLE);
+     obj_data.add_child("Alias", alias);
+@@ -1895,7 +1846,12 @@ int sta_wlan_hal_whm::add_profile(const std::string &alias)
+ 
+ int sta_wlan_hal_whm::find_profile_by_alias(const std::string &alias)
+ {
+-    std::string profile_find_path = m_ep_path + "Profile.[Alias == '" + alias + "'].";
++    return find_profile_by_alias(alias, m_ep_path);
++}
++
++int sta_wlan_hal_whm::find_profile_by_alias(const std::string &alias, const std::string &ep_path)
++{
++    std::string profile_find_path = ep_path + "Profile.[Alias == '" + alias + "'].";
+     int profile_id                = -1;
+     std::string profile_path;
+     m_ambiorix_cl.resolve_path(profile_find_path, profile_path);
+@@ -1918,27 +1874,34 @@ bool sta_wlan_hal_whm::remove_profile(int profile_id)
+ }
+ 
+ bool sta_wlan_hal_whm::set_profile_params(const Profile &profile)
++{
++    return set_profile_params(profile, m_ep_path);
++}
++
++bool sta_wlan_hal_whm::set_profile_params(const Profile &profile, const std::string &ep_path)
+ {
+     // Path example: WiFi.EndPoint.[IntfName == 'wlan0'].Profile.1.
+-    std::string profile_path = m_ep_path + "Profile." + std::to_string(profile.id) + ".";
++    std::string profile_path = ep_path + "Profile." + std::to_string(profile.id) + ".";
+     AmbiorixVariant params(AMXC_VAR_ID_HTABLE);
+ 
+-    // Set SSID
+-    params.add_child("SSID", profile.ssid);
+-    bool ret = m_ambiorix_cl.update_object(profile_path, params);
+-    if (!ret) {
+-        LOG(ERROR) << "Failed setting alias or ssid on interface " << get_iface_name();
+-        return false;
+-    }
+-
+-    // Set BSSID : optional
+-    if (!profile.bssid.empty()) {
+-        params.set_type(AMXC_VAR_ID_HTABLE);
+-        params.add_child("ForceBSSID", profile.bssid);
+-        ret = m_ambiorix_cl.update_object(profile_path, params);
+-        if (!ret) {
+-            LOG(ERROR) << "Failed setting bssid on interface " << get_iface_name();
+-            return false;
++    // SSID and BSSID in one update, only what changed.
++    bool ret = true;
++    {
++        std::string cur_ssid, cur_bssid;
++        m_ambiorix_cl.get_param(cur_ssid, profile_path, "SSID");
++        m_ambiorix_cl.get_param(cur_bssid, profile_path, "ForceBSSID");
++        if (cur_ssid != profile.ssid) {
++            params.add_child("SSID", profile.ssid);
++        }
++        if (!profile.bssid.empty() && cur_bssid != profile.bssid) {
++            params.add_child("ForceBSSID", profile.bssid);
++        }
++        if (!params.empty()) {
++            ret = m_ambiorix_cl.update_object(profile_path, params);
++            if (!ret) {
++                LOG(ERROR) << "Failed setting ssid/bssid on interface " << get_iface_name();
++                return false;
++            }
+         }
+     }
+ 
+@@ -1957,6 +1920,22 @@ bool sta_wlan_hal_whm::set_profile_params(const Profile &profile)
+     params.add_child("KeyPassPhrase", profile.pass);
+     params.add_child("SAEPassphrase", profile.pass);
+     params.add_child("MFPConfig", "Optional");
++    // OnboardingType WSC: clear stored DPP credentials.
++    const bool dpp_onboarding = m_dpp_onboarding;
++    bool clear_dpp            = false;
++    if (!dpp_onboarding) {
++        std::string connector, csign, nak;
++        read_profile_dpp_credentials(profile_path, connector, csign, nak);
++        clear_dpp = !connector.empty() || !csign.empty() || !nak.empty();
++    }
++    if ((profile.write_dpp && dpp_onboarding) || clear_dpp) {
++        // DPP credentials (empty = cleared), in the same update as the security.
++        const bool set = dpp_onboarding && profile.write_dpp;
++        params.add_child("DPPConnector", set ? profile.dpp_connector : std::string());
++        params.add_child("DPPCSign", set ? profile.dpp_csign : std::string());
++        params.add_child("DPPNetAccessKey", set ? profile.dpp_nak : std::string());
++        params.add_child("DPPPPKey", set ? profile.dpp_pp_key : std::string());
++    }
+     ret = m_ambiorix_cl.update_object(profile_security_path, params);
+     if (!ret) {
+         LOG(ERROR) << "Failed setting security params on interface " << get_iface_name();
+@@ -1971,15 +1950,25 @@ bool sta_wlan_hal_whm::set_profile_params(const Profile &profile)
+ }
+ 
+ bool sta_wlan_hal_whm::enable_profile(int profile_id)
++{
++    return enable_profile(profile_id, m_ep_path);
++}
++
++bool sta_wlan_hal_whm::enable_profile(int profile_id, const std::string &ep_path)
+ {
+     // Path example: WiFi.EndPoint.[IntfName == 'wlan0'].Profile.1.
+-    std::string profile_path = m_ep_path + "Profile." + std::to_string(profile_id) + ".";
++    std::string profile_path = ep_path + "Profile." + std::to_string(profile_id) + ".";
+     AmbiorixVariant params(AMXC_VAR_ID_HTABLE);
+-    params.add_child<bool>("Enable", true);
+-    bool ret = m_ambiorix_cl.update_object(profile_path, params);
+-    if (!ret) {
+-        LOG(ERROR) << "Failed to enable profile " << get_iface_name();
+-        return false;
++    bool ret         = true;
++    bool cur_enabled = false;
++    // Writes that change nothing still make pWHM reconfigure the EndPoint: skip them.
++    if (!m_ambiorix_cl.get_param(cur_enabled, profile_path, "Enable") || !cur_enabled) {
++        params.add_child<bool>("Enable", true);
++        ret = m_ambiorix_cl.update_object(profile_path, params);
++        if (!ret) {
++            LOG(ERROR) << "Failed to enable profile " << get_iface_name();
++            return false;
++        }
+     }
+ 
+     // Path example: WiFi.EndPoint.[IntfName == 'wlan0'].
+@@ -1999,13 +1988,31 @@ bool sta_wlan_hal_whm::enable_profile(int profile_id)
+         LOG(DEBUG) << "Stripped Device prefix, new profile_ref: " << profile_ref;
+     }
+ 
++    std::string cur_ref;
++    if (m_ambiorix_cl.get_param(cur_ref, ep_path, "ProfileReference")) {
++        if (cur_ref.rfind(device_prefix, 0) == 0) {
++            cur_ref.erase(0, strlen(device_prefix));
++        }
++        if (!cur_ref.empty() && cur_ref.back() == '.') {
++            cur_ref.pop_back();
++        }
++        std::string new_ref = profile_ref;
++        if (!new_ref.empty() && new_ref.back() == '.') {
++            new_ref.pop_back();
++        }
++        if (cur_ref == new_ref) {
++            LOG(DEBUG) << "ProfileReference of " << ep_path << " already " << profile_ref;
++            return true;
++        }
++    }
++
+     params.set_type(AMXC_VAR_ID_HTABLE);
+     ret = params.add_child("ProfileReference", profile_ref);
+     if (!ret) {
+         LOG(ERROR) << "Failed to add ProfileReference " << get_iface_name();
+     }
+ 
+-    ret = m_ambiorix_cl.update_object(m_ep_path, params);
++    ret = m_ambiorix_cl.update_object(ep_path, params);
+     if (!ret) {
+         LOG(ERROR) << "Failed to set profile preference " << get_iface_name();
+         return false;
+@@ -2392,6 +2399,223 @@ bool sta_wlan_hal_whm::persist_wps_credentials(const std::string &interface,
+     return updated_all_profiles;
+ }
+ 
++bool sta_wlan_hal_whm::process_ep_dpp_creds_event(const std::string &interface,
++                                                  const AmbiorixVariant *data)
++{
++    std::string ssid, akm, mode, pass, psk, connector, csign, nak, pp_key;
++    data->read_child(ssid, "SSID");
++    data->read_child(akm, "AKM");
++    data->read_child(mode, "securitymode");
++    data->read_child(pass, "KeyPassPhrase");
++    data->read_child(psk, "PreSharedKey");
++    data->read_child(connector, "Connector");
++    data->read_child(csign, "CSign");
++    data->read_child(nak, "NetAccessKey");
++    data->read_child(pp_key, "PPKey");
++
++    LOG(INFO) << "DPP credentials received, interface: " << interface << ", ssid: " << ssid
++              << ", akm: " << akm << ", securitymode: " << mode;
++
++    // OnboardingType WSC: the bSTA never uses DPP.
++    if (!m_dpp_onboarding) {
++        LOG(WARNING) << "DPP credentials on " << interface
++                     << " ignored: OnboardingType is not DPP";
++        return true;
++    }
++
++    if (ssid.empty()) {
++        LOG(ERROR) << "DPP credentials without SSID on " << interface << ", ignored";
++        return false;
++    }
++    const bool dpp_akm = (akm.find("dpp") != std::string::npos);
++    if (dpp_akm && (connector.empty() || csign.empty() || nak.empty())) {
++        LOG(ERROR) << "DPP AKM without connector/csign/netAccessKey on " << interface
++                   << ", ignored";
++        return false;
++    }
++
++    // Non-DPP AKM part is the profile mode ("None" = DPP only); a PSK goes in KeyPassPhrase.
++    WiFiSec sec = (mode == "WPA2-WPA3-Personal")
++                      ? WiFiSec::WPA2_WPA3_PSK
++                      : utils_wlan_hal_whm::security_type_from_string(mode);
++    if (sec == WiFiSec::Invalid) {
++        LOG(ERROR) << "DPP credentials with unsupported security mode '" << mode << "' on "
++                   << interface << ", ignored";
++        return false;
++    }
++    if (pass.empty()) {
++        pass = psk;
++    }
++    if (sec != WiFiSec::None && pass.empty()) {
++        LOG(ERROR) << "DPP credentials without passphrase for '" << mode << "' on " << interface
++                   << ", ignored";
++        return false;
++    }
++
++    // Alias "prplMesh": replaces the backhaul profile connect() uses.
++    Profile profile = {
++        .id            = -1,
++        .alias         = "prplMesh",
++        .ssid          = ssid,
++        .bssid         = "",
++        .sec           = sec,
++        .mem_only_psk  = false,
++        .pass          = pass,
++        .hidden_ssid   = false,
++        .channel       = ChannelFreqPair{0, eFreqType::FREQ_UNKNOWN},
++        .write_dpp     = true,
++        .dpp_connector = dpp_akm ? connector : std::string(),
++        .dpp_csign     = dpp_akm ? csign : std::string(),
++        .dpp_nak       = dpp_akm ? nak : std::string(),
++        .dpp_pp_key    = dpp_akm ? pp_key : std::string(),
++    };
++    // credentialsReceived repeats: write only what differs (each write reconfigures pWHM).
++    int8_t mld_unit  = beerocks::DISABLED_MLDUNIT;
++    auto mld_links   = get_mld_link_profiles(profile, mld_unit);
++    const bool own_ok = endpoint_has_profile(m_ep_path, profile);
++    size_t links_to_write = 0;
++    for (auto &link : mld_links) {
++        if (!endpoint_has_profile(link.ep_path, link.profile)) {
++            ++links_to_write;
++        } else {
++            link.ep_path.clear(); // up to date: skip below
++        }
++    }
++    if (own_ok && links_to_write == 0) {
++        m_active_profile_id = find_profile_by_alias(profile.alias);
++        LOG(INFO) << "DPP credentials on " << interface
++                  << " unchanged - backhaul profile(s) already up to date, nothing written";
++        return true;
++    }
++
++    if (own_ok) {
++        profile.id = m_active_profile_id = find_profile_by_alias(profile.alias);
++        LOG(DEBUG) << "DPP: backhaul profile " << profile.id << " on " << interface
++                   << " already up to date";
++    } else if (!set_profile(profile)) {
++        LOG(ERROR) << "Failed to apply the DPP credentials to the backhaul profile on "
++                   << interface;
++        return false;
++    } else {
++        LOG(INFO) << "DPP credentials applied to backhaul profile " << profile.id << " on "
++                  << interface << (dpp_akm ? " (DPP AKM)" : "");
++    }
++    // wpa_supplicant now looks for the new network: the chirp scan guard is no longer needed.
++    dpp_forget_paused_networks("DPP credentials applied to the backhaul profile");
++
++    // Other links of the same bSTA MLD get the same profile (only those that differ).
++    for (auto &link : mld_links) {
++        if (link.ep_path.empty()) {
++            continue;
++        }
++        const std::string mode = utils_wlan_hal_whm::security_type_to_string(link.profile.sec);
++        if (set_profile_on_endpoint(link.ep_path, link.profile)) {
++            LOG(INFO) << "DPP: backhaul profile of " << get_iface_name() << " copied to "
++                      << link.ifname << " (" << link.ep_path << "Profile." << link.profile.id
++                      << "), same bSTA MLD unit " << int(mld_unit) << ", ssid "
++                      << link.profile.ssid << ", security " << mode;
++        } else {
++            LOG(ERROR) << "DPP: failed to copy the backhaul profile of " << get_iface_name()
++                       << " to " << link.ifname << " (" << link.ep_path << ")";
++        }
++    }
++    return true;
++}
++
++int8_t sta_wlan_hal_whm::get_endpoint_mld_unit(const std::string &ep_path)
++{
++    std::string ssid_ref, ssid_path;
++    int32_t mld_unit = beerocks::DISABLED_MLDUNIT;
++    if (ep_path.empty() || !m_ambiorix_cl.get_param(ssid_ref, ep_path, "SSIDReference") ||
++        ssid_ref.empty() || !m_ambiorix_cl.resolve_path(ssid_ref + ".", ssid_path) ||
++        ssid_path.empty() || !m_ambiorix_cl.get_param(mld_unit, ssid_path, "MLDUnit")) {
++        return beerocks::DISABLED_MLDUNIT;
++    }
++    return (mld_unit > beerocks::DISABLED_MLDUNIT && mld_unit <= INT8_MAX)
++               ? static_cast<int8_t>(mld_unit)
++               : beerocks::DISABLED_MLDUNIT;
++}
++
++std::vector<sta_wlan_hal_whm::sMldLinkProfile>
++sta_wlan_hal_whm::get_mld_link_profiles(const Profile &profile, int8_t &mld_unit)
++{
++    std::vector<sMldLinkProfile> links;
++    mld_unit = get_endpoint_mld_unit(m_ep_path);
++    if (mld_unit <= beerocks::DISABLED_MLDUNIT) {
++        LOG(DEBUG) << "DPP: " << get_iface_name() << " is not a bSTA MLD link"
++                   << " - DPP profile not copied to other EndPoints";
++        return links;
++    }
++    auto endpoints = m_ambiorix_cl.get_object_multi<AmbiorixVariantMapSmartPtr>(
++        wbapi_utils::search_path_ep_all());
++    if (!endpoints) {
++        LOG(WARNING) << "DPP: cannot list the EndPoints to copy the DPP profile of "
++                     << get_iface_name();
++        return links;
++    }
++    const int own_ep_id = wbapi_utils::get_object_id(m_ep_path);
++    for (auto &it : *endpoints) {
++        std::string ep_path = it.first;
++        if (ep_path.empty()) {
++            continue;
++        }
++        if (ep_path.back() != '.') {
++            ep_path += '.';
++        }
++        if (wbapi_utils::get_object_id(ep_path) == own_ep_id ||
++            get_endpoint_mld_unit(ep_path) != mld_unit) {
++            continue;
++        }
++        sMldLinkProfile link{ep_path, std::string(), profile};
++        it.second.read_child(link.ifname, "IntfName");
++        link.profile.id = -1;
++
++        // Per-link mode: one the radio lacks (Transition on 6 GHz) becomes WPA3-Personal.
++        std::string modes_supported;
++        m_ambiorix_cl.get_param(modes_supported, ep_path + "Security.", "ModesSupported");
++        const auto supports = [&modes_supported](const std::string &mode) {
++            return ("," + modes_supported + ",").find("," + mode + ",") != std::string::npos;
++        };
++        const std::string mode = utils_wlan_hal_whm::security_type_to_string(link.profile.sec);
++        if (!modes_supported.empty() && link.profile.sec != WiFiSec::None && !supports(mode) &&
++            supports("WPA3-Personal")) {
++            LOG(INFO) << "DPP: " << link.ifname << " does not support " << mode
++                      << " - copying the backhaul profile with WPA3-Personal";
++            link.profile.sec = WiFiSec::WPA3_PSK;
++        }
++        links.push_back(std::move(link));
++    }
++    return links;
++}
++
++bool sta_wlan_hal_whm::endpoint_has_profile(const std::string &ep_path, const Profile &profile)
++{
++    const int existing_id = find_profile_by_alias(profile.alias, ep_path);
++    if (existing_id <= 0) {
++        return false;
++    }
++    const std::string profile_path = ep_path + "Profile." + std::to_string(existing_id) + ".";
++    const std::string mode         = (profile.sec == WiFiSec::Invalid)
++                                         ? "None"
++                                         : utils_wlan_hal_whm::security_type_to_string(profile.sec);
++    std::string cur_ssid, cur_mode, cur_pass, cur_ref, cur_ref_path, connector, csign, nak;
++    bool cur_enabled = false;
++    m_ambiorix_cl.get_param(cur_enabled, profile_path, "Enable");
++    m_ambiorix_cl.get_param(cur_ssid, profile_path, "SSID");
++    m_ambiorix_cl.get_param(cur_mode, profile_path + "Security.", "ModeEnabled");
++    m_ambiorix_cl.get_param(cur_pass, profile_path + "Security.", "KeyPassPhrase");
++    read_profile_dpp_credentials(profile_path, connector, csign, nak);
++    if (m_ambiorix_cl.get_param(cur_ref, ep_path, "ProfileReference") && !cur_ref.empty()) {
++        m_ambiorix_cl.resolve_path(cur_ref + ".", cur_ref_path);
++    }
++    const std::string ep_ref = "EndPoint." + std::to_string(wbapi_utils::get_object_id(ep_path)) + ".";
++    return cur_enabled && cur_ssid == profile.ssid && cur_mode == mode && cur_pass == profile.pass &&
++           connector == profile.dpp_connector && csign == profile.dpp_csign &&
++           nak == profile.dpp_nak && !cur_ref_path.empty() &&
++           wbapi_utils::get_object_id(cur_ref_path) == existing_id &&
++           cur_ref_path.find(ep_ref) != std::string::npos;
++}
++
+ bool sta_wlan_hal_whm::clear_non_associated_devices()
+ {
+     std::string nasta_monitor_path = m_radio_path + "NaStaMonitor";
+diff --git a/common/beerocks/bwl/whm/sta_wlan_hal_whm.h b/common/beerocks/bwl/whm/sta_wlan_hal_whm.h
+index 50852cefa..d84adc903 100644
+--- a/common/beerocks/bwl/whm/sta_wlan_hal_whm.h
++++ b/common/beerocks/bwl/whm/sta_wlan_hal_whm.h
+@@ -188,6 +188,20 @@ private:
+     bool persist_wps_credentials(const std::string &interface, const std::string &ssid,
+                                  const std::string &key, const std::string &mode);
+ 
++    /** @brief Subscribe to EndPoint.*.DPP credentialsReceived. */
++    void subscribe_to_ep_dpp_events();
++
++    /** @brief Write credentialsReceived (DPP pairingDone) into the backhaul profile. */
++    bool process_ep_dpp_creds_event(const std::string &interface,
++                                    const beerocks::wbapi::AmbiorixVariant *data);
++
++    /** @brief Profile referenced by EndPoint.ProfileReference; false if none. */
++    bool get_referenced_profile_path(std::string &profile_path);
++
++    /** @brief Read the profile DPP credentials; true when complete. */
++    bool read_profile_dpp_credentials(const std::string &profile_path, std::string &connector,
++                                      std::string &csign, std::string &nak);
++
+     /**
+      * @brief Process the event "ScanComplete" when received from the dm
+      */
+@@ -215,6 +229,12 @@ private:
+         std::string pass;
+         bool hidden_ssid;
+         ChannelFreqPair channel;
++        // DPP credentials, written only with write_dpp (empty = cleared).
++        bool write_dpp            = false;
++        std::string dpp_connector = {};
++        std::string dpp_csign     = {};
++        std::string dpp_nak       = {};
++        std::string dpp_pp_key    = {};
+     };
+ 
+     bool set_profile(Profile &profile);
+@@ -224,6 +244,35 @@ private:
+     bool set_profile_params(const Profile &profile);
+     bool enable_profile(int profile_id);
+ 
++    // Same as above, on the EndPoint at ep_path (e.g. another link of the bSTA MLD).
++    bool set_profile_on_endpoint(const std::string &ep_path, Profile &profile);
++    int add_profile(const std::string &alias, const std::string &ep_path);
++    int find_profile_by_alias(const std::string &alias, const std::string &ep_path);
++    bool set_profile_params(const Profile &profile, const std::string &ep_path);
++    bool enable_profile(int profile_id, const std::string &ep_path);
++
++    /** @brief MLDUnit of the EndPoint SSID (DISABLED_MLDUNIT if none). */
++    int8_t get_endpoint_mld_unit(const std::string &ep_path);
++
++    /** @brief True for an Auxiliary link of a bSTA MLD. */
++    bool is_auxiliary_mld_link();
++
++    /** Another link (EndPoint) of this EndPoint's bSTA MLD and the profile to write on it. */
++    struct sMldLinkProfile {
++        std::string ep_path;
++        std::string ifname;
++        Profile profile;
++    };
++
++    /**
++     * @brief Other links of this bSTA MLD with the DPP profile to write (per-link security).
++     * @param[out] mld_unit MLDUnit of this EndPoint (DISABLED_MLDUNIT: not an MLD link).
++     */
++    std::vector<sMldLinkProfile> get_mld_link_profiles(const Profile &profile, int8_t &mld_unit);
++
++    /** @brief True when ep_path already holds this profile (no write needed). */
++    bool endpoint_has_profile(const std::string &ep_path, const Profile &profile);
++
+     bool read_status(Endpoint &endpoint);
+     void update_status(const Endpoint &endpoint);
+     void clear_conn_state();
+@@ -234,6 +283,8 @@ private:
+ 
+     std::string m_ep_path;
+     int8_t m_mld_unit{beerocks::DISABLED_MLDUNIT};
++    // OnboardingType cached at creation: pWHM callbacks must not read the agent DM (deadlock).
++    bool m_dpp_onboarding = false;
+     // Active profile parameters
+     std::string m_active_ssid;
+     std::string m_active_bssid;
+diff --git a/controller/src/beerocks/master/controller.cpp b/controller/src/beerocks/master/controller.cpp
+index 8ae33aebd..6912b87c4 100755
+--- a/controller/src/beerocks/master/controller.cpp
++++ b/controller/src/beerocks/master/controller.cpp
+@@ -1271,9 +1271,10 @@ bool Controller::handle_cmdu_1905_autoconfiguration_search(const sMacAddr &src_m
+             stale_agent->dpp_security_required = false;
+             stale_agent->pmk_1905_valid         = false;
+             stale_agent->tk_1905_installed      = false;
+-            if (m_broker_client) {
+-                m_broker_client->install_security_key(al_mac, {}, {}, 0, false);
+-            }
++        }
++        // Always clear the transport keys too: they outlive the db flags.
++        if (m_broker_client) {
++            m_broker_client->install_security_key(al_mac, {}, {}, 0, false);
+         }
+     }
+ 
+@@ -2612,6 +2613,20 @@ bool Controller::handle_cmdu_1905_autoconfiguration_WSC(const sMacAddr &src_mac,
+     auto agent   = database.m_agents.add(al_mac);
+     agent->state = beerocks::STATE_DISCONNECTED;
+ 
++    // WSC M1: drop DPP/1905 state left by an earlier DPP onboarding of this Agent.
++    if (al_mac != database.get_local_bridge_mac()) {
++        if (agent->dpp_security_required || agent->tk_1905_installed || agent->pmk_1905_valid) {
++            LOG(INFO) << "WSC M1 from " << al_mac
++                      << " — clearing DPP/1905 security state left by an earlier DPP onboarding";
++            agent->dpp_security_required = false;
++            agent->pmk_1905_valid        = false;
++            agent->tk_1905_installed     = false;
++        }
++        if (m_broker_client) {
++            m_broker_client->install_security_key(al_mac, {}, {}, 0, false);
++        }
++    }
++
+     // Reset the prplMesh classification for this onboarding attempt.
+     database.reset_prplmesh_classification(al_mac);
+ 
+diff --git a/controller/src/beerocks/master/tasks/dpp_configurator_task.cpp b/controller/src/beerocks/master/tasks/dpp_configurator_task.cpp
+index e0a1fc48f..454b5a7df 100644
+--- a/controller/src/beerocks/master/tasks/dpp_configurator_task.cpp
++++ b/controller/src/beerocks/master/tasks/dpp_configurator_task.cpp
+@@ -978,15 +978,34 @@ static std::string wsc_auth_to_non_dpp_akm(WSC::eWscAuth auth)
+         return "000FAC08+000FAC24";
+     case WSC::eWscAuth::WSC_AUTH_DPP:
+         return "506F9A02";
+-    default:
+-        // Handle combined SAE+PSK (sae-mixed) which is a bitfield combination
+-        if ((auth & WSC::eWscAuth::WSC_AUTH_SAE) && (auth & WSC::eWscAuth::WSC_AUTH_WPA2PSK)) {
+-            return "000FAC08+000FAC02";
++    default: {
++        // SAE / SAE-EXT-KEY / PSK combinations: list every AKM, as the WSC M2 does.
++        constexpr uint16_t known = WSC::eWscAuth::WSC_AUTH_SAE |
++                                   WSC::eWscAuth::WSC_AUTH_SAE_AKM24 |
++                                   WSC::eWscAuth::WSC_AUTH_WPA2PSK;
++        const uint16_t bits = static_cast<uint16_t>(auth);
++        if ((bits & known) != 0 && (bits & ~known) == 0) {
++            std::string akm;
++            auto add = [&akm](const char *selector) {
++                akm += (akm.empty() ? "" : "+");
++                akm += selector;
++            };
++            if (bits & WSC::eWscAuth::WSC_AUTH_SAE) {
++                add("000FAC08");
++            }
++            if (bits & WSC::eWscAuth::WSC_AUTH_SAE_AKM24) {
++                add("000FAC24");
++            }
++            if (bits & WSC::eWscAuth::WSC_AUTH_WPA2PSK) {
++                add("000FAC02");
++            }
++            return akm;
+         }
+         LOG(WARNING) << "DPP: unknown WSC auth type 0x" << std::hex << int(auth)
+                      << " — defaulting FH AKM to SAE+SAE-EXT-KEY";
+         return "000FAC08+000FAC24";
+     }
++    }
+ }
+ 
+ // The DPP AKM rides alongside the other AKMs (e.g. DPP+SAE+PSK = 0xe0). A combined value
+diff --git a/framework/platform/bpl/cfg/dm/bpl_cfg_wifi.cpp b/framework/platform/bpl/cfg/dm/bpl_cfg_wifi.cpp
+index af48664b6..d6b6b9a04 100644
+--- a/framework/platform/bpl/cfg/dm/bpl_cfg_wifi.cpp
++++ b/framework/platform/bpl/cfg/dm/bpl_cfg_wifi.cpp
+@@ -472,12 +472,16 @@ bool bpl_cfg_get_wifi_credentials(const std::string &iface,
+     // Configurator advertises the DPP AKM / signs a Connector for this BSS, and the receiving
+     // Agent (local or remote) enables the DPP relay + Configurator Connectivity on it.
+     // EndPoints (bSTA) are skipped: their DPP state lives under EndPoint.{i}.DPP.
++    // Only with OnboardingType DPP: with WSC the DPP AKM is never used, whatever DPP.Enable says.
+     if (!profile_obj) {
+         bool dpp_enable = false;
+         if (m_ambiorix_cl.get_param(dpp_enable,
+                                     wbapi_utils::search_path_ap_by_iface(iface) + "DPP.",
+                                     "Enable") &&
+-            dpp_enable) {
++            dpp_enable && cfg_get_onboarding_type() != "DPP") {
++            LOG(DEBUG) << "DPP.Enable=1 on iface " << iface
++                       << " ignored: OnboardingType is not DPP (no DPP AKM)";
++        } else if (dpp_enable) {
+             const auto base_auth = static_cast<WSC::eWscAuth>(configuration.authentication_type &
+                                                               ~WSC::eWscAuth::WSC_AUTH_DPP);
+             if (base_auth == WSC::eWscAuth::WSC_AUTH_OPEN ||
+diff --git a/framework/platform/bpl/cfg/uci/bpl_cfg_wifi.cpp b/framework/platform/bpl/cfg/uci/bpl_cfg_wifi.cpp
+index 6f7332890..9c35bf8c3 100644
+--- a/framework/platform/bpl/cfg/uci/bpl_cfg_wifi.cpp
++++ b/framework/platform/bpl/cfg/uci/bpl_cfg_wifi.cpp
+@@ -567,9 +567,15 @@ static bool bpl_cfg_get_bss_configuration(const std::string &section_name,
+     // akm=dpp Credential Object field an extender receives via BSS Configuration Response).
+     // Consumed by ap_wlan_hal_nl80211::update_vap_credentials()/create_new_hostapd_conf_file()
+     // to scope the dpp_controller/dpp_configurator_connectivity hostapd write to this VAP only.
++    // Only with onboardingtype DPP: with WSC the DPP AKM is never used, whatever the option says.
+     if (options["dpp"] == "1") {
+-        configuration.authentication_type = static_cast<WSC::eWscAuth>(
+-            configuration.authentication_type | WSC::eWscAuth::WSC_AUTH_DPP);
++        if (cfg_get_onboarding_type() == "DPP") {
++            configuration.authentication_type = static_cast<WSC::eWscAuth>(
++                configuration.authentication_type | WSC::eWscAuth::WSC_AUTH_DPP);
++        } else {
++            LOG(DEBUG) << "option dpp '1' on " << section_name
++                       << " ignored: onboardingtype is not DPP (no DPP AKM)";
++        }
+     }
+ 
+     // RSN Override (MRSNO / WPA3 Personal Compatibility Mode) read.
+diff --git a/framework/platform/wbapi/include/ambiorix_event.h b/framework/platform/wbapi/include/ambiorix_event.h
+index 414c3da96..330fc9394 100644
+--- a/framework/platform/wbapi/include/ambiorix_event.h
++++ b/framework/platform/wbapi/include/ambiorix_event.h
+@@ -20,6 +20,8 @@ constexpr char AMX_CL_INSTANCE_ADDED_EVT[]   = "dm:instance-added";
+ constexpr char AMX_CL_INSTANCE_REMOVED_EVT[] = "dm:instance-removed";
+ constexpr char AMX_CL_PERIODIC_INFORM_EVT[]  = "dm:periodic-inform";
+ constexpr char AMX_CL_WPS_PAIRING_DONE[]     = "pairingDone";
++// pWHM EndPoint.{i}.DPP: DPP configuration received (counterpart of pairingDone).
++constexpr char AMX_CL_DPP_CREDENTIALS_RECEIVED[] = "credentialsReceived";
+ constexpr char AMX_CL_SCAN_COMPLETE_EVT[]    = "ScanComplete";
+ constexpr char AMX_CL_BSS_TM_RESPONSE_EVT[]  = "BSS-TM-RESP";
+ constexpr char AMX_CL_RSSI_UPDATE_EVT[]      = "RssiUpdate";
+-- 
+2.34.1
+
