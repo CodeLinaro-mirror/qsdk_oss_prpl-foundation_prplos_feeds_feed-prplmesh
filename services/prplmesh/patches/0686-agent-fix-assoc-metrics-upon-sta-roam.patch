@@ -1,0 +1,273 @@
+From d1b3215822aa0978408ab4528997aa02a0ec29ff Mon Sep 17 00:00:00 2001
+From: Sureshkumar <suresure@qti.qualcomm.com>
+Date: Sun, 20 Dec 2026 19:41:48 +0530
+Subject: [PATCH] Subject: [PATCH] [prplmesh] fix zero RSSI in associated STA
+ link metrics after   MLO station roam
+
+ When a multi-link station roams from an extender to the controller AP,
+ the kernel's per-interface station lookup fails for the newly roamed
+ station even though the station is fully associated and visible via a
+ full station dump. This causes the monitor to report zero signal
+ strength in the associated station link metrics for the duration of the
+ connection.
+
+ Fix by switching the station statistics query from a targeted single-
+ station lookup to a dump-all-then-filter approach, which reliably finds
+ the station in both fresh-association and post-roam scenarios.
+
+ Add two additional safety layers in the monitor: a retry at measurement-
+ window close when no valid signal samples were collected, and an
+ immediate retry when the controller explicitly requests link metrics for
+ a newly roamed station.
+
+ Also handle the case where the station is not yet tracked in the
+ monitor's local database by seeding it from the shared agent database
+ on demand, so explicit link metric requests are never silently dropped.
+
+ Finally, implement station forced-disconnection for the WHM HAL backend,
+ which previously was a stub that always reported success without
+ actually disconnecting the station.
+
+Signed-off-by: Sureshkumar <suresure@qti.qualcomm.com>
+---
+ .../beerocks/fronthaul_manager/CMakeLists.txt | 12 ++-
+ .../fronthaul_manager/monitor/monitor.cpp     | 82 ++++++++++++++++++-
+ .../bwl/nl80211/mon_wlan_hal_nl80211.cpp      | 32 ++++++--
+ common/beerocks/bwl/whm/ap_wlan_hal_whm.cpp   | 17 +++-
+ 4 files changed, 128 insertions(+), 15 deletions(-)
+
+diff --git a/agent/src/beerocks/fronthaul_manager/CMakeLists.txt b/agent/src/beerocks/fronthaul_manager/CMakeLists.txt
+index 3ea4fde2b..8e41a6b7a 100644
+--- a/agent/src/beerocks/fronthaul_manager/CMakeLists.txt
++++ b/agent/src/beerocks/fronthaul_manager/CMakeLists.txt
+@@ -4,12 +4,17 @@ message("${BoldWhite}Preparing ${BoldGreen}${PROJECT_NAME}${BoldWhite} for the $
+ # Set the base path for the current module
+ set(MODULE_PATH ${CMAKE_CURRENT_LIST_DIR})
+ 
+-file(GLOB fronthaul_manager_sources 
++file(GLOB fronthaul_manager_sources
+     ${MODULE_PATH}/monitor/*.c*
+     ${MODULE_PATH}/ap_manager/*.c*
+     ${MODULE_PATH}/*.c*
+ )
+ 
++# monitor.cpp calls AgentDB::get_radio_by_mac(), which (unlike AgentDB::get()/instance())
++# is not defined inline in agent_db.h, so its translation unit must be compiled into this
++# executable as well, not just beerocks_agent.
++list(APPEND fronthaul_manager_sources ${CMAKE_SOURCE_DIR}/agent/src/beerocks/slave/agent_db.cpp)
++
+ # UGW
+ if (TARGET_PLATFORM STREQUAL "ugw")
+ 
+@@ -49,6 +54,11 @@ target_include_directories(${PROJECT_NAME}
+ )
+ if (ENABLE_NBAPI)
+     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DENABLE_NBAPI")
++    # agent_db.cpp (compiled in above) uses the ambiorix datamodel (amxc/amxd/amxp).
++    find_package(amxc REQUIRED)
++    find_package(amxd REQUIRED)
++    find_package(amxp REQUIRED)
++    target_link_libraries(${PROJECT_NAME} amxc amxd amxp)
+ endif()
+ 
+ # Install
+diff --git a/agent/src/beerocks/fronthaul_manager/monitor/monitor.cpp b/agent/src/beerocks/fronthaul_manager/monitor/monitor.cpp
+index 09830e6b5..c941ece00 100644
+--- a/agent/src/beerocks/fronthaul_manager/monitor/monitor.cpp
++++ b/agent/src/beerocks/fronthaul_manager/monitor/monitor.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include "monitor.h"
+ 
++#include "../../slave/agent_db.h"
++
+ #include <bcl/beerocks_cmdu_client_factory_factory.h>
+ #include <bcl/beerocks_os_utils.h>
+ #include <bcl/beerocks_timer_factory_impl.h>
+@@ -1472,10 +1474,25 @@ bool Monitor::update_sta_stats(const std::chrono::steady_clock::time_point &time
+                 sta_stats.rx_rssi_curr = int8_t(rssi_db);
+                 //LOG(INFO)  << sta_mac << ", rx_rssi=" << int(rssi_db);
+             } else {
+-                LOG(TRACE) << "[RSSI-DBG] sta=" << sta_mac
+-                           << " window_close samples_cnt=0 -> rx_rssi_curr NOT updated,"
+-                           << " staying at " << int(sta_stats.rx_rssi_curr)
+-                           << " (RSSI_INVALID=" << int(beerocks::RSSI_INVALID) << ")";
++                // No RSSI samples were collected in this entire measurement window.
++                // This can happen when the STA just roamed onto this radio and the
++                // kernel station entry was not yet ready during the polling window.
++                // Attempt one final single-station retry before giving up, so
++                // rx_rssi_curr is not left stuck at RSSI_INVALID.
++                bwl::SStaStats retry_hal_stats = sta_stats.hal_stats;
++                if (mon_wlan_hal->update_stations_stats(vap_node->get_iface(),
++                                                         sta_mac,
++                                                         retry_hal_stats, is_read_unicast) &&
++                    retry_hal_stats.rx_rssi_watt_samples_cnt > 0) {
++                    float rssi_watt = retry_hal_stats.rx_rssi_watt /
++                                      float(retry_hal_stats.rx_rssi_watt_samples_cnt);
++                    float rssi_db = 10 * log10(rssi_watt);
++                    if (sta_stats.rx_rssi_curr != int8_t(rssi_db)) {
++                        sta_node->set_last_change_time();
++                    }
++                    sta_stats.rx_rssi_curr = int8_t(rssi_db);
++                    sta_stats.hal_stats     = retry_hal_stats;
++                }
+             }
+ 
+             sta_node->set_rx_rssi_ready(true);
+@@ -1773,6 +1790,63 @@ void Monitor::handle_cmdu_vs_message(ieee1905_1::CmduMessageRx &cmdu_rx)
+                 << "addClass ACTION_MONITOR_CLIENT_ASSOCIATED_STA_LINK_METRIC_REQUEST failed";
+             return;
+         }
++        const auto &sta_mac_addr = request->sta_mac();
++        std::string sta_mac      = tlvf::mac_to_string(sta_mac_addr);
++
++        // mon_db is populated asynchronously from HAL events. A STA that just roamed in
++        // from another agent may not be tracked here yet even though AgentDB already
++        // knows its current association. Self-heal by resolving the STA's current BSS
++        // from AgentDB and seeding mon_db, instead of silently dropping the request.
++        auto sta_node_existing = mon_db.sta_find(sta_mac);
++        if (!sta_node_existing) {
++            auto db    = AgentDB::get();
++            auto radio = db->get_radio_by_mac(sta_mac_addr, AgentDB::eMacType::CLIENT);
++            if (!radio) {
++                LOG(WARNING) << "No radio found for STA " << sta_mac
++                             << "; cannot seed mon_db for link metric request";
++            } else {
++                auto client_it = radio->associated_clients.find(sta_mac_addr);
++                if (client_it == radio->associated_clients.end()) {
++                    LOG(WARNING) << "STA " << sta_mac
++                                 << " not found in associated_clients; cannot seed mon_db";
++                } else {
++                    std::string bssid = tlvf::mac_to_string(client_it->second.bssid);
++                    int vap_id         = mon_db.get_vap_id(bssid);
++                    auto vap_node      = mon_db.vap_get_by_id(vap_id);
++                    if (!vap_node) {
++                        LOG(WARNING) << "No mon_db vap found for bssid " << bssid << " (STA "
++                                     << sta_mac << ")";
++                    } else {
++                        auto sta_node = mon_db.sta_add(sta_mac, vap_id);
++                        if (sta_node) {
++                            mon_wlan_hal->update_stations_stats(
++                                vap_node->get_iface(), sta_mac, sta_node->get_stats().hal_stats,
++                                mon_db.get_clients_unicast_measurements());
++                        }
++                        LOG(DEBUG) << "Seeded mon_db with STA " << sta_mac << " on vap_id "
++                                   << int(vap_id) << " (bssid=" << bssid << ")";
++                    }
++                }
++            }
++        } else if (sta_node_existing->get_stats().hal_stats.rx_rssi_watt_samples_cnt == 0) {
++            // STA is in mon_db but has no valid RSSI samples yet — likely just roamed onto
++            // this radio. Attempt one immediate stats refresh so the link metric response
++            // carries a real RSSI value instead of RSSI_INVALID.
++            auto &sta_stats_existing = sta_node_existing->get_stats();
++            auto vap_node_existing   = mon_db.vap_get_by_id(sta_node_existing->get_vap_id());
++            if (vap_node_existing &&
++                mon_wlan_hal->update_stations_stats(vap_node_existing->get_iface(), sta_mac,
++                                                     sta_stats_existing.hal_stats,
++                                                     mon_db.get_clients_unicast_measurements()) &&
++                sta_stats_existing.hal_stats.rx_rssi_watt_samples_cnt > 0) {
++                float rssi_watt = sta_stats_existing.hal_stats.rx_rssi_watt /
++                                  float(sta_stats_existing.hal_stats.rx_rssi_watt_samples_cnt);
++                float rssi_db                   = 10 * log10(rssi_watt);
++                sta_stats_existing.rx_rssi_curr = int8_t(rssi_db);
++                sta_node_existing->set_rx_rssi_ready(true);
++            }
++        }
++
+         mon_stats.add_request(beerocks_header->id(), true, request->sta_mac());
+         mon_stats.process(true);
+         break;
+diff --git a/common/beerocks/bwl/nl80211/mon_wlan_hal_nl80211.cpp b/common/beerocks/bwl/nl80211/mon_wlan_hal_nl80211.cpp
+index 99cabf63a..c69aaf3b3 100644
+--- a/common/beerocks/bwl/nl80211/mon_wlan_hal_nl80211.cpp
++++ b/common/beerocks/bwl/nl80211/mon_wlan_hal_nl80211.cpp
+@@ -619,15 +619,17 @@ bool mon_wlan_hal_nl80211::update_stations_stats(const std::string &vap_iface_na
+     rate_policy[NL80211_RATE_INFO_160_MHZ_WIDTH]   = {NLA_FLAG, 0, 0};
+     rate_policy[NL80211_RATE_INFO_SHORT_GI]        = {NLA_FLAG, 0, 0};
+ 
++    // NL80211_CMD_GET_STATION with a specific MAC (flags=0) can persistently fail for MLO
++    // STAs that have just roamed in, even though the station is present and visible via a
++    // full dump (e.g. `iw station dump`). Use NLM_F_DUMP and filter by MAC in the response
++    // handler instead, which reliably finds the station in both fresh-association and
++    // post-roam scenarios.
++    bool sta_stats_updated = false;
+     auto ret = send_nl80211_msg(
+-        NL80211_CMD_GET_STATION, 0,
+-        // Create the message
+-        [&](struct nl_msg *msg) -> bool {
+-            auto mac = tlvf::mac_from_string(sta_mac);
+-            nla_put(msg, NL80211_ATTR_MAC, ETH_ALEN, mac.oct);
+-            return true;
+-        },
+-        // Handle the reponse
++        NL80211_CMD_GET_STATION, NLM_F_DUMP,
++        // Dump all stations on the interface; filtered by MAC in the response handler.
++        [](struct nl_msg *) -> bool { return true; },
++        // Handle each dump response entry: skip non-matching STAs, process our target.
+         [&](struct nl_msg *msg) -> bool {
+             struct nlattr *tb[NL80211_ATTR_MAX + 1];
+             struct genlmsghdr *gnlh = (struct genlmsghdr *)nlmsg_data(nlmsg_hdr(msg));
+@@ -638,6 +640,16 @@ bool mon_wlan_hal_nl80211::update_stations_stats(const std::string &vap_iface_na
+             nla_parse(tb, NL80211_ATTR_MAX, genlmsg_attrdata(gnlh, 0), genlmsg_attrlen(gnlh, 0),
+                       NULL);
+ 
++            if (!tb[NL80211_ATTR_MAC]) {
++                return true; // no MAC attr, skip
++            }
++            auto *entry_mac_raw = static_cast<uint8_t *>(nla_data(tb[NL80211_ATTR_MAC]));
++            sMacAddr entry_mac_addr;
++            std::copy_n(entry_mac_raw, ETH_ALEN, entry_mac_addr.oct);
++            if (tlvf::mac_to_string(entry_mac_addr) != sta_mac) {
++                return true; // not our target station, continue the dump iteration
++            }
++
+             if (!tb[NL80211_ATTR_STA_INFO]) {
+                 LOG(ERROR) << "sta stats missing!";
+                 return false;
+@@ -904,11 +916,13 @@ bool mon_wlan_hal_nl80211::update_stations_stats(const std::string &vap_iface_na
+                 sta_stats.retrans_count = nla_get_u32(sinfo[NL80211_STA_INFO_TX_RETRIES]);
+             }
+ 
++            sta_stats_updated = true;
++
+             return true;
+         },
+         base_interface);
+ 
+-    if (!ret) {
++    if (!ret || !sta_stats_updated) {
+         LOG(ERROR) << "Failed updating stats for station: " << sta_mac;
+         return false;
+     }
+diff --git a/common/beerocks/bwl/whm/ap_wlan_hal_whm.cpp b/common/beerocks/bwl/whm/ap_wlan_hal_whm.cpp
+index abf8e7ecb..1a06c3f8a 100644
+--- a/common/beerocks/bwl/whm/ap_wlan_hal_whm.cpp
++++ b/common/beerocks/bwl/whm/ap_wlan_hal_whm.cpp
+@@ -713,7 +713,22 @@ bool ap_wlan_hal_whm::set_macacl_type(const eMacACLType &acl_type, const sMacAdd
+ 
+ bool ap_wlan_hal_whm::sta_disassoc(int8_t vap_id, const std::string &mac, uint32_t reason)
+ {
+-    LOG(TRACE) << __func__ << " - NOT IMPLEMENTED";
++    if (!check_vap_id(vap_id)) {
++        LOG(ERROR) << "invalid vap_id " << vap_id;
++        return false;
++    }
++    std::string ifname = m_radio_info.available_vaps[vap_id].bss;
++    AmbiorixVariant result;
++    AmbiorixVariant args(AMXC_VAR_ID_HTABLE);
++    args.add_child("macaddress", mac);
++    args.add_child("reason", reason);
++    std::string wifi_ap_path = wbapi_utils::search_path_ap_by_iface(ifname);
++    bool ret                 = m_ambiorix_cl.call(wifi_ap_path, "kickStationReason", args, result);
++
++    if (!ret) {
++        LOG(ERROR) << "sta_disassoc() failed!";
++        return false;
++    }
+     return true;
+ }
+ 
+-- 
+2.34.1
+
